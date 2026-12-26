@@ -87,7 +87,39 @@ export default function App() {
 
   const summaryStreamRef = useRef<StreamHandle | null>(null);
   const chatStreamRef = useRef<StreamHandle | null>(null);
+  const summaryRafRef = useRef<number | null>(null);
+  const chatRafRef = useRef<number | null>(null);
   const currentVideoKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const sttSessionRef = useRef(0);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+
+  const cancelSummaryRaf = useCallback(() => {
+    if (summaryRafRef.current !== null) {
+      window.cancelAnimationFrame(summaryRafRef.current);
+      summaryRafRef.current = null;
+    }
+  }, []);
+
+  const cancelChatRaf = useCallback(() => {
+    if (chatRafRef.current !== null) {
+      window.cancelAnimationFrame(chatRafRef.current);
+      chatRafRef.current = null;
+    }
+  }, []);
+
+  // Cleanup active streams and timers on unmount
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sttSessionRef.current += 1;
+      cancelSummaryRaf();
+      cancelChatRaf();
+      summaryStreamRef.current?.abort();
+      chatStreamRef.current?.abort();
+    };
+  }, [cancelSummaryRaf, cancelChatRaf]);
 
   const activeProvider: ProviderProfile =
     settings.providers.find((p) => p.id === settings.activeProviderId) ?? settings.providers[0];
@@ -144,16 +176,20 @@ export default function App() {
       targetVideo: VideoInfo,
       patch: Partial<Pick<VideoCacheEntry, 'transcript' | 'summaries' | 'chatHistory'>>
     ) => {
-      const key = getVideoKey(targetVideo);
-      const existing = await loadVideoCache(key);
-      const next: VideoCacheEntry = {
-        videoInfo: targetVideo,
-        transcript: patch.transcript !== undefined ? patch.transcript : existing?.transcript,
-        summaries: patch.summaries !== undefined ? patch.summaries : existing?.summaries,
-        chatHistory: patch.chatHistory !== undefined ? patch.chatHistory : existing?.chatHistory,
-        updatedAt: Date.now(),
-      };
-      await saveVideoCache(key, next);
+      try {
+        const key = getVideoKey(targetVideo);
+        const existing = await loadVideoCache(key);
+        const next: VideoCacheEntry = {
+          videoInfo: targetVideo,
+          transcript: patch.transcript !== undefined ? patch.transcript : existing?.transcript,
+          summaries: patch.summaries !== undefined ? patch.summaries : existing?.summaries,
+          chatHistory: patch.chatHistory !== undefined ? patch.chatHistory : existing?.chatHistory,
+          updatedAt: Date.now(),
+        };
+        await saveVideoCache(key, next);
+      } catch (err) {
+        console.warn('[VideoSider] Failed to persist video cache:', err);
+      }
     },
     []
   );
@@ -204,7 +240,10 @@ export default function App() {
         return;
       }
 
-      // Abort any in-flight streams when switching videos
+      // Abort any in-flight streams and polling when switching videos
+      sttSessionRef.current += 1;
+      cancelSummaryRaf();
+      cancelChatRaf();
       summaryStreamRef.current?.abort();
       chatStreamRef.current?.abort();
       setSummaryStreaming(false);
@@ -245,38 +284,85 @@ export default function App() {
         void loadPlatformSubtitlesForVideo(nextVideo);
       }
     },
-    [loadPlatformSubtitlesForVideo]
+    [loadPlatformSubtitlesForVideo, cancelSummaryRaf, cancelChatRaf]
   );
 
   const refreshActiveVideo = useCallback(async () => {
-    try {
-      const info = await getActiveVideo();
-      await switchToVideo(info);
-    } catch {
-      // ignore
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
     }
+    const run = (async () => {
+      try {
+        const info = await getActiveVideo();
+        if (mountedRef.current) {
+          await switchToVideo(info);
+        }
+      } catch {
+        // ignore
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+    refreshInFlightRef.current = run;
+    return run;
   }, [switchToVideo]);
 
-  // Subscribe to background tab/video events
+  // Subscribe to background tab/video events (with bounded backoff if MV3 SW idles)
   useEffect(() => {
     if (!settingsLoaded) return;
     void refreshActiveVideo();
 
-    const port = chrome.runtime.connect({ name: 'videosider-events' });
-    port.onMessage.addListener((msg: { type?: string; video?: VideoInfo | null }) => {
-      if (msg.type === 'VIDEO_CHANGED') {
-        void switchToVideo(msg.video ?? null);
-      } else if (msg.type === 'ACTIVE_TAB_UPDATED') {
-        void refreshActiveVideo();
+    let disposed = false;
+    let port: chrome.runtime.Port | null = null;
+    let reconnectTimer: number | null = null;
+    let reconnectAttempt = 0;
+
+    const connect = () => {
+      if (disposed || !chrome.runtime?.id) return;
+      try {
+        const nextPort = chrome.runtime.connect({ name: 'videosider-events' });
+        port = nextPort;
+        nextPort.onMessage.addListener((msg: { type?: string; video?: VideoInfo | null }) => {
+          reconnectAttempt = 0;
+          if (msg.type === 'VIDEO_CHANGED') {
+            void switchToVideo(msg.video ?? null);
+          } else if (msg.type === 'ACTIVE_TAB_UPDATED') {
+            void refreshActiveVideo();
+          }
+        });
+        nextPort.onDisconnect.addListener(() => {
+          if (port === nextPort) {
+            port = null;
+          }
+          if (disposed || !chrome.runtime?.id) return;
+          // MV3 Service Worker may sleep after ~30s idle; reconnect with bounded backoff
+          if (reconnectAttempt >= 6) return;
+          const delayMs = Math.min(15_000, 1000 * 2 ** reconnectAttempt);
+          reconnectAttempt += 1;
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, delayMs);
+        });
+      } catch {
+        // Extension context unavailable
       }
-    });
+    };
+
+    connect();
 
     return () => {
+      disposed = true;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       try {
-        port.disconnect();
+        port?.disconnect();
       } catch {
         // ignore
       }
+      port = null;
     };
   }, [settingsLoaded, refreshActiveVideo, switchToVideo]);
 
@@ -313,6 +399,11 @@ export default function App() {
       if (!video) return null;
       const targetVideo = video;
       const targetKey = getVideoKey(targetVideo);
+      const sessionId = ++sttSessionRef.current;
+      const isCurrentSession = () =>
+        mountedRef.current &&
+        sttSessionRef.current === sessionId &&
+        currentVideoKeyRef.current === targetKey;
 
       setSttRunning(true);
       setSttProgress(10);
@@ -322,6 +413,7 @@ export default function App() {
 
       try {
         const startRes = await startCompanionTranscribe(targetVideo, settings.stt, force);
+        if (!isCurrentSession()) return null;
         if (!startRes.ok || !startRes.data) {
           throw new Error(
             startRes.error ||
@@ -333,12 +425,21 @@ export default function App() {
         setSttProgress(job.progress ?? 15);
         setSttMessage(job.message || '任务已创建...');
 
+        const MAX_POLL_ATTEMPTS = 600;
+        let polls = 0;
         while (job.status !== 'completed' && job.status !== 'failed') {
+          if (polls >= MAX_POLL_ATTEMPTS) {
+            throw new Error('语音转文字任务等待超时，请检查 Companion 日志');
+          }
+          polls += 1;
           await new Promise((r) => window.setTimeout(r, 1200));
-          if (currentVideoKeyRef.current !== targetKey) {
+          if (!isCurrentSession()) {
             return null;
           }
           const pollRes = await pollCompanionJob(settings.stt.companionUrl, job.job_id);
+          if (!isCurrentSession()) {
+            return null;
+          }
           if (!pollRes.ok || !pollRes.data) {
             throw new Error(pollRes.error || '轮询 Companion 任务状态失败');
           }
@@ -367,7 +468,7 @@ export default function App() {
           fetchedAt: Date.now(),
         };
 
-        if (currentVideoKeyRef.current === targetKey) {
+        if (isCurrentSession()) {
           setTranscript(newTranscript);
           setTranscriptHint(null);
           await persistVideoCache(targetVideo, { transcript: newTranscript });
@@ -375,13 +476,13 @@ export default function App() {
         return newTranscript;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (currentVideoKeyRef.current === targetKey) {
+        if (isCurrentSession()) {
           setTranscriptError(msg);
           setSummaryError(msg);
         }
         return null;
       } finally {
-        if (currentVideoKeyRef.current === targetKey) {
+        if (isCurrentSession()) {
           setSttRunning(false);
         }
       }
@@ -409,6 +510,7 @@ export default function App() {
         }
       }
 
+      cancelSummaryRaf();
       summaryStreamRef.current?.abort();
       setSummaryError(null);
       setSummaryStreamText('');
@@ -421,12 +523,20 @@ export default function App() {
       let accumulated = '';
       summaryStreamRef.current = startLlmStream(activeProvider, messages, {
         onDelta: (chunk) => {
-          if (currentVideoKeyRef.current !== targetKey) return;
+          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
           accumulated += chunk;
-          setSummaryStreamText(accumulated);
+          if (summaryRafRef.current === null) {
+            summaryRafRef.current = window.requestAnimationFrame(() => {
+              summaryRafRef.current = null;
+              if (mountedRef.current && currentVideoKeyRef.current === targetKey) {
+                setSummaryStreamText(accumulated);
+              }
+            });
+          }
         },
         onDone: () => {
-          if (currentVideoKeyRef.current !== targetKey) return;
+          cancelSummaryRaf();
+          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
           setSummaryStreaming(false);
           if (accumulated.trim()) {
             const record: SummaryRecord = {
@@ -443,13 +553,14 @@ export default function App() {
           setSummaryStreamText('');
         },
         onError: (err) => {
-          if (currentVideoKeyRef.current !== targetKey) return;
+          cancelSummaryRaf();
+          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
           setSummaryStreaming(false);
           setSummaryError(err);
         },
       });
     },
-    [video, activeProvider, transcript, loadPlatformSubtitlesForVideo, persistVideoCache]
+    [video, activeProvider, transcript, loadPlatformSubtitlesForVideo, persistVideoCache, cancelSummaryRaf]
   );
 
   const handleRunSttAndSummarize = useCallback(async () => {
@@ -497,15 +608,25 @@ export default function App() {
         question
       );
 
+      cancelChatRaf();
+      chatStreamRef.current?.abort();
       let accumulated = '';
       chatStreamRef.current = startLlmStream(activeProvider, llmMessages, {
         onDelta: (chunk) => {
-          if (currentVideoKeyRef.current !== targetKey) return;
+          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
           accumulated += chunk;
-          setChatStreamText(accumulated);
+          if (chatRafRef.current === null) {
+            chatRafRef.current = window.requestAnimationFrame(() => {
+              chatRafRef.current = null;
+              if (mountedRef.current && currentVideoKeyRef.current === targetKey) {
+                setChatStreamText(accumulated);
+              }
+            });
+          }
         },
         onDone: () => {
-          if (currentVideoKeyRef.current !== targetKey) return;
+          cancelChatRaf();
+          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
           setChatStreaming(false);
           if (accumulated.trim()) {
             const assistantMsg: ChatMessage = {
@@ -521,7 +642,8 @@ export default function App() {
           setChatStreamText('');
         },
         onError: (err) => {
-          if (currentVideoKeyRef.current !== targetKey) return;
+          cancelChatRaf();
+          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
           setChatStreaming(false);
           setChatError(err);
         },
@@ -536,6 +658,7 @@ export default function App() {
       chatHistory,
       loadPlatformSubtitlesForVideo,
       persistVideoCache,
+      cancelChatRaf,
     ]
   );
 
@@ -788,6 +911,7 @@ export default function App() {
                 hasActiveModel={Boolean(activeProvider.model.trim())}
                 onGenerate={(p) => void handleGenerateSummary(p)}
                 onStop={() => {
+                  cancelSummaryRaf();
                   summaryStreamRef.current?.abort();
                   setSummaryStreaming(false);
                 }}
@@ -806,6 +930,7 @@ export default function App() {
                 transcript={transcript}
                 onSend={(q) => void handleSendChat(q)}
                 onStop={() => {
+                  cancelChatRaf();
                   chatStreamRef.current?.abort();
                   setChatStreaming(false);
                 }}

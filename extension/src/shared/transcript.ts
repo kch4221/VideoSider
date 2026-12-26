@@ -83,6 +83,13 @@ export function parseVideoUrl(urlString: string): ParsedVideoUrl | null {
 // YouTube Caption Extraction & Parsing
 // ---------------------------------------------------------------------------
 
+function safeFromCodePoint(codePoint: number, fallback: string): string {
+  if (!Number.isInteger(codePoint) || codePoint < 0 || codePoint > 0x10ffff) {
+    return fallback;
+  }
+  return String.fromCodePoint(codePoint);
+}
+
 function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&amp;/g, '&')
@@ -92,8 +99,8 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#39;/g, "'")
     .replace(/&apos;/g, "'")
     .replace(/&nbsp;/g, ' ')
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number.parseInt(dec, 10)));
+    .replace(/&#x([0-9a-fA-F]+);/g, (match, hex) => safeFromCodePoint(Number.parseInt(hex, 16), match))
+    .replace(/&#(\d+);/g, (match, dec) => safeFromCodePoint(Number.parseInt(dec, 10), match));
 }
 
 function cleanCaptionText(text: string): string {

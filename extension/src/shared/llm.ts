@@ -214,42 +214,45 @@ async function streamOpenAICompatible(
   let buffer = '';
   let finished = false;
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
+  try {
+    while (!finished) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
 
-    for (const line of lines) {
-      const parsed = parseOpenAISseLine(line);
-      if (!parsed) continue;
-      if (parsed.error) {
+      for (const line of lines) {
+        const parsed = parseOpenAISseLine(line);
+        if (!parsed) continue;
+        if (parsed.error) {
+          callbacks.onError(parsed.error);
+          return;
+        }
+        if (parsed.delta) {
+          callbacks.onDelta(parsed.delta);
+        }
+        if (parsed.done) {
+          finished = true;
+          break;
+        }
+      }
+    }
+
+    if (!finished && buffer.trim()) {
+      const parsed = parseOpenAISseLine(buffer);
+      if (parsed?.delta) callbacks.onDelta(parsed.delta);
+      if (parsed?.error) {
         callbacks.onError(parsed.error);
         return;
       }
-      if (parsed.delta) {
-        callbacks.onDelta(parsed.delta);
-      }
-      if (parsed.done) {
-        finished = true;
-      }
     }
-  }
 
-  if (buffer.trim()) {
-    const parsed = parseOpenAISseLine(buffer);
-    if (parsed?.delta) callbacks.onDelta(parsed.delta);
-    if (parsed?.error) {
-      callbacks.onError(parsed.error);
-      return;
-    }
+    callbacks.onDone();
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-
-  if (!finished) {
-    // stream ended naturally
-  }
-  callbacks.onDone();
 }
 
 async function streamAnthropic(
@@ -303,40 +306,45 @@ async function streamAnthropic(
   let buffer = '';
   let currentEvent = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
 
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) {
-        currentEvent = '';
-        continue;
-      }
-      if (line.startsWith('event:')) {
-        currentEvent = line.slice(6).trim();
-        continue;
-      }
-      if (line.startsWith('data:')) {
-        const parsed = parseAnthropicSseEvent(currentEvent, line.slice(5));
-        if (!parsed) continue;
-        if (parsed.error) {
-          callbacks.onError(parsed.error);
-          return;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) {
+          currentEvent = '';
+          continue;
         }
-        if (parsed.delta) callbacks.onDelta(parsed.delta);
-        if (parsed.done) {
-          callbacks.onDone();
-          return;
+        if (line.startsWith('event:')) {
+          currentEvent = line.slice(6).trim();
+          continue;
+        }
+        if (line.startsWith('data:')) {
+          const parsed = parseAnthropicSseEvent(currentEvent, line.slice(5));
+          if (!parsed) continue;
+          if (parsed.error) {
+            callbacks.onError(parsed.error);
+            return;
+          }
+          if (parsed.delta) callbacks.onDelta(parsed.delta);
+          if (parsed.done) {
+            callbacks.onDone();
+            return;
+          }
         }
       }
     }
-  }
 
-  callbacks.onDone();
+    callbacks.onDone();
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 async function streamGemini(
@@ -392,30 +400,35 @@ async function streamGemini(
   const decoder = new TextDecoder();
   let buffer = '';
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
 
-    for (const line of lines) {
-      const parsed = parseGeminiSseLine(line);
-      if (!parsed) continue;
-      if (parsed.error) {
-        callbacks.onError(parsed.error);
-        return;
+      for (const line of lines) {
+        const parsed = parseGeminiSseLine(line);
+        if (!parsed) continue;
+        if (parsed.error) {
+          callbacks.onError(parsed.error);
+          return;
+        }
+        if (parsed.delta) callbacks.onDelta(parsed.delta);
       }
-      if (parsed.delta) callbacks.onDelta(parsed.delta);
     }
-  }
 
-  if (buffer.trim()) {
-    const parsed = parseGeminiSseLine(buffer);
-    if (parsed?.delta) callbacks.onDelta(parsed.delta);
-  }
+    if (buffer.trim()) {
+      const parsed = parseGeminiSseLine(buffer);
+      if (parsed?.delta) callbacks.onDelta(parsed.delta);
+    }
 
-  callbacks.onDone();
+    callbacks.onDone();
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export interface FetchModelsResult {

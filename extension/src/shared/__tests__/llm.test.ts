@@ -185,4 +185,45 @@ describe('streamChatCompletion', () => {
     expect((init.headers as Record<string, string>)['x-goog-api-key']).toBe('gem-key');
     vi.unstubAllGlobals();
   });
+
+  it('cancels and releases the stream reader on early error without leaking', async () => {
+    let cancelCalled = false;
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('data: {"error":{"message":"upstream boom"}}\n\n'));
+        // Deliberately leave stream open to verify reader.cancel() is invoked
+      },
+      cancel() {
+        cancelCalled = true;
+      },
+    });
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const provider: ProviderProfile = {
+      id: 'magpie',
+      name: 'Magpie',
+      type: 'magpie',
+      baseUrl: 'http://127.0.0.1:3425',
+      apiKey: '',
+      model: 'test-model',
+    };
+
+    const errors: string[] = [];
+    await streamChatCompletion(provider, [{ role: 'user', content: 'hi' }], {
+      onDelta: () => {},
+      onDone: () => {},
+      onError: (e) => errors.push(e),
+    });
+
+    expect(errors).toEqual(['upstream boom']);
+    expect(cancelCalled).toBe(true);
+    vi.unstubAllGlobals();
+  });
 });

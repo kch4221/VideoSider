@@ -170,10 +170,59 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
       world: 'MAIN',
       func: () => {
         const w = window as unknown as {
-          ytInitialPlayerResponse?: unknown;
-          ytplayer?: { config?: { args?: { raw_player_response?: unknown } } };
+          ytInitialPlayerResponse?: {
+            videoDetails?: {
+              videoId?: string;
+              title?: string;
+              author?: string;
+              lengthSeconds?: string;
+            };
+            captions?: {
+              playerCaptionsTracklistRenderer?: {
+                captionTracks?: unknown[];
+              };
+            };
+          };
+          ytplayer?: {
+            config?: {
+              args?: {
+                raw_player_response?: {
+                  videoDetails?: {
+                    videoId?: string;
+                    title?: string;
+                    author?: string;
+                    lengthSeconds?: string;
+                  };
+                  captions?: {
+                    playerCaptionsTracklistRenderer?: {
+                      captionTracks?: unknown[];
+                    };
+                  };
+                };
+              };
+            };
+          };
         };
-        return w.ytInitialPlayerResponse ?? w.ytplayer?.config?.args?.raw_player_response ?? null;
+        const raw = w.ytInitialPlayerResponse ?? w.ytplayer?.config?.args?.raw_player_response;
+        if (!raw || typeof raw !== 'object') return null;
+        // Return only the minimal fields needed to avoid structured-cloning multi-MB player objects
+        return {
+          videoDetails: raw.videoDetails
+            ? {
+                videoId: raw.videoDetails.videoId,
+                title: raw.videoDetails.title,
+                author: raw.videoDetails.author,
+                lengthSeconds: raw.videoDetails.lengthSeconds,
+              }
+            : undefined,
+          captions: raw.captions?.playerCaptionsTracklistRenderer?.captionTracks
+            ? {
+                playerCaptionsTracklistRenderer: {
+                  captionTracks: raw.captions.playerCaptionsTracklistRenderer.captionTracks,
+                },
+              }
+            : undefined,
+        };
       },
     });
     return results?.[0]?.result ?? null;

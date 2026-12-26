@@ -92,6 +92,11 @@ describe('YouTube caption extraction & parsing', () => {
 
     const xml2 = `<timedtext><body><p t="2500" d="1500"><s>Timed</s> <s>text</s></p></body></timedtext>`;
     expect(parseYouTubeXml(xml2)).toEqual([{ start: 2.5, end: 4, text: 'Timed text' }]);
+
+    const malformed = `<transcript><text start="1.0" dur="2.0">Bad &#99999999; and &#xFFFFFF; entities</text></transcript>`;
+    expect(parseYouTubeXml(malformed)).toEqual([
+      { start: 1, end: 3, text: 'Bad &#99999999; and &#xFFFFFF; entities' },
+    ]);
   });
 
   it('extracts ytInitialPlayerResponse from watch HTML and prefers Chinese official track', () => {

@@ -316,8 +316,35 @@ function updateFloatingButtonVisibility(isVideoPage: boolean): void {
 // ---------------------------------------------------------------------------
 
 let lastReportedSignature = '';
+let pollTimerId: number | null = null;
+let contextInvalidated = false;
+
+function isExtensionContextAlive(): boolean {
+  try {
+    return Boolean(chrome.runtime?.id);
+  } catch {
+    return false;
+  }
+}
+
+function teardownContentWatchers(): void {
+  contextInvalidated = true;
+  if (pollTimerId !== null) {
+    window.clearInterval(pollTimerId);
+    pollTimerId = null;
+  }
+  window.removeEventListener('yt-navigate-finish', handleNavigationEvent);
+  window.removeEventListener('popstate', handleNavigationEvent);
+  window.removeEventListener('hashchange', handleNavigationEvent);
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
+}
 
 function checkAndNotifyVideoChange(force = false): void {
+  if (contextInvalidated || !isExtensionContextAlive()) {
+    teardownContentWatchers();
+    return;
+  }
+
   const info = extractVideoInfoFromDom();
   updateFloatingButtonVisibility(Boolean(info));
 
@@ -327,10 +354,22 @@ function checkAndNotifyVideoChange(force = false): void {
 
   try {
     chrome.runtime.sendMessage({ type: 'VIDEO_CHANGED', video: info }).catch(() => {
-      // Extension context may reload
+      if (!isExtensionContextAlive()) {
+        teardownContentWatchers();
+      }
     });
   } catch {
-    // Ignore when extension reloads
+    teardownContentWatchers();
+  }
+}
+
+function handleNavigationEvent(): void {
+  window.setTimeout(() => checkAndNotifyVideoChange(true), 250);
+}
+
+function handleVisibilityChange(): void {
+  if (!document.hidden) {
+    checkAndNotifyVideoChange(false);
   }
 }
 
@@ -365,18 +404,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 // Listen to YouTube SPA navigation & standard browser navigation events
-window.addEventListener('yt-navigate-finish', () => {
-  window.setTimeout(() => checkAndNotifyVideoChange(true), 250);
-});
-window.addEventListener('popstate', () => {
-  window.setTimeout(() => checkAndNotifyVideoChange(true), 250);
-});
-window.addEventListener('hashchange', () => {
-  window.setTimeout(() => checkAndNotifyVideoChange(true), 250);
-});
+window.addEventListener('yt-navigate-finish', handleNavigationEvent);
+window.addEventListener('popstate', handleNavigationEvent);
+window.addEventListener('hashchange', handleNavigationEvent);
+document.addEventListener('visibilitychange', handleVisibilityChange);
 
 // Lightweight polling catches History.pushState (Bilibili multi-P ?p=2, YouTube title hydration)
-window.setInterval(() => {
+pollTimerId = window.setInterval(() => {
+  if (document.hidden) return;
   checkAndNotifyVideoChange(false);
 }, 1000);
 

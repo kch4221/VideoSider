@@ -38,8 +38,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, streamingText]);
+    bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
+  }, [messages.length, streamingText, isStreaming]);
 
   const submit = (text?: string) => {
     const q = (text ?? input).trim();
