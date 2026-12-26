@@ -366,3 +366,517 @@ def test_volcengine_sauc_detection_and_protocol_frames() -> None:
     assert len(segs) == 1
     assert segs[0].start == 0.1 and segs[0].end == 1.8 and segs[0].text == "你好，这是测试。"
 
+
+def test_split_audio_if_needed_by_duration_and_wav_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Small MP3 (<20MB) but longer than 60s -> must split when max_duration_seconds=60
+    small_long_mp3 = tmp_path / "long.mp3"
+    small_long_mp3.write_bytes(b"x" * 1024)
+    seen_cmds: list[list[str]] = []
+
+    def fake_run_mp3(cmd, capture_output, text, check):
+        seen_cmds.append(list(cmd))
+        chunks_dir = tmp_path / "chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        (chunks_dir / "chunk_0000.mp3").write_bytes(b"a" * 50)
+        (chunks_dir / "chunk_0001.mp3").write_bytes(b"b" * 50)
+        (chunks_dir / "chunk_0002.mp3").write_bytes(b"c" * 50)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("videosider_companion.audio.shutil.which", lambda _: "/usr/bin/ffmpeg")
+    monkeypatch.setattr("videosider_companion.audio.subprocess.run", fake_run_mp3)
+    durations = {
+        "long.mp3": 145.0,
+        "chunk_0000.mp3": 60.0,
+        "chunk_0001.mp3": 60.0,
+        "chunk_0002.mp3": 25.0,
+    }
+    monkeypatch.setattr(
+        "videosider_companion.audio.get_audio_duration",
+        lambda p: durations[p.name],
+    )
+
+    chunks = split_audio_if_needed(
+        small_long_mp3,
+        tmp_path,
+        max_bytes=20 * 1024 * 1024,
+        chunk_seconds=60,
+        max_duration_seconds=60.0,
+    )
+    assert len(chunks) == 3
+    assert [c.offset_seconds for c in chunks] == [0.0, 60.0, 120.0]
+    assert "-segment_time" in seen_cmds[0] and "60" in seen_cmds[0]
+    assert "-c" in seen_cmds[0] and "copy" in seen_cmds[0]
+
+    # WAV input should split into chunk_*.wav with pcm_s16le instead of failing with -c copy to mp3
+    wav_dir = tmp_path / "wav_work"
+    wav_dir.mkdir()
+    long_wav = wav_dir / "long.wav"
+    long_wav.write_bytes(b"w" * 1024)
+    wav_cmds: list[list[str]] = []
+
+    def fake_run_wav(cmd, capture_output, text, check):
+        wav_cmds.append(list(cmd))
+        chunks_dir = wav_dir / "chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        (chunks_dir / "chunk_0000.wav").write_bytes(b"a" * 50)
+        (chunks_dir / "chunk_0001.wav").write_bytes(b"b" * 50)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("videosider_companion.audio.subprocess.run", fake_run_wav)
+    monkeypatch.setattr(
+        "videosider_companion.audio.get_audio_duration",
+        lambda p: 110.0 if p.name == "long.wav" else 55.0,
+    )
+    wav_chunks = split_audio_if_needed(
+        long_wav,
+        wav_dir,
+        max_bytes=20 * 1024 * 1024,
+        chunk_seconds=60,
+        max_duration_seconds=60.0,
+    )
+    assert len(wav_chunks) == 2
+    assert wav_chunks[0].path.suffix == ".wav"
+    assert wav_chunks[1].offset_seconds == 55.0
+    assert "pcm_s16le" in wav_cmds[0]
+
+
+def test_volcengine_cloud_stt_long_audio_chunking_offsets_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c1 = tmp_path / "chunk_0000.mp3"
+    c2 = tmp_path / "chunk_0001.mp3"
+    c3 = tmp_path / "chunk_0002.mp3"
+    for p in (c1, c2, c3):
+        p.write_bytes(b"mp3")
+
+    captured_split_kwargs: dict[str, object] = {}
+
+    def fake_split(audio_path, work_dir, **kwargs):
+        captured_split_kwargs.update(kwargs)
+        return [
+            AudioChunk(path=c1, offset_seconds=0.0, duration_seconds=60.0),
+            AudioChunk(path=c2, offset_seconds=60.0, duration_seconds=60.5),
+            AudioChunk(path=c3, offset_seconds=120.5, duration_seconds=18.0),
+        ]
+
+    monkeypatch.setattr("videosider_companion.engines.split_audio_if_needed", fake_split)
+
+    def fake_sauc_chunk(audio_path: Path, **kwargs):
+        if audio_path == c1:
+            return [TranscriptSegment(start=0.5, end=5.0, text="第一段开场")], "zh"
+        if audio_path == c2:
+            return [TranscriptSegment(start=1.2, end=8.4, text="第二段正文")], "zh"
+        return [TranscriptSegment(start=0.3, end=4.0, text="第三段结尾")], "zh"
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.transcribe_volcengine_sauc_chunk",
+        fake_sauc_chunk,
+    )
+
+    progress_events: list[tuple[int, str]] = []
+    cfg = CloudSttConfig(
+        base_url="https://ark.cn-beijing.volces.com/api/plan/v3",
+        api_key="test-ark-key",
+        model="doubao-seed-asr-2.0",
+    )
+    segs, lang = transcribe_cloud_stt(
+        c1,
+        tmp_path,
+        cfg,
+        language="zh",
+        progress_callback=lambda pct, msg: progress_events.append((pct, msg)),
+    )
+
+    assert captured_split_kwargs.get("max_duration_seconds") == 60.0
+    assert lang == "zh"
+    assert [(s.start, s.end, s.text) for s in segs] == [
+        (0.5, 5.0, "第一段开场"),
+        (61.2, 68.4, "第二段正文"),
+        (120.8, 124.5, "第三段结尾"),
+    ]
+    assert [msg for _, msg in progress_events] == [
+        "云端转写中：第 1/3 段 (36%)…",
+        "云端转写中：已完成 1/3 段 (56%)…",
+        "云端转写中：第 2/3 段 (56%)…",
+        "云端转写中：已完成 2/3 段 (76%)…",
+        "云端转写中：第 3/3 段 (76%)…",
+        "云端转写中：已完成 3/3 段 (96%)…",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_volcengine_sauc_keepalive_disabled_concurrent_send_recv_and_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import gzip
+    import json
+    import struct
+    import websockets
+    from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+    from websockets.frames import Close
+
+    from videosider_companion.volcengine_asr import (
+        FLAG_POS_SEQUENCE,
+        MSG_SERVER_ERROR_RESPONSE,
+        SaucClientError,
+        _transcribe_wav_via_sauc_async,
+        _wrap_pcm_as_16k_wav,
+    )
+
+    def make_server_frame(seq: int, payload: dict, is_last: bool = False) -> bytes:
+        body = gzip.compress(json.dumps(payload).encode("utf-8"))
+        flags = FLAG_NEG_WITH_SEQUENCE if is_last else FLAG_POS_SEQUENCE
+        wire_seq = -seq if is_last else seq
+        return (
+            build_sauc_header(MSG_SERVER_FULL_RESPONSE, flags)
+            + struct.pack(">i", wire_seq)
+            + struct.pack(">I", len(body))
+            + body
+        )
+
+    def make_error_frame(code: int, payload: dict) -> bytes:
+        body = gzip.compress(json.dumps(payload).encode("utf-8"))
+        return (
+            build_sauc_header(MSG_SERVER_ERROR_RESPONSE, 0)
+            + struct.pack(">i", code)
+            + struct.pack(">I", len(body))
+            + body
+        )
+
+    # 4 slices (~128KB PCM) to exercise concurrent multi-packet send & recv
+    wav_bytes = _wrap_pcm_as_16k_wav(b"\x01\x02" * (32000 * 2))
+
+    connect_kwargs_log: list[dict] = []
+    attempt_counter = {"n": 0}
+    interleaved_events: list[str] = []
+
+    class FakeWebSocket:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.sent_frames: list[bytes] = []
+            self.recv_queue: asyncio.Queue[bytes | Exception] = asyncio.Queue()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def send(self, data: bytes) -> None:
+            self.sent_frames.append(data)
+            msg_type = data[1] >> 4
+            flags = data[1] & 0x0F
+            seq = struct.unpack(">i", data[4:8])[0]
+            interleaved_events.append(f"send:{len(self.sent_frames)}")
+
+            if msg_type == 0b0001:  # FULL_CLIENT_REQUEST
+                await self.recv_queue.put(make_server_frame(1, {}, is_last=False))
+                return
+
+            if self.mode == "drop_1011":
+                if len(self.sent_frames) == 3:
+                    await self.recv_queue.put(
+                        ConnectionClosedError(
+                            rcvd=None,
+                            sent=Close(1011, "keepalive ping timeout"),
+                        )
+                    )
+                else:
+                    await self.recv_queue.put(make_server_frame(abs(seq), {}, is_last=False))
+                return
+
+            if self.mode == "premature_close":
+                await self.recv_queue.put(ConnectionClosedOK(rcvd=Close(1000, ""), sent=None))
+                return
+
+            if self.mode == "client_error":
+                await self.recv_queue.put(
+                    make_error_frame(45000001, {"error": "invalid api key"})
+                )
+                return
+
+            if self.mode == "server_busy":
+                await self.recv_queue.put(
+                    make_error_frame(55000031, {"error": "server busy"})
+                )
+                return
+
+            # Normal concurrent echo per audio slice, final response on negative seq
+            is_last = bool(flags & 0x02) or seq < 0
+            if is_last:
+                await self.recv_queue.put(
+                    make_server_frame(
+                        abs(seq),
+                        {
+                            "result": {
+                                "text": "并发收发测试成功",
+                                "utterances": [
+                                    {"start_time": 200, "end_time": 3600, "text": "并发收发测试成功"}
+                                ],
+                            }
+                        },
+                        is_last=True,
+                    )
+                )
+            else:
+                await self.recv_queue.put(make_server_frame(abs(seq), {"result": {"text": ""}}, is_last=False))
+
+        async def recv(self) -> bytes:
+            item = await self.recv_queue.get()
+            interleaved_events.append("recv")
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    # Scenario 1: Attempt 1 fails with 1011 ConnectionClosedError, Attempt 2 fails with 55000031, Attempt 3 succeeds
+    modes_seq = ["drop_1011", "server_busy", "ok"]
+
+    def fake_connect(url, **kwargs):
+        connect_kwargs_log.append(kwargs)
+        mode = modes_seq[attempt_counter["n"]]
+        attempt_counter["n"] += 1
+        return FakeWebSocket(mode)
+
+    monkeypatch.setattr(websockets, "connect", fake_connect)
+
+    retries_seen: list[int] = []
+    segs, lang = await _transcribe_wav_via_sauc_async(
+        wav_bytes=wav_bytes,
+        api_key="test-key",
+        ws_url="wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream",
+        resource_id="volc.seedasr.sauc.duration",
+        language="zh",
+        max_retries=3,
+        retry_base_delay=0.0,
+        slice_delay=0.001,
+        on_retry=lambda attempt, _max, _exc: retries_seen.append(attempt),
+    )
+
+    assert attempt_counter["n"] == 3
+    assert retries_seen == [1, 2]
+    assert all(
+        kw.get("ping_interval") is None and kw.get("ping_timeout") is None
+        for kw in connect_kwargs_log
+    )
+    assert lang == "zh"
+    assert len(segs) == 1 and segs[0].text == "并发收发测试成功"
+    assert segs[0].start == 0.2 and segs[0].end == 3.6
+    # Verify recv happened concurrently while sending multiple frames (not solely after all sends)
+    assert "recv" in interleaved_events
+
+    # Scenario 2: Non-retryable 45000001 client error fails immediately without retrying
+    client_err_calls = {"n": 0}
+
+    def fake_connect_client_err(url, **kwargs):
+        client_err_calls["n"] += 1
+        return FakeWebSocket("client_error")
+
+    monkeypatch.setattr(websockets, "connect", fake_connect_client_err)
+    with pytest.raises(SaucClientError, match="45000001"):
+        await _transcribe_wav_via_sauc_async(
+            wav_bytes=wav_bytes,
+            api_key="bad-key",
+            ws_url="wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream",
+            resource_id="volc.seedasr.sauc.duration",
+            max_retries=3,
+            retry_base_delay=0.0,
+            slice_delay=0.0,
+        )
+    assert client_err_calls["n"] == 1
+
+    # Scenario 3: Premature ConnectionClosedOK before is_last_package retries and fails cleanly
+    premature_calls = {"n": 0}
+
+    def fake_connect_premature(url, **kwargs):
+        premature_calls["n"] += 1
+        return FakeWebSocket("premature_close")
+
+    monkeypatch.setattr(websockets, "connect", fake_connect_premature)
+    with pytest.raises(RuntimeError, match="提前关闭"):
+        await _transcribe_wav_via_sauc_async(
+            wav_bytes=wav_bytes,
+            api_key="test-key",
+            ws_url="wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream",
+            resource_id="volc.seedasr.sauc.duration",
+            max_retries=2,
+            retry_base_delay=0.0,
+            slice_delay=0.0,
+        )
+    assert premature_calls["n"] == 2
+
+
+def test_job_manager_forwards_cloud_progress_updates(tmp_path: Path) -> None:
+    cache = TranscriptCache(tmp_path / "cache")
+    observed_messages: list[str] = []
+
+    def fake_downloader(url: str, work_dir: Path, cookies_browser: str | None = None):
+        p = work_dir / "audio.mp3"
+        p.write_bytes(b"mp3")
+        return p, 125.0
+
+    def fake_cloud(audio_path, work_dir, cloud_config, language=None, progress_callback=None):
+        assert progress_callback is not None
+        progress_callback(65, "云端转写中 (1/2 段)...")
+        observed_messages.append("1/2")
+        progress_callback(85, "云端转写中 (2/2 段)...")
+        observed_messages.append("2/2")
+        return [TranscriptSegment(start=0.0, end=10.0, text="云端进度测试")], "zh"
+
+    manager = JobManager(
+        cache=cache,
+        downloader=fake_downloader,
+        cloud_transcriber=fake_cloud,
+    )
+    app = create_app(cache_dir=tmp_path / "cache", job_manager=manager)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/transcribe",
+            json={
+                "url": "https://www.bilibili.com/video/BV1test12345",
+                "video_id": "BV1test12345",
+                "platform": "bilibili",
+                "engine": "cloud",
+                "cloud_config": {
+                    "base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
+                    "api_key": "ephemeral",
+                    "model": "doubao-seed-asr-2.0",
+                },
+            },
+        )
+        assert r.status_code == 200
+        job_id = r.json()["job_id"]
+        final = None
+        for _ in range(30):
+            poll = client.get(f"/api/jobs/{job_id}")
+            final = poll.json()
+            if final["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        assert final is not None and final["status"] == "completed"
+        assert observed_messages == ["1/2", "2/2"]
+        assert final["result"]["segments"][0]["text"] == "云端进度测试"
+        assert final["engine"] == "cloud"
+        assert isinstance(final["elapsed_sec"], (int, float)) and final["elapsed_sec"] >= 0
+
+
+def test_local_mlx_chunked_progress_and_offsets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    c1 = tmp_path / "chunk_0000.mp3"
+    c2 = tmp_path / "chunk_0001.mp3"
+    c1.write_bytes(b"mp3a")
+    c2.write_bytes(b"mp3b")
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.split_audio_if_needed",
+        lambda *args, **kwargs: [
+            AudioChunk(path=c1, offset_seconds=0.0, duration_seconds=120.0),
+            AudioChunk(path=c2, offset_seconds=120.0, duration_seconds=80.0),
+        ],
+    )
+
+    fake_mod = types.ModuleType("mlx_whisper")
+
+    def fake_transcribe(path: str, **kwargs):
+        if path == str(c1):
+            return {"language": "zh", "segments": [{"start": 1.0, "end": 4.0, "text": "本地第一段"}]}
+        return {"language": "zh", "segments": [{"start": 2.5, "end": 6.0, "text": "本地第二段"}]}
+
+    fake_mod.transcribe = fake_transcribe  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx_whisper", fake_mod)
+
+    progress_log: list[tuple[int, str, int | None, int | None]] = []
+    segs, lang = transcribe_local_mlx(
+        c1,
+        model_name="mlx-community/whisper-small-mlx",
+        language="zh",
+        work_dir=tmp_path,
+        progress_callback=lambda pct, msg, cur, tot: progress_log.append((pct, msg, cur, tot)),
+    )
+
+    assert lang == "zh"
+    assert [(s.start, s.end, s.text) for s in segs] == [
+        (1.0, 4.0, "本地第一段"),
+        (122.5, 126.0, "本地第二段"),
+    ]
+    assert len(progress_log) == 4
+    assert progress_log[0][2:] == (1, 2)
+    assert progress_log[-1][2:] == (2, 2)
+    assert progress_log[-1][0] == 96
+
+
+def test_job_manager_reports_downloading_converting_and_chunk_fields(tmp_path: Path) -> None:
+    cache = TranscriptCache(tmp_path / "cache")
+    gate = {"release": False}
+
+    def fake_downloader(url, work_dir, cookies_browser=None, progress_callback=None):
+        assert progress_callback is not None
+        progress_callback("downloading", 15, "正在下载音频 (40%)…")
+        progress_callback("converting", 31, "正在转换音频格式…")
+        p = work_dir / "audio.mp3"
+        p.write_bytes(b"mp3")
+        return p, 180.0
+
+    def fake_cloud(audio_path, work_dir, cloud_config, language=None, progress_callback=None):
+        assert progress_callback is not None
+        progress_callback(56, "云端转写中：第 2/3 段 (56%)…", 2, 3)
+        for _ in range(40):
+            if gate["release"]:
+                break
+            time.sleep(0.02)
+        return [TranscriptSegment(start=0.0, end=5.0, text="结构化进度")], "zh"
+
+    manager = JobManager(
+        cache=cache,
+        downloader=fake_downloader,
+        cloud_transcriber=fake_cloud,
+    )
+    app = create_app(cache_dir=tmp_path / "cache", job_manager=manager)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/transcribe",
+            json={
+                "url": "https://www.bilibili.com/video/BV1progress12",
+                "video_id": "BV1progress12",
+                "platform": "bilibili",
+                "engine": "cloud",
+                "cloud_config": {
+                    "base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
+                    "api_key": "ephemeral",
+                    "model": "doubao-seed-asr-2.0",
+                },
+            },
+        )
+        job_id = r.json()["job_id"]
+        mid = None
+        for _ in range(30):
+            poll = client.get(f"/api/jobs/{job_id}").json()
+            if poll.get("chunk_current") == 2 and poll.get("chunk_total") == 3:
+                mid = poll
+                break
+            time.sleep(0.02)
+        gate["release"] = True
+        assert mid is not None
+        assert mid["status"] == "transcribing"
+        assert mid["progress"] == 56
+        assert mid["engine"] == "cloud"
+        assert mid["elapsed_sec"] >= 0
+
+        final = None
+        for _ in range(30):
+            poll = client.get(f"/api/jobs/{job_id}").json()
+            if poll["status"] in ("completed", "failed"):
+                final = poll
+                break
+            time.sleep(0.02)
+        assert final is not None and final["status"] == "completed"
+        assert final["chunk_current"] == 2 and final["chunk_total"] == 3
+
+
+

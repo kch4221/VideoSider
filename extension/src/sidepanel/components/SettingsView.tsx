@@ -591,7 +591,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     云端 STT API
                   </div>
                   <div className="mt-0.5 text-[10.5px] text-slate-500 dark:text-slate-400">
-                    OpenAI / Groq / SiliconFlow
+                    火山方舟 / OpenAI / Groq / SiliconFlow
                   </div>
                 </button>
               </div>

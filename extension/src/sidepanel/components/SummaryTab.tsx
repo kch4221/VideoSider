@@ -25,8 +25,6 @@ interface SummaryTabProps {
   transcriptLoading: boolean;
   transcriptHint: string | null;
   sttRunning: boolean;
-  sttMessage: string | null;
-  sttProgress: number;
   hasActiveModel: boolean;
   onGenerate: (preset: SummaryPreset) => void;
   onStop: () => void;
@@ -48,8 +46,6 @@ export const SummaryTab: React.FC<SummaryTabProps> = ({
   transcriptLoading,
   transcriptHint,
   sttRunning,
-  sttMessage,
-  sttProgress,
   hasActiveModel,
   onGenerate,
   onStop,
@@ -171,21 +167,6 @@ export const SummaryTab: React.FC<SummaryTabProps> = ({
                 <Settings className="h-3 w-3" />
                 <span>打开设置</span>
               </button>
-            </div>
-          </div>
-        )}
-
-        {sttRunning && (
-          <div className="mb-3 rounded-xl border border-brand-200 bg-brand-50/70 p-3 dark:border-brand-500/30 dark:bg-brand-500/10">
-            <div className="flex items-center gap-2 text-[12.5px] font-medium text-brand-700 dark:text-brand-200">
-              <Loader2 className="h-4 w-4 animate-spin" />
-              <span>{sttMessage || '正在执行语音转文字 (STT)...'}</span>
-            </div>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-brand-200/70 dark:bg-slate-800">
-              <div
-                className="h-full rounded-full bg-brand-600 transition-all duration-300"
-                style={{ width: `${Math.max(8, Math.min(100, sttProgress))}%` }}
-              />
             </div>
           </div>
         )}

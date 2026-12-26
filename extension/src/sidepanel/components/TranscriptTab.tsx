@@ -21,8 +21,6 @@ interface TranscriptTabProps {
   error: string | null;
   currentTime: number;
   sttRunning: boolean;
-  sttProgress: number;
-  sttMessage: string | null;
   onRefreshPlatform: () => void;
   onSelectTrack: (track: SubtitleTrack) => void;
   onRunStt: (force: boolean) => void;
@@ -36,8 +34,6 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
   error,
   currentTime,
   sttRunning,
-  sttProgress,
-  sttMessage,
   onRefreshPlatform,
   onSelectTrack,
   onRunStt,
@@ -197,21 +193,6 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
 
       {/* Body */}
       <div className="flex-1 overflow-y-auto px-2.5 py-2">
-        {sttRunning && (
-          <div className="mb-2.5 rounded-xl border border-brand-200 bg-brand-50/70 p-3 dark:border-brand-500/30 dark:bg-brand-500/10">
-            <div className="flex items-center gap-2 text-[12px] font-medium text-brand-700 dark:text-brand-200">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              <span>{sttMessage || '正在执行语音转文字...'}</span>
-            </div>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-brand-200/70 dark:bg-slate-800">
-              <div
-                className="h-full rounded-full bg-brand-600 transition-all duration-300"
-                style={{ width: `${Math.max(8, Math.min(100, sttProgress))}%` }}
-              />
-            </div>
-          </div>
-        )}
-
         {error && (
           <div className="mb-2.5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[12px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />

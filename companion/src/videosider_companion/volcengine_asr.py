@@ -8,7 +8,7 @@ import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .models import TranscriptSegment
 
@@ -16,6 +16,17 @@ VOLCENGINE_PLAN_SAUC_NOSTREAM_URL = (
     "wss://openspeech.bytedance.com/api/v3/plan/sauc/bigmodel_nostream"
 )
 VOLCENGINE_DEFAULT_RESOURCE_ID = "volc.seedasr.sauc.duration"
+
+# Split long audio into 60s segments for Volcengine SAUC bigmodel_nostream so each
+# WebSocket session stays small (~1.9MB WAV), finishes quickly (~5-8s), reports
+# granular progress, and never hits server per-session duration/size limits.
+VOLCENGINE_SAUC_CHUNK_SECONDS = 60
+VOLCENGINE_SAUC_OPEN_TIMEOUT = 20.0
+VOLCENGINE_SAUC_ACK_TIMEOUT = 20.0
+VOLCENGINE_SAUC_RECV_TIMEOUT = 90.0
+VOLCENGINE_SAUC_CHUNK_TIMEOUT = 180.0
+VOLCENGINE_SAUC_MAX_RETRIES = 3
+VOLCENGINE_SAUC_RETRY_BASE_DELAY = 1.0
 
 PROTOCOL_VERSION_V1 = 0b0001
 MSG_CLIENT_FULL_REQUEST = 0b0001
@@ -30,6 +41,14 @@ SERIALIZATION_NONE = 0b0000
 SERIALIZATION_JSON = 0b0001
 
 COMPRESSION_GZIP = 0b0001
+
+
+class SaucClientError(RuntimeError):
+    """Non-retryable Volcengine SAUC error (e.g., invalid credentials or parameters)."""
+
+
+class SaucTransientError(RuntimeError):
+    """Retryable Volcengine SAUC error (e.g., network drop, timeout, server busy)."""
 
 
 @dataclass
@@ -164,6 +183,28 @@ def parse_sauc_response(msg: bytes) -> SaucResponse:
     return resp
 
 
+def _wrap_pcm_as_16k_wav(pcm_bytes: bytes) -> bytes:
+    """Wrap 16kHz 16-bit mono PCM bytes with a valid 44-byte RIFF/WAVE header."""
+    data_len = len(pcm_bytes)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_len,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        16000,
+        32000,
+        2,
+        16,
+        b"data",
+        data_len,
+    )
+    return header + pcm_bytes
+
+
 def convert_audio_to_16k_wav_bytes(audio_path: Path) -> bytes:
     raw = audio_path.read_bytes()
     if len(raw) >= 44 and raw[:4] == b"RIFF" and raw[8:12] == b"WAVE":
@@ -187,14 +228,16 @@ def convert_audio_to_16k_wav_bytes(audio_path: Path) -> bytes:
         "-ar",
         "16000",
         "-f",
-        "wav",
+        "s16le",
         "-",
     ]
     proc = subprocess.run(cmd, capture_output=True, check=False)
-    if proc.returncode != 0 or not proc.stdout:
+    if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace")[-300:]
         raise RuntimeError(f"ffmpeg 转换 16kHz WAV 失败: {err}")
-    return proc.stdout
+    if not proc.stdout:
+        return _wrap_pcm_as_16k_wav(b"")
+    return _wrap_pcm_as_16k_wav(proc.stdout)
 
 
 def extract_segments_from_sauc_payload(
@@ -233,18 +276,52 @@ def extract_segments_from_sauc_payload(
     return []
 
 
-async def _transcribe_wav_via_sauc_async(
+def _classify_sauc_server_error(
+    code: int,
+    payload_msg: dict[str, Any] | None,
+    stage: str = "识别",
+) -> RuntimeError:
+    if code >= 50000000:
+        return SaucTransientError(
+            f"火山方舟语音识别{stage}服务暂时不可用 (code={code}): {payload_msg}"
+        )
+    return SaucClientError(
+        f"火山方舟语音识别{stage}失败 (code={code}): {payload_msg}"
+    )
+
+
+def _extract_ws_http_status(exc: BaseException) -> int | None:
+    response = getattr(exc, "response", None)
+    if response is not None and isinstance(getattr(response, "status_code", None), int):
+        return int(response.status_code)
+    status_code = getattr(exc, "status_code", None)
+    if isinstance(status_code, int):
+        return status_code
+    return None
+
+
+async def _transcribe_wav_via_sauc_once(
     wav_bytes: bytes,
     api_key: str,
     ws_url: str,
     resource_id: str,
     language: str | None = None,
     fallback_duration: float | None = None,
+    open_timeout: float = VOLCENGINE_SAUC_OPEN_TIMEOUT,
+    ack_timeout: float = VOLCENGINE_SAUC_ACK_TIMEOUT,
+    recv_timeout: float = VOLCENGINE_SAUC_RECV_TIMEOUT,
+    chunk_timeout: float = VOLCENGINE_SAUC_CHUNK_TIMEOUT,
+    slice_delay: float = 0.01,
 ) -> tuple[list[TranscriptSegment], str | None]:
     try:
         import websockets  # type: ignore
+        from websockets.exceptions import ConnectionClosedOK  # type: ignore
     except ImportError as exc:
         raise RuntimeError("缺少 websockets 依赖，请在 companion 目录运行 uv sync") from exc
+
+    # Skip empty WAV (header-only or empty payload)
+    if len(wav_bytes) <= 44:
+        return [], language
 
     req_id = str(uuid.uuid4())
     headers = {
@@ -255,67 +332,173 @@ async def _transcribe_wav_via_sauc_async(
         "X-Api-Sequence": "-1",
     }
 
-    # 200ms chunk at 16kHz mono 16-bit PCM = 6400 bytes; send in 32KB (~1s) slices for fast batch throughput
+    # 32KB (~1s of 16kHz 16-bit mono PCM) per frame balances upload throughput and responsiveness
     chunk_bytes = 32000
     slices = [wav_bytes[i : i + chunk_bytes] for i in range(0, len(wav_bytes), chunk_bytes)]
     if not slices:
         return [], language
 
-    last_payload: dict[str, Any] | None = None
+    async def _run_session() -> dict[str, Any] | None:
+        # Disable client-side WebSocket keepalive pings (ping_interval=None, ping_timeout=None):
+        # Volcengine OpenSpeech bigmodel_nostream pauses Pong responses while decoding buffered
+        # audio, which causes websockets' default 20s/20s ping timer to abort with 1011.
+        # Application-level open/ack/recv/chunk timeouts guard against hung connections instead.
+        async with websockets.connect(
+            ws_url,
+            additional_headers=headers,
+            max_size=16 * 1024 * 1024,
+            open_timeout=open_timeout,
+            close_timeout=10,
+            ping_interval=None,
+            ping_timeout=None,
+        ) as ws:
+            seq = 1
+            await ws.send(build_full_client_request(seq, language=language))
+            seq += 1
 
-    async with websockets.connect(
-        ws_url,
-        additional_headers=headers,
-        max_size=16 * 1024 * 1024,
-        open_timeout=20,
-        close_timeout=10,
-    ) as ws:
-        seq = 1
-        await ws.send(build_full_client_request(seq, language=language))
-        seq += 1
+            ack_raw = await asyncio.wait_for(ws.recv(), timeout=ack_timeout)
+            if isinstance(ack_raw, (bytes, bytearray)):
+                ack = parse_sauc_response(bytes(ack_raw))
+                if ack.code != 0:
+                    raise _classify_sauc_server_error(ack.code, ack.payload_msg, stage="握手")
 
-        # Wait for initial handshake ack
-        ack_raw = await asyncio.wait_for(ws.recv(), timeout=20)
-        if isinstance(ack_raw, (bytes, bytearray)):
-            ack = parse_sauc_response(bytes(ack_raw))
-            if ack.code != 0:
-                raise RuntimeError(
-                    f"火山方舟语音识别握手失败 (code={ack.code}): {ack.payload_msg}"
-                )
+            async def sender() -> None:
+                nonlocal seq
+                for idx, piece in enumerate(slices):
+                    is_last = idx == len(slices) - 1
+                    await ws.send(build_audio_only_request(seq, piece, is_last=is_last))
+                    if not is_last:
+                        seq += 1
+                        if slice_delay > 0:
+                            await asyncio.sleep(slice_delay)
 
-        async def sender() -> None:
-            nonlocal seq
-            for idx, piece in enumerate(slices):
-                is_last = idx == len(slices) - 1
-                await ws.send(build_audio_only_request(seq, piece, is_last=is_last))
-                if not is_last:
-                    seq += 1
-                    await asyncio.sleep(0.01)
+            async def receiver() -> dict[str, Any] | None:
+                last_payload: dict[str, Any] | None = None
+                received_last = False
+                while True:
+                    try:
+                        raw_msg = await asyncio.wait_for(ws.recv(), timeout=recv_timeout)
+                    except ConnectionClosedOK:
+                        break
+                    if not isinstance(raw_msg, (bytes, bytearray)):
+                        continue
+                    parsed = parse_sauc_response(bytes(raw_msg))
+                    if parsed.code != 0:
+                        raise _classify_sauc_server_error(parsed.code, parsed.payload_msg)
+                    if parsed.payload_msg:
+                        last_payload = parsed.payload_msg
+                    if parsed.is_last_package:
+                        received_last = True
+                        break
 
-        send_task = asyncio.create_task(sender())
-        try:
-            async for raw_msg in ws:
-                if not isinstance(raw_msg, (bytes, bytearray)):
-                    continue
-                parsed = parse_sauc_response(bytes(raw_msg))
-                if parsed.code != 0:
-                    raise RuntimeError(
-                        f"火山方舟语音识别错误 (code={parsed.code}): {parsed.payload_msg}"
+                if not received_last:
+                    raise SaucTransientError(
+                        "火山方舟 WebSocket 连接提前关闭，未收到完整识别结果"
                     )
-                if parsed.payload_msg:
-                    last_payload = parsed.payload_msg
-                if parsed.is_last_package:
-                    break
-        finally:
-            if not send_task.done():
-                send_task.cancel()
-            try:
-                await send_task
-            except asyncio.CancelledError:
-                pass
+                return last_payload
 
+            send_task = asyncio.create_task(sender())
+            recv_task = asyncio.create_task(receiver())
+            try:
+                done, _ = await asyncio.wait(
+                    {send_task, recv_task},
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+                if recv_task in done:
+                    if not send_task.done():
+                        send_task.cancel()
+                    try:
+                        await send_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    return recv_task.result()
+
+                send_exc = send_task.exception() if not send_task.cancelled() else None
+                if send_exc is not None:
+                    recv_task.cancel()
+                    try:
+                        await recv_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    raise send_exc
+
+                return await recv_task
+            finally:
+                for task in (send_task, recv_task):
+                    if not task.done():
+                        task.cancel()
+                for task in (send_task, recv_task):
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+    last_payload = await asyncio.wait_for(_run_session(), timeout=chunk_timeout)
     segments = extract_segments_from_sauc_payload(last_payload, fallback_duration=fallback_duration)
     return segments, language
+
+
+async def _transcribe_wav_via_sauc_async(
+    wav_bytes: bytes,
+    api_key: str,
+    ws_url: str,
+    resource_id: str,
+    language: str | None = None,
+    fallback_duration: float | None = None,
+    max_retries: int = VOLCENGINE_SAUC_MAX_RETRIES,
+    retry_base_delay: float = VOLCENGINE_SAUC_RETRY_BASE_DELAY,
+    on_retry: Callable[[int, int, Exception], None] | None = None,
+    open_timeout: float = VOLCENGINE_SAUC_OPEN_TIMEOUT,
+    ack_timeout: float = VOLCENGINE_SAUC_ACK_TIMEOUT,
+    recv_timeout: float = VOLCENGINE_SAUC_RECV_TIMEOUT,
+    chunk_timeout: float = VOLCENGINE_SAUC_CHUNK_TIMEOUT,
+    slice_delay: float = 0.01,
+) -> tuple[list[TranscriptSegment], str | None]:
+    try:
+        from websockets.exceptions import WebSocketException  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("缺少 websockets 依赖，请在 companion 目录运行 uv sync") from exc
+
+    attempts = max(1, max_retries)
+    last_error: Exception | None = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            return await _transcribe_wav_via_sauc_once(
+                wav_bytes=wav_bytes,
+                api_key=api_key,
+                ws_url=ws_url,
+                resource_id=resource_id,
+                language=language,
+                fallback_duration=fallback_duration,
+                open_timeout=open_timeout,
+                ack_timeout=ack_timeout,
+                recv_timeout=recv_timeout,
+                chunk_timeout=chunk_timeout,
+                slice_delay=slice_delay,
+            )
+        except SaucClientError:
+            raise
+        except (SaucTransientError, TimeoutError, asyncio.TimeoutError, OSError, WebSocketException) as exc:
+            http_status = _extract_ws_http_status(exc)
+            if http_status in (400, 401, 403, 404):
+                raise SaucClientError(
+                    f"火山方舟语音识别认证或请求失败 (HTTP {http_status})，请检查 API Key 与模型配置"
+                ) from exc
+
+            last_error = exc
+            if attempt >= attempts:
+                break
+            if on_retry is not None:
+                on_retry(attempt, attempts, exc)
+            delay = retry_base_delay * attempt
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+    detail = str(last_error) if last_error else "未知连接错误"
+    if isinstance(last_error, (TimeoutError, asyncio.TimeoutError)) and not detail:
+        detail = "等待服务响应超时"
+    raise RuntimeError(f"火山方舟语音识别失败（已尝试 {attempts} 次）：{detail}") from last_error
 
 
 def transcribe_volcengine_sauc_chunk(
@@ -325,6 +508,9 @@ def transcribe_volcengine_sauc_chunk(
     model: str,
     language: str | None = None,
     fallback_duration: float | None = None,
+    max_retries: int = VOLCENGINE_SAUC_MAX_RETRIES,
+    retry_base_delay: float = VOLCENGINE_SAUC_RETRY_BASE_DELAY,
+    on_retry: Callable[[int, int, Exception], None] | None = None,
 ) -> tuple[list[TranscriptSegment], str | None]:
     wav_bytes = convert_audio_to_16k_wav_bytes(audio_path)
     ws_url = resolve_volcengine_sauc_url(base_url)
@@ -337,5 +523,8 @@ def transcribe_volcengine_sauc_chunk(
             resource_id=resource_id,
             language=language,
             fallback_duration=fallback_duration,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
+            on_retry=on_retry,
         )
     )

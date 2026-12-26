@@ -1,4 +1,5 @@
 import { parseVideoUrl } from '../shared/transcript';
+import { buildCanonicalVideoUrl } from '../shared/videoResolver';
 import type { VideoInfo } from '../shared/types';
 
 function findActiveVideoElement(): HTMLVideoElement | null {
@@ -91,7 +92,7 @@ function extractVideoInfoFromDom(): VideoInfo | null {
     totalPages,
     title: title || parsed.rawId,
     author,
-    url: window.location.href,
+    url: buildCanonicalVideoUrl(parsed),
     duration,
   };
 }
@@ -348,7 +349,7 @@ function checkAndNotifyVideoChange(force = false): void {
   const info = extractVideoInfoFromDom();
   updateFloatingButtonVisibility(Boolean(info));
 
-  const sig = info ? `${info.platform}|${info.videoId}|${info.title}|${info.author}` : 'NONE';
+  const sig = info ? `${info.platform}|${info.videoId}` : 'NONE';
   if (!force && sig === lastReportedSignature) return;
   lastReportedSignature = sig;
 

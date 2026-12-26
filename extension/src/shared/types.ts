@@ -128,13 +128,25 @@ export interface CompanionHealthResponse {
   cache: { entries: number; size_bytes: number };
 }
 
+export type CompanionJobStatus =
+  | 'queued'
+  | 'downloading'
+  | 'converting'
+  | 'transcribing'
+  | 'completed'
+  | 'failed';
+
 export interface CompanionJobResponse {
   job_id: string;
-  status: 'queued' | 'downloading' | 'transcribing' | 'completed' | 'failed';
+  status: CompanionJobStatus;
   progress: number;
   message: string;
   cached?: boolean;
   error?: string | null;
+  chunk_current?: number | null;
+  chunk_total?: number | null;
+  elapsed_sec?: number;
+  engine?: SttEngine | null;
   result?: {
     segments: TranscriptSegment[];
     language?: string | null;

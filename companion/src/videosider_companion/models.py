@@ -6,7 +6,14 @@ from pydantic import BaseModel, Field
 
 PlatformType = Literal["youtube", "bilibili"]
 SttEngineType = Literal["local", "cloud"]
-JobStatusType = Literal["queued", "downloading", "transcribing", "completed", "failed"]
+JobStatusType = Literal[
+    "queued",
+    "downloading",
+    "converting",
+    "transcribing",
+    "completed",
+    "failed",
+]
 
 
 class TranscriptSegment(BaseModel):
@@ -49,6 +56,10 @@ class JobStateResponse(BaseModel):
     cached: bool = False
     error: str | None = None
     result: TranscriptionResult | None = None
+    chunk_current: int | None = None
+    chunk_total: int | None = None
+    elapsed_sec: float = 0.0
+    engine: SttEngineType | None = None
 
 
 class DependencyStatus(BaseModel):

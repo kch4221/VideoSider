@@ -24,7 +24,9 @@ import {
   getVideoKey,
   type AppSettings,
   type ChatMessage,
+  type CompanionJobStatus,
   type ProviderProfile,
+  type SttEngine,
   type SubtitleTrack,
   type SummaryPreset,
   type SummaryRecord,
@@ -32,6 +34,7 @@ import {
   type VideoCacheEntry,
   type VideoInfo,
 } from '../shared/types';
+import { shouldApplyAsyncVideoResult } from '../shared/videoResolver';
 import {
   fetchPlatformSubtitles,
   fetchSubtitleTrack,
@@ -46,6 +49,7 @@ import {
 } from './api';
 import { ChatTab } from './components/ChatTab';
 import { SettingsView } from './components/SettingsView';
+import { SttProgressBanner } from './components/SttProgressBanner';
 import { SummaryTab } from './components/SummaryTab';
 import { TranscriptTab } from './components/TranscriptTab';
 
@@ -82,17 +86,26 @@ export default function App() {
 
   // STT Job state
   const [sttRunning, setSttRunning] = useState(false);
+  const [sttStatus, setSttStatus] = useState<CompanionJobStatus>('queued');
   const [sttProgress, setSttProgress] = useState(0);
   const [sttMessage, setSttMessage] = useState<string | null>(null);
+  const [sttChunkCurrent, setSttChunkCurrent] = useState<number | null>(null);
+  const [sttChunkTotal, setSttChunkTotal] = useState<number | null>(null);
+  const [sttElapsedSec, setSttElapsedSec] = useState(0);
+  const [sttEngine, setSttEngine] = useState<SttEngine>('local');
 
   const summaryStreamRef = useRef<StreamHandle | null>(null);
   const chatStreamRef = useRef<StreamHandle | null>(null);
   const summaryRafRef = useRef<number | null>(null);
   const chatRafRef = useRef<number | null>(null);
   const currentVideoKeyRef = useRef<string | null>(null);
+  const currentVideoCidRef = useRef<number | undefined>(undefined);
+  const videoGenerationRef = useRef(0);
   const mountedRef = useRef(true);
   const sttSessionRef = useRef(0);
+  const sttStartedAtRef = useRef<number>(0);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const refreshQueuedRef = useRef(false);
 
   const cancelSummaryRaf = useCallback(() => {
     if (summaryRafRef.current !== null) {
@@ -195,14 +208,25 @@ export default function App() {
   );
 
   const loadPlatformSubtitlesForVideo = useCallback(
-    async (targetVideo: VideoInfo): Promise<TranscriptData | null> => {
+    async (targetVideo: VideoInfo, expectedGen?: number): Promise<TranscriptData | null> => {
       const key = getVideoKey(targetVideo);
+      const gen = expectedGen ?? videoGenerationRef.current;
       setTranscriptLoading(true);
       setTranscriptError(null);
       setTranscriptHint(null);
       try {
         const res = await fetchPlatformSubtitles(targetVideo);
-        if (currentVideoKeyRef.current !== key) return null;
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey: key,
+            targetGeneration: gen,
+            resultVideoKey: res.transcript?.videoKey,
+          })
+        ) {
+          return null;
+        }
         if (res.ok && res.transcript) {
           setTranscript(res.transcript);
           setTranscriptHint(null);
@@ -216,12 +240,26 @@ export default function App() {
         }
         return null;
       } catch (err) {
-        if (currentVideoKeyRef.current === key) {
+        if (
+          shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey: key,
+            targetGeneration: gen,
+          })
+        ) {
           setTranscriptError(err instanceof Error ? err.message : String(err));
         }
         return null;
       } finally {
-        if (currentVideoKeyRef.current === key) {
+        if (
+          shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey: key,
+            targetGeneration: gen,
+          })
+        ) {
           setTranscriptLoading(false);
         }
       }
@@ -229,18 +267,35 @@ export default function App() {
     [persistVideoCache]
   );
 
+  const resetSttUiState = useCallback(() => {
+    setSttRunning(false);
+    setSttStatus('queued');
+    setSttMessage(null);
+    setSttProgress(0);
+    setSttChunkCurrent(null);
+    setSttChunkTotal(null);
+    setSttElapsedSec(0);
+  }, []);
+
   const switchToVideo = useCallback(
     async (nextVideo: VideoInfo | null) => {
       const nextKey = nextVideo ? getVideoKey(nextVideo) : null;
-      if (nextKey === currentVideoKeyRef.current) {
-        // Still update metadata (title/author hydration) without wiping state
+      const cidChanged =
+        Boolean(nextVideo?.cid) &&
+        Boolean(currentVideoCidRef.current) &&
+        nextVideo?.cid !== currentVideoCidRef.current;
+
+      if (nextKey === currentVideoKeyRef.current && !cidChanged) {
+        // Still update verified metadata (title/author/cid hydration) without wiping state
         if (nextVideo) {
+          if (nextVideo.cid) currentVideoCidRef.current = nextVideo.cid;
           setVideo((prev) => (prev ? { ...prev, ...nextVideo } : nextVideo));
         }
         return;
       }
 
-      // Abort any in-flight streams and polling when switching videos
+      // Abort any in-flight streams, subtitle fetches, and STT polling when switching videos
+      const nextGen = ++videoGenerationRef.current;
       sttSessionRef.current += 1;
       cancelSummaryRaf();
       cancelChatRaf();
@@ -252,12 +307,11 @@ export default function App() {
       setChatStreaming(false);
       setChatStreamText('');
       setChatError(null);
-      setSttRunning(false);
-      setSttMessage(null);
-      setSttProgress(0);
+      resetSttUiState();
       setCurrentTime(0);
 
       currentVideoKeyRef.current = nextKey;
+      currentVideoCidRef.current = nextVideo?.cid;
       setVideo(nextVideo);
 
       if (!nextVideo || !nextKey) {
@@ -270,33 +324,51 @@ export default function App() {
       }
 
       const cached = await loadVideoCache(nextKey);
-      if (currentVideoKeyRef.current !== nextKey) return;
+      if (
+        !shouldApplyAsyncVideoResult({
+          currentKey: currentVideoKeyRef.current,
+          currentGeneration: videoGenerationRef.current,
+          targetKey: nextKey,
+          targetGeneration: nextGen,
+        })
+      ) {
+        return;
+      }
 
       setSummaries(cached?.summaries ?? {});
       setChatHistory(cached?.chatHistory ?? []);
 
-      if (cached?.transcript && cached.transcript.segments.length > 0) {
+      if (
+        cached?.transcript &&
+        cached.transcript.segments.length > 0 &&
+        cached.transcript.videoKey === nextKey
+      ) {
         setTranscript(cached.transcript);
         setTranscriptHint(null);
         setTranscriptError(null);
       } else {
         setTranscript(null);
-        void loadPlatformSubtitlesForVideo(nextVideo);
+        void loadPlatformSubtitlesForVideo(nextVideo, nextGen);
       }
     },
-    [loadPlatformSubtitlesForVideo, cancelSummaryRaf, cancelChatRaf]
+    [loadPlatformSubtitlesForVideo, cancelSummaryRaf, cancelChatRaf, resetSttUiState]
   );
 
   const refreshActiveVideo = useCallback(async () => {
     if (refreshInFlightRef.current) {
+      // Queue one follow-up refresh so rapid tab/SPA switches are never dropped
+      refreshQueuedRef.current = true;
       return refreshInFlightRef.current;
     }
     const run = (async () => {
       try {
-        const info = await getActiveVideo();
-        if (mountedRef.current) {
-          await switchToVideo(info);
-        }
+        do {
+          refreshQueuedRef.current = false;
+          const info = await getActiveVideo();
+          if (mountedRef.current) {
+            await switchToVideo(info);
+          }
+        } while (refreshQueuedRef.current && mountedRef.current);
       } catch {
         // ignore
       } finally {
@@ -393,21 +465,50 @@ export default function App() {
     [video?.tabId]
   );
 
+  // Live 1s elapsed ticker while STT is running
+  useEffect(() => {
+    if (!sttRunning) return;
+    const timer = window.setInterval(() => {
+      if (sttStartedAtRef.current > 0) {
+        const localElapsed = Math.floor((Date.now() - sttStartedAtRef.current) / 1000);
+        setSttElapsedSec((prev) => Math.max(prev, localElapsed));
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sttRunning]);
+
+  const handleCancelStt = useCallback(() => {
+    sttSessionRef.current += 1;
+    resetSttUiState();
+  }, [resetSttUiState]);
+
   // Run Companion STT (local mlx-whisper or cloud STT)
   const runCompanionStt = useCallback(
     async (force = false): Promise<TranscriptData | null> => {
       if (!video) return null;
       const targetVideo = video;
       const targetKey = getVideoKey(targetVideo);
+      const targetGen = videoGenerationRef.current;
       const sessionId = ++sttSessionRef.current;
       const isCurrentSession = () =>
         mountedRef.current &&
         sttSessionRef.current === sessionId &&
-        currentVideoKeyRef.current === targetKey;
+        shouldApplyAsyncVideoResult({
+          currentKey: currentVideoKeyRef.current,
+          currentGeneration: videoGenerationRef.current,
+          targetKey,
+          targetGeneration: targetGen,
+        });
 
+      sttStartedAtRef.current = Date.now();
       setSttRunning(true);
-      setSttProgress(10);
-      setSttMessage('正在提交语音转文字任务到 Companion...');
+      setSttStatus('queued');
+      setSttProgress(4);
+      setSttMessage('正在提交语音转文字任务到 Companion…');
+      setSttChunkCurrent(null);
+      setSttChunkTotal(null);
+      setSttElapsedSec(0);
+      setSttEngine(settings.stt.engine);
       setTranscriptError(null);
       setSummaryError(null);
 
@@ -422,17 +523,27 @@ export default function App() {
         }
 
         let job = startRes.data;
-        setSttProgress(job.progress ?? 15);
-        setSttMessage(job.message || '任务已创建...');
+        const applyJobState = (j: typeof job) => {
+          setSttStatus(j.status);
+          setSttProgress(j.progress ?? 10);
+          setSttMessage(j.message || '处理中…');
+          if (j.chunk_current !== undefined) setSttChunkCurrent(j.chunk_current ?? null);
+          if (j.chunk_total !== undefined) setSttChunkTotal(j.chunk_total ?? null);
+          if (typeof j.elapsed_sec === 'number' && Number.isFinite(j.elapsed_sec)) {
+            setSttElapsedSec((prev) => Math.max(prev, Math.floor(j.elapsed_sec!)));
+          }
+          if (j.engine) setSttEngine(j.engine);
+        };
+        applyJobState(job);
 
-        const MAX_POLL_ATTEMPTS = 600;
+        const MAX_POLL_ATTEMPTS = 900;
         let polls = 0;
         while (job.status !== 'completed' && job.status !== 'failed') {
           if (polls >= MAX_POLL_ATTEMPTS) {
             throw new Error('语音转文字任务等待超时，请检查 Companion 日志');
           }
           polls += 1;
-          await new Promise((r) => window.setTimeout(r, 1200));
+          await new Promise((r) => window.setTimeout(r, 1000));
           if (!isCurrentSession()) {
             return null;
           }
@@ -444,8 +555,7 @@ export default function App() {
             throw new Error(pollRes.error || '轮询 Companion 任务状态失败');
           }
           job = pollRes.data;
-          setSttProgress(job.progress ?? 40);
-          setSttMessage(job.message || '处理中...');
+          applyJobState(job);
         }
 
         if (job.status === 'failed') {
@@ -458,13 +568,15 @@ export default function App() {
         }
 
         const source = result.engine === 'cloud' ? 'cloud-stt' : 'local-mlx-whisper';
+        const existingTracks =
+          transcript && transcript.videoKey === targetKey ? transcript.tracks : undefined;
         const newTranscript: TranscriptData = {
           videoKey: targetKey,
           segments: result.segments,
           source,
           sourceLabel: result.source_label || getTranscriptSourceLabel(source),
           language: result.language ?? undefined,
-          tracks: transcript?.tracks,
+          tracks: existingTracks,
           fetchedAt: Date.now(),
         };
 
@@ -483,11 +595,11 @@ export default function App() {
         return null;
       } finally {
         if (isCurrentSession()) {
-          setSttRunning(false);
+          resetSttUiState();
         }
       }
     },
-    [video, settings.stt, transcript?.tracks, persistVideoCache]
+    [video, settings.stt, transcript, persistVideoCache, resetSttUiState]
   );
 
   // Generate streaming summary
@@ -499,9 +611,30 @@ export default function App() {
         return;
       }
 
-      let activeTranscript = explicitTranscript ?? transcript;
+      const targetVideo = video;
+      const targetKey = getVideoKey(targetVideo);
+      const targetGen = videoGenerationRef.current;
+
+      // Never accept a transcript belonging to a different video
+      const candidateTranscript = explicitTranscript ?? transcript;
+      let activeTranscript =
+        candidateTranscript && candidateTranscript.videoKey === targetKey
+          ? candidateTranscript
+          : null;
+
       if (!activeTranscript || activeTranscript.segments.length === 0) {
-        activeTranscript = await loadPlatformSubtitlesForVideo(video);
+        activeTranscript = await loadPlatformSubtitlesForVideo(targetVideo, targetGen);
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+            resultVideoKey: activeTranscript?.videoKey,
+          })
+        ) {
+          return;
+        }
         if (!activeTranscript || activeTranscript.segments.length === 0) {
           setSummaryError(
             '当前视频暂无平台字幕，请点击下方「使用语音转文字 (STT) 提取字幕并总结」。'
@@ -516,19 +649,35 @@ export default function App() {
       setSummaryStreamText('');
       setSummaryStreaming(true);
 
-      const targetVideo = video;
-      const targetKey = getVideoKey(targetVideo);
       const messages = buildSummaryMessages(targetVideo, activeTranscript.segments, preset);
 
       let accumulated = '';
       summaryStreamRef.current = startLlmStream(activeProvider, messages, {
         onDelta: (chunk) => {
-          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
+          if (
+            !mountedRef.current ||
+            !shouldApplyAsyncVideoResult({
+              currentKey: currentVideoKeyRef.current,
+              currentGeneration: videoGenerationRef.current,
+              targetKey,
+              targetGeneration: targetGen,
+            })
+          ) {
+            return;
+          }
           accumulated += chunk;
           if (summaryRafRef.current === null) {
             summaryRafRef.current = window.requestAnimationFrame(() => {
               summaryRafRef.current = null;
-              if (mountedRef.current && currentVideoKeyRef.current === targetKey) {
+              if (
+                mountedRef.current &&
+                shouldApplyAsyncVideoResult({
+                  currentKey: currentVideoKeyRef.current,
+                  currentGeneration: videoGenerationRef.current,
+                  targetKey,
+                  targetGeneration: targetGen,
+                })
+              ) {
                 setSummaryStreamText(accumulated);
               }
             });
@@ -536,7 +685,17 @@ export default function App() {
         },
         onDone: () => {
           cancelSummaryRaf();
-          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
+          if (
+            !mountedRef.current ||
+            !shouldApplyAsyncVideoResult({
+              currentKey: currentVideoKeyRef.current,
+              currentGeneration: videoGenerationRef.current,
+              targetKey,
+              targetGeneration: targetGen,
+            })
+          ) {
+            return;
+          }
           setSummaryStreaming(false);
           if (accumulated.trim()) {
             const record: SummaryRecord = {
@@ -554,7 +713,17 @@ export default function App() {
         },
         onError: (err) => {
           cancelSummaryRaf();
-          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
+          if (
+            !mountedRef.current ||
+            !shouldApplyAsyncVideoResult({
+              currentKey: currentVideoKeyRef.current,
+              currentGeneration: videoGenerationRef.current,
+              targetKey,
+              targetGeneration: targetGen,
+            })
+          ) {
+            return;
+          }
           setSummaryStreaming(false);
           setSummaryError(err);
         },
@@ -565,7 +734,7 @@ export default function App() {
 
   const handleRunSttAndSummarize = useCallback(async () => {
     const newTranscript = await runCompanionStt(false);
-    if (newTranscript) {
+    if (newTranscript && newTranscript.videoKey === currentVideoKeyRef.current) {
       await handleGenerateSummary(summaryPreset, newTranscript);
     }
   }, [runCompanionStt, handleGenerateSummary, summaryPreset]);
@@ -579,13 +748,26 @@ export default function App() {
         return;
       }
 
-      let activeTranscript = transcript;
-      if (!activeTranscript && !transcriptLoading && !transcriptHint) {
-        activeTranscript = await loadPlatformSubtitlesForVideo(video);
-      }
-
       const targetVideo = video;
       const targetKey = getVideoKey(targetVideo);
+      const targetGen = videoGenerationRef.current;
+
+      let activeTranscript =
+        transcript && transcript.videoKey === targetKey ? transcript : null;
+      if (!activeTranscript && !transcriptLoading && !transcriptHint) {
+        activeTranscript = await loadPlatformSubtitlesForVideo(targetVideo, targetGen);
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+            resultVideoKey: activeTranscript?.videoKey,
+          })
+        ) {
+          return;
+        }
+      }
 
       const userMsg: ChatMessage = {
         id: `u_${Date.now()}`,
@@ -613,12 +795,30 @@ export default function App() {
       let accumulated = '';
       chatStreamRef.current = startLlmStream(activeProvider, llmMessages, {
         onDelta: (chunk) => {
-          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
+          if (
+            !mountedRef.current ||
+            !shouldApplyAsyncVideoResult({
+              currentKey: currentVideoKeyRef.current,
+              currentGeneration: videoGenerationRef.current,
+              targetKey,
+              targetGeneration: targetGen,
+            })
+          ) {
+            return;
+          }
           accumulated += chunk;
           if (chatRafRef.current === null) {
             chatRafRef.current = window.requestAnimationFrame(() => {
               chatRafRef.current = null;
-              if (mountedRef.current && currentVideoKeyRef.current === targetKey) {
+              if (
+                mountedRef.current &&
+                shouldApplyAsyncVideoResult({
+                  currentKey: currentVideoKeyRef.current,
+                  currentGeneration: videoGenerationRef.current,
+                  targetKey,
+                  targetGeneration: targetGen,
+                })
+              ) {
                 setChatStreamText(accumulated);
               }
             });
@@ -626,7 +826,17 @@ export default function App() {
         },
         onDone: () => {
           cancelChatRaf();
-          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
+          if (
+            !mountedRef.current ||
+            !shouldApplyAsyncVideoResult({
+              currentKey: currentVideoKeyRef.current,
+              currentGeneration: videoGenerationRef.current,
+              targetKey,
+              targetGeneration: targetGen,
+            })
+          ) {
+            return;
+          }
           setChatStreaming(false);
           if (accumulated.trim()) {
             const assistantMsg: ChatMessage = {
@@ -643,7 +853,17 @@ export default function App() {
         },
         onError: (err) => {
           cancelChatRaf();
-          if (!mountedRef.current || currentVideoKeyRef.current !== targetKey) return;
+          if (
+            !mountedRef.current ||
+            !shouldApplyAsyncVideoResult({
+              currentKey: currentVideoKeyRef.current,
+              currentGeneration: videoGenerationRef.current,
+              targetKey,
+              targetGeneration: targetGen,
+            })
+          ) {
+            return;
+          }
           setChatStreaming(false);
           setChatError(err);
         },
@@ -665,25 +885,49 @@ export default function App() {
   const handleSelectTrack = useCallback(
     async (track: SubtitleTrack) => {
       if (!video) return;
+      const targetVideo = video;
+      const targetKey = getVideoKey(targetVideo);
+      const targetGen = videoGenerationRef.current;
+
       setTranscriptLoading(true);
       setTranscriptError(null);
       try {
-        const res = await fetchSubtitleTrack(video, track);
+        const res = await fetchSubtitleTrack(targetVideo, track);
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+            resultVideoKey: res.transcript?.videoKey,
+          })
+        ) {
+          return;
+        }
         if (res.ok && res.transcript) {
           const merged: TranscriptData = {
             ...res.transcript,
-            tracks: transcript?.tracks,
+            tracks: transcript && transcript.videoKey === targetKey ? transcript.tracks : undefined,
           };
           setTranscript(merged);
-          await persistVideoCache(video, { transcript: merged });
+          await persistVideoCache(targetVideo, { transcript: merged });
         } else if (res.error) {
           setTranscriptError(res.error);
         }
       } finally {
-        setTranscriptLoading(false);
+        if (
+          shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+          })
+        ) {
+          setTranscriptLoading(false);
+        }
       }
     },
-    [video, transcript?.tracks, persistVideoCache]
+    [video, transcript, persistVideoCache]
   );
 
   const handleSaveSettings = async (next: AppSettings) => {
@@ -892,6 +1136,20 @@ export default function App() {
             })}
           </nav>
 
+          {/* Prominent Live STT Progress Banner (consistently visible across all 3 tabs) */}
+          {sttRunning && (
+            <SttProgressBanner
+              status={sttStatus}
+              progress={sttProgress}
+              message={sttMessage}
+              chunkCurrent={sttChunkCurrent}
+              chunkTotal={sttChunkTotal}
+              elapsedSec={sttElapsedSec}
+              engine={sttEngine}
+              onCancel={handleCancelStt}
+            />
+          )}
+
           {/* Main Workspace */}
           <main className="flex-1 overflow-hidden">
             {activeTab === 'summary' && (
@@ -906,8 +1164,6 @@ export default function App() {
                 transcriptLoading={transcriptLoading}
                 transcriptHint={transcriptHint}
                 sttRunning={sttRunning}
-                sttMessage={sttMessage}
-                sttProgress={sttProgress}
                 hasActiveModel={Boolean(activeProvider.model.trim())}
                 onGenerate={(p) => void handleGenerateSummary(p)}
                 onStop={() => {
@@ -952,8 +1208,6 @@ export default function App() {
                 error={transcriptError}
                 currentTime={currentTime}
                 sttRunning={sttRunning}
-                sttProgress={sttProgress}
-                sttMessage={sttMessage}
                 onRefreshPlatform={() => video && void loadPlatformSubtitlesForVideo(video)}
                 onSelectTrack={(track) => void handleSelectTrack(track)}
                 onRunStt={(force) => void runCompanionStt(force)}

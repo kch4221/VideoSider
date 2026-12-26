@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import inspect
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -12,7 +13,36 @@ from .audio import (
     split_audio_if_needed,
 )
 from .models import CloudSttConfig, TranscriptSegment
-from .volcengine_asr import is_volcengine_ark_stt, transcribe_volcengine_sauc_chunk
+from .volcengine_asr import (
+    VOLCENGINE_SAUC_CHUNK_SECONDS,
+    is_volcengine_ark_stt,
+    transcribe_volcengine_sauc_chunk,
+)
+
+LOCAL_MLX_CHUNK_SECONDS = 120
+
+
+def _emit_progress(
+    callback: Callable[..., None] | None,
+    pct: int,
+    message: str,
+    chunk_current: int | None = None,
+    chunk_total: int | None = None,
+) -> None:
+    if callback is None:
+        return
+    try:
+        sig = inspect.signature(callback)
+        params = list(sig.parameters.values())
+        accepts_four = len(params) >= 4 or any(
+            p.kind == inspect.Parameter.VAR_POSITIONAL for p in params
+        )
+        if accepts_four:
+            callback(pct, message, chunk_current, chunk_total)
+        else:
+            callback(pct, message)
+    except (TypeError, ValueError):
+        callback(pct, message)
 
 
 def build_cloud_stt_url(base_url: str) -> str:
@@ -95,19 +125,12 @@ def parse_cloud_stt_response(
     return [], language
 
 
-def transcribe_local_mlx(
+def _run_mlx_whisper_single(
+    mlx_whisper_mod: Any,
     audio_path: Path,
-    model_name: str = "mlx-community/whisper-large-v3-turbo",
+    model_name: str,
     language: str | None = None,
 ) -> tuple[list[TranscriptSegment], str | None]:
-    """Run local mlx-whisper transcription on Apple Silicon."""
-    try:
-        import mlx_whisper  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "当前环境未安装 mlx-whisper（仅支持 Apple Silicon macOS）。请确认使用 Apple Silicon Python 并执行 uv sync。"
-        ) from exc
-
     kwargs: dict[str, Any] = {
         "path_or_hf_repo": model_name or "mlx-community/whisper-large-v3-turbo",
     }
@@ -115,7 +138,7 @@ def transcribe_local_mlx(
         kwargs["language"] = language.strip()
 
     try:
-        result = mlx_whisper.transcribe(str(audio_path), **kwargs)
+        result = mlx_whisper_mod.transcribe(str(audio_path), **kwargs)
     except Exception as exc:
         raise RuntimeError(
             f"mlx-whisper 转写失败（模型 {kwargs['path_or_hf_repo']}，首次使用会自动从 HuggingFace 下载模型权重）：{exc}"
@@ -139,6 +162,77 @@ def transcribe_local_mlx(
         segments.append(TranscriptSegment(start=0.0, end=5.0, text=result["text"].strip()))
 
     return segments, detected_lang
+
+
+def transcribe_local_mlx(
+    audio_path: Path,
+    model_name: str = "mlx-community/whisper-large-v3-turbo",
+    language: str | None = None,
+    work_dir: Path | None = None,
+    progress_callback: Callable[..., None] | None = None,
+    chunk_seconds: int = LOCAL_MLX_CHUNK_SECONDS,
+) -> tuple[list[TranscriptSegment], str | None]:
+    """Run local mlx-whisper transcription on Apple Silicon, chunking long audio for live progress."""
+    try:
+        import mlx_whisper  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "当前环境未安装 mlx-whisper（仅支持 Apple Silicon macOS）。请确认使用 Apple Silicon Python 并执行 uv sync。"
+        ) from exc
+
+    if work_dir is not None:
+        chunks = split_audio_if_needed(
+            audio_path,
+            work_dir,
+            max_bytes=10**12,
+            chunk_seconds=chunk_seconds,
+            max_duration_seconds=float(chunk_seconds),
+        )
+        total = len(chunks)
+        if total > 1:
+            chunk_results: list[tuple[float, list[TranscriptSegment]]] = []
+            detected_lang: str | None = language
+            for idx, chunk in enumerate(chunks, start=1):
+                pct = 36 + int(((idx - 1) / total) * 60)
+                _emit_progress(
+                    progress_callback,
+                    pct,
+                    f"本地 mlx-whisper 转写中：第 {idx}/{total} 段 ({pct}%)…",
+                    idx,
+                    total,
+                )
+                segs, lang = _run_mlx_whisper_single(
+                    mlx_whisper,
+                    chunk.path,
+                    model_name=model_name,
+                    language=language,
+                )
+                if lang and not detected_lang:
+                    detected_lang = lang
+                chunk_results.append((chunk.offset_seconds, segs))
+                done_pct = 36 + int((idx / total) * 60)
+                _emit_progress(
+                    progress_callback,
+                    done_pct,
+                    f"本地 mlx-whisper 转写中：已完成 {idx}/{total} 段 ({done_pct}%)…",
+                    idx,
+                    total,
+                )
+            return merge_chunk_segments(chunk_results), detected_lang
+
+    _emit_progress(
+        progress_callback,
+        45,
+        f"本地 mlx-whisper ({model_name}) 转写中…",
+        1,
+        1,
+    )
+    return _run_mlx_whisper_single(
+        mlx_whisper,
+        audio_path,
+        model_name=model_name,
+        language=language,
+    )
 
 
 def _post_cloud_chunk(
@@ -192,32 +286,100 @@ def transcribe_cloud_stt(
     language: str | None = None,
     max_bytes: int = DEFAULT_MAX_CLOUD_BYTES,
     http_client: httpx.Client | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
+    volc_chunk_seconds: int = VOLCENGINE_SAUC_CHUNK_SECONDS,
 ) -> tuple[list[TranscriptSegment], str | None]:
-    """Transcribe audio via Cloud STT (Volcengine Ark SAUC WebSocket or OpenAI-compatible HTTP) with automatic >20MB chunking."""
+    """Transcribe audio via Cloud STT (Volcengine Ark SAUC WebSocket or OpenAI-compatible HTTP) with automatic chunking."""
     if not cloud_config.api_key.strip():
         raise RuntimeError("云端 STT 需要填写 API Key，请前往扩展设置完善配置")
 
-    chunks = split_audio_if_needed(audio_path, work_dir, max_bytes=max_bytes)
+    use_volc_sauc = http_client is None and is_volcengine_ark_stt(
+        cloud_config.base_url, cloud_config.model
+    )
 
-    # Route Volcengine Ark Agent Plan (doubao-seed-asr-2.0) to native OpenSpeech SAUC WebSocket
-    # unless a custom mocked httpx client is explicitly injected for OpenAI HTTP testing.
-    if http_client is None and is_volcengine_ark_stt(cloud_config.base_url, cloud_config.model):
+    if use_volc_sauc:
+        chunks = split_audio_if_needed(
+            audio_path,
+            work_dir,
+            max_bytes=max_bytes,
+            chunk_seconds=volc_chunk_seconds,
+            max_duration_seconds=float(volc_chunk_seconds),
+        )
+        total = len(chunks)
         volc_results: list[tuple[float, list[TranscriptSegment]]] = []
         detected_lang: str | None = language
-        for chunk in chunks:
-            segs, lang = transcribe_volcengine_sauc_chunk(
-                audio_path=chunk.path,
-                api_key=cloud_config.api_key,
-                base_url=cloud_config.base_url,
-                model=cloud_config.model,
-                language=language,
-                fallback_duration=chunk.duration_seconds,
-            )
+
+        for idx, chunk in enumerate(chunks, start=1):
+            base_pct = 36 + int(((idx - 1) / max(1, total)) * 60)
+            if total > 1:
+                _emit_progress(
+                    progress_callback,
+                    base_pct,
+                    f"云端转写中：第 {idx}/{total} 段 ({base_pct}%)…",
+                    idx,
+                    total,
+                )
+            else:
+                _emit_progress(
+                    progress_callback,
+                    50,
+                    f"正在使用云端 STT ({cloud_config.model}) 转写…",
+                    1,
+                    1,
+                )
+
+            def _make_retry_cb(seg_idx: int, seg_pct: int) -> Callable[[int, int, Exception], None]:
+                def _on_retry(attempt: int, max_attempts: int, _exc: Exception) -> None:
+                    if total > 1:
+                        _emit_progress(
+                            progress_callback,
+                            seg_pct,
+                            f"云端转写中：第 {seg_idx}/{total} 段（第 {attempt + 1}/{max_attempts} 次重试）…",
+                            seg_idx,
+                            total,
+                        )
+                    else:
+                        _emit_progress(
+                            progress_callback,
+                            seg_pct,
+                            f"云端转写重试中（第 {attempt + 1}/{max_attempts} 次）…",
+                            1,
+                            1,
+                        )
+
+                return _on_retry
+
+            try:
+                segs, lang = transcribe_volcengine_sauc_chunk(
+                    audio_path=chunk.path,
+                    api_key=cloud_config.api_key,
+                    base_url=cloud_config.base_url,
+                    model=cloud_config.model,
+                    language=language,
+                    fallback_duration=chunk.duration_seconds,
+                    on_retry=_make_retry_cb(idx, base_pct),
+                )
+            except Exception as exc:
+                if total > 1:
+                    raise RuntimeError(f"第 {idx}/{total} 段转写失败：{exc}") from exc
+                raise
+
             if lang and not detected_lang:
                 detected_lang = lang
             volc_results.append((chunk.offset_seconds, segs))
+            if total > 1:
+                done_pct = 36 + int((idx / total) * 60)
+                _emit_progress(
+                    progress_callback,
+                    done_pct,
+                    f"云端转写中：已完成 {idx}/{total} 段 ({done_pct}%)…",
+                    idx,
+                    total,
+                )
+
         return merge_chunk_segments(volc_results), detected_lang
 
+    chunks = split_audio_if_needed(audio_path, work_dir, max_bytes=max_bytes)
     endpoint = build_cloud_stt_url(cloud_config.base_url)
 
     owns_client = http_client is None
@@ -225,9 +387,27 @@ def transcribe_cloud_stt(
 
     chunk_results: list[tuple[float, list[TranscriptSegment]]] = []
     detected_language: str | None = language
+    total = len(chunks)
 
     try:
-        for chunk in chunks:
+        for idx, chunk in enumerate(chunks, start=1):
+            pct = 36 + int(((idx - 1) / max(1, total)) * 60)
+            if total > 1:
+                _emit_progress(
+                    progress_callback,
+                    pct,
+                    f"云端转写中：第 {idx}/{total} 段 ({pct}%)…",
+                    idx,
+                    total,
+                )
+            else:
+                _emit_progress(
+                    progress_callback,
+                    50,
+                    f"正在使用云端 STT ({cloud_config.model}) 转写…",
+                    1,
+                    1,
+                )
             segs, lang = _post_cloud_chunk(
                 client=client,
                 endpoint=endpoint,
@@ -240,6 +420,15 @@ def transcribe_cloud_stt(
             if lang and not detected_language:
                 detected_language = lang
             chunk_results.append((chunk.offset_seconds, segs))
+            if total > 1:
+                done_pct = 36 + int((idx / total) * 60)
+                _emit_progress(
+                    progress_callback,
+                    done_pct,
+                    f"云端转写中：已完成 {idx}/{total} 段 ({done_pct}%)…",
+                    idx,
+                    total,
+                )
     finally:
         if owns_client:
             client.close()

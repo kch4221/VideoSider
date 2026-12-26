@@ -74,6 +74,15 @@ export function parseVideoUrl(urlString: string): ParsedVideoUrl | null {
       const id = bangumiMatch[1];
       return { platform: 'bilibili', videoId: id, rawId: id, page: 1 };
     }
+
+    // Watch Later / Medialist / Collection URLs: /list/watchlater?bvid=BV1xx&p=2
+    const queryBvid = url.searchParams.get('bvid');
+    if (queryBvid && /^BV[0-9A-Za-z]+$/i.test(queryBvid)) {
+      const pRaw = Number.parseInt(url.searchParams.get('p') || '1', 10);
+      const page = Number.isFinite(pRaw) && pRaw > 0 ? pRaw : 1;
+      const videoId = page > 1 ? `${queryBvid}_p${page}` : queryBvid;
+      return { platform: 'bilibili', videoId, rawId: queryBvid, bvid: queryBvid, page };
+    }
   }
 
   return null;

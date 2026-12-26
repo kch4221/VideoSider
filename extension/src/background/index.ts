@@ -1,7 +1,6 @@
 import { fetchProviderModels, normalizeBaseUrl, streamChatCompletion } from '../shared/llm';
 import type { BackgroundRequest, StreamPortRequest } from '../shared/messages';
 import {
-  extractTracksFromYtPlayerResponse,
   extractWbiKeyFromUrl,
   extractYouTubePlayerResponseFromHtml,
   parseBilibiliSubtitleBody,
@@ -12,6 +11,11 @@ import {
   pickPreferredSubtitleTrack,
   signBilibiliWbiParams,
 } from '../shared/transcript';
+import {
+  buildCanonicalVideoUrl,
+  extractVerifiedYouTubePlayerResponse,
+  resolveBilibiliVideoMetadata,
+} from '../shared/videoResolver';
 import {
   getTranscriptSourceLabel,
   getVideoKey,
@@ -127,34 +131,125 @@ async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
   return tab ?? null;
 }
 
+async function readBilibiliInitialStateFromTab(tabId: number): Promise<unknown | null> {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: () => {
+        const w = window as unknown as {
+          __INITIAL_STATE__?: {
+            bvid?: string;
+            aid?: number | string;
+            cid?: number;
+            p?: number;
+            videoData?: {
+              bvid?: string;
+              aid?: number | string;
+              cid?: number;
+              title?: string;
+              duration?: number;
+              owner?: { name?: string };
+              pages?: Array<{ cid?: number; page?: number; part?: string; duration?: number }>;
+            };
+          };
+        };
+        const st = w.__INITIAL_STATE__;
+        if (!st || typeof st !== 'object') return null;
+        const vd = st.videoData;
+        return {
+          bvid: st.bvid,
+          aid: st.aid,
+          cid: st.cid,
+          p: st.p,
+          videoData: vd
+            ? {
+                bvid: vd.bvid,
+                aid: vd.aid,
+                cid: vd.cid,
+                title: vd.title,
+                duration: vd.duration,
+                owner: vd.owner ? { name: vd.owner.name } : undefined,
+                pages: Array.isArray(vd.pages)
+                  ? vd.pages.map((p) => ({
+                      cid: p?.cid,
+                      page: p?.page,
+                      part: p?.part,
+                      duration: p?.duration,
+                    }))
+                  : undefined,
+              }
+            : undefined,
+        };
+      },
+    });
+    return results?.[0]?.result ?? null;
+  } catch {
+    return null;
+  }
+}
+
 async function resolveActiveVideoInfo(): Promise<VideoInfo | null> {
   const tab = await getActiveTab();
   if (!tab?.id || !tab.url) return null;
 
+  // tab.url is ALWAYS the single source of truth for the active video identity
   const parsed = parseVideoUrl(tab.url);
   if (!parsed) return null;
 
+  // Read lightweight DOM info (only trusted when its parsed videoId matches tab.url)
+  let domVideo: VideoInfo | null = null;
   try {
     const resp = (await chrome.tabs.sendMessage(tab.id, { type: 'GET_VIDEO_INFO' })) as
       | { ok?: boolean; video?: VideoInfo | null }
       | undefined;
-    if (resp?.ok && resp.video) {
-      return { ...resp.video, tabId: tab.id };
+    if (
+      resp?.ok &&
+      resp.video &&
+      resp.video.platform === parsed.platform &&
+      resp.video.videoId === parsed.videoId
+    ) {
+      domVideo = resp.video;
     }
   } catch {
     // Content script might not be injected yet (e.g., tab open before extension install)
   }
 
+  const fallbackTitle = (tab.title || parsed.rawId)
+    .replace(/^\(\d+\)\s*/, '')
+    .replace(/\s*-\s*YouTube$/i, '')
+    .replace(/_哔哩哔哩_bilibili$/i, '')
+    .replace(/\s*-\s*哔哩哔哩$/i, '')
+    .trim();
+
+  if (parsed.platform === 'bilibili') {
+    const initialState = await readBilibiliInitialStateFromTab(tab.id);
+    return resolveBilibiliVideoMetadata(parsed, {
+      initialState,
+      domFallback: {
+        title: domVideo?.title || fallbackTitle,
+        author: domVideo?.author || '',
+        duration: domVideo?.duration,
+        totalPages: domVideo?.totalPages,
+      },
+      tabId: tab.id,
+    });
+  }
+
+  // YouTube: verify ytInitialPlayerResponse matches current URL videoId; never use stale SPA state
+  const pageResp = await readYouTubePlayerResponseFromTab(tab.id);
+  const verifiedYt = pageResp
+    ? extractVerifiedYouTubePlayerResponse(pageResp, parsed.rawId)
+    : null;
+
   return {
-    platform: parsed.platform,
+    platform: 'youtube',
     videoId: parsed.videoId,
     rawId: parsed.rawId,
-    bvid: parsed.bvid,
-    aid: parsed.aid,
-    page: parsed.page,
-    title: (tab.title || parsed.rawId).replace(/\s*-\s*YouTube$/i, '').replace(/_哔哩哔哩_bilibili$/i, '').trim(),
-    author: '',
-    url: tab.url,
+    title: verifiedYt?.title?.trim() || domVideo?.title || fallbackTitle || parsed.rawId,
+    author: verifiedYt?.author?.trim() || domVideo?.author || '',
+    url: buildCanonicalVideoUrl(parsed),
+    duration: verifiedYt?.duration ?? domVideo?.duration,
     tabId: tab.id,
   };
 }
@@ -268,13 +363,13 @@ async function fetchYouTubeTrackSegments(trackUrl: string): Promise<TranscriptSe
 async function fetchYouTubeSubtitles(video: VideoInfo): Promise<{ transcript?: TranscriptData; hint?: string }> {
   let tracks: SubtitleTrack[] = [];
 
-  // 1. Try MAIN world ytInitialPlayerResponse if videoId matches current video
+  // 1. Try MAIN world ytInitialPlayerResponse ONLY if videoId strictly matches current URL video
   if (video.tabId) {
     const pageResp = await readYouTubePlayerResponseFromTab(video.tabId);
     if (pageResp) {
-      const extracted = extractTracksFromYtPlayerResponse(pageResp);
-      if (extracted.videoId === video.rawId && extracted.tracks.length > 0) {
-        tracks = extracted.tracks;
+      const verified = extractVerifiedYouTubePlayerResponse(pageResp, video.rawId);
+      if (verified && verified.tracks.length > 0) {
+        tracks = verified.tracks;
       }
     }
   }
@@ -287,8 +382,10 @@ async function fetchYouTubeSubtitles(video: VideoInfo): Promise<{ transcript?: T
       const html = await htmlResp.text();
       const playerResp = extractYouTubePlayerResponseFromHtml(html);
       if (playerResp) {
-        const extracted = extractTracksFromYtPlayerResponse(playerResp);
-        tracks = extracted.tracks;
+        const verified = extractVerifiedYouTubePlayerResponse(playerResp, video.rawId);
+        if (verified) {
+          tracks = verified.tracks;
+        }
       }
     }
   }
@@ -533,14 +630,19 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
   }
 
   if (rawMessage.type === 'VIDEO_CHANGED') {
-    if (sender.tab?.active) {
-      notifyUiPorts({
-        type: 'VIDEO_CHANGED',
-        video: rawMessage.video ? { ...rawMessage.video, tabId: sender.tab.id } : null,
-      });
-    }
-    sendResponse({ ok: true });
-    return false;
+    (async () => {
+      const activeTab = await getActiveTab();
+      if (sender.tab?.id && activeTab?.id === sender.tab.id) {
+        // Trigger authoritative resolution via resolveActiveVideoInfo so stale DOM / __INITIAL_STATE__ never leaks
+        notifyUiPorts({
+          type: 'ACTIVE_TAB_UPDATED',
+          tabId: sender.tab.id,
+          url: sender.tab.url,
+        });
+      }
+      sendResponse({ ok: true });
+    })();
+    return true;
   }
 
   if (rawMessage.type === 'GET_ACTIVE_VIDEO') {
@@ -657,9 +759,19 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
   if (rawMessage.type === 'COMPANION_START_TRANSCRIBE') {
     const { video, stt, force } = rawMessage;
     const base = normalizeBaseUrl(stt.companionUrl || 'http://127.0.0.1:18425');
+    // Always construct canonical URL from verified video identity so url and video_id are guaranteed atomic
+    const canonicalUrl = buildCanonicalVideoUrl({
+      platform: video.platform,
+      rawId: video.rawId,
+      bvid: video.bvid,
+      aid: video.aid,
+      page: video.page,
+    });
+    const canonicalParsed = parseVideoUrl(canonicalUrl);
+    const canonicalVideoId = canonicalParsed?.videoId ?? video.videoId;
     const body: Record<string, unknown> = {
-      url: video.url,
-      video_id: video.videoId,
+      url: canonicalUrl,
+      video_id: canonicalVideoId,
       platform: video.platform,
       engine: stt.engine,
       language: stt.language || null,
