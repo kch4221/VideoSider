@@ -1,18 +1,25 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
+  Crosshair,
   FileText,
   Loader2,
   Mic,
   RefreshCw,
   Search,
-  AlertTriangle,
-  Crosshair,
 } from 'lucide-react';
 import { formatTimestamp } from '../../shared/timestamps';
 import { formatTranscriptPlainText } from '../../shared/transcript';
-import type { SubtitleTrack, TranscriptData } from '../../shared/types';
+import {
+  getSttEngineDisplayLabel,
+  type SttJobSnapshot,
+  type SttSettings,
+  type SubtitleTrack,
+  type TranscriptData,
+} from '../../shared/types';
+import { SttProgressBanner } from './SttProgressBanner';
 
 interface TranscriptTabProps {
   transcript: TranscriptData | null;
@@ -21,9 +28,12 @@ interface TranscriptTabProps {
   error: string | null;
   currentTime: number;
   sttRunning: boolean;
+  sttJob: SttJobSnapshot | null;
+  sttSettings: SttSettings;
   onRefreshPlatform: () => void;
   onSelectTrack: (track: SubtitleTrack) => void;
   onRunStt: (force: boolean) => void;
+  onCancelStt: () => void;
   onSeek: (seconds: number) => void;
 }
 
@@ -34,9 +44,12 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
   error,
   currentTime,
   sttRunning,
+  sttJob,
+  sttSettings,
   onRefreshPlatform,
   onSelectTrack,
   onRunStt,
+  onCancelStt,
   onSeek,
 }) => {
   const [query, setQuery] = useState('');
@@ -66,7 +79,10 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
     }
     return segments
       .map((seg, idx) => ({ seg, idx }))
-      .filter(({ seg }) => seg.text.toLowerCase().includes(q) || formatTimestamp(seg.start).includes(q));
+      .filter(
+        ({ seg }) =>
+          seg.text.toLowerCase().includes(q) || formatTimestamp(seg.start).includes(q)
+      );
   }, [segments, query]);
 
   useEffect(() => {
@@ -88,6 +104,21 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
+      {/* Live STT banner mirrored on Subtitle tab */}
+      {sttRunning && sttJob && (
+        <SttProgressBanner
+          status={sttJob.status}
+          progress={sttJob.progress}
+          message={sttJob.message}
+          chunkCurrent={sttJob.chunkCurrent}
+          chunkTotal={sttJob.chunkTotal}
+          elapsedSec={sttJob.elapsedSec}
+          engine={sttJob.engine}
+          engineLabel={getSttEngineDisplayLabel(sttSettings, sttJob.engine)}
+          onCancel={onCancelStt}
+        />
+      )}
+
       {/* Toolbar */}
       <div className="shrink-0 space-y-2 border-b border-slate-200/80 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900/70">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -192,7 +223,7 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-2">
+      <div className="vs-scroll flex-1 overflow-y-auto px-2.5 py-2">
         {error && (
           <div className="mb-2.5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[12px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -210,7 +241,7 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
               className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-[12px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
             >
               <Mic className="h-3.5 w-3.5" />
-              <span>使用语音转文字 (STT) 重新提取</span>
+              <span>使用语音转文字 (STT) 提取字幕</span>
             </button>
           </div>
         )}
@@ -270,7 +301,9 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
         )}
 
         {segments.length > 0 && filtered.length === 0 && (
-          <p className="py-8 text-center text-[12.5px] text-slate-400">未找到匹配「{query}」的字幕</p>
+          <p className="py-8 text-center text-[12.5px] text-slate-400">
+            未找到匹配「{query}」的字幕
+          </p>
         )}
       </div>
     </div>

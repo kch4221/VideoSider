@@ -14,26 +14,13 @@ async function run() {
   }
   mkdirSync(distDir, { recursive: true });
 
-  console.log('[VideoSider] Building Side Panel UI...');
-  await build({
-    root: rootDir,
-    base: './',
-    plugins: [react()],
-    build: {
-      outDir: 'dist',
-      emptyOutDir: false,
-      rollupOptions: {
-        input: {
-          sidepanel: resolve(rootDir, 'sidepanel.html'),
-        },
-      },
-    },
-  });
-
   console.log('[VideoSider] Building MV3 Background Service Worker...');
   await build({
     root: rootDir,
     configFile: false,
+    define: {
+      'process.env.NODE_ENV': JSON.stringify('production'),
+    },
     build: {
       outDir: 'dist',
       emptyOutDir: false,
@@ -50,13 +37,21 @@ async function run() {
     },
   });
 
-  console.log('[VideoSider] Building Content Script...');
+  console.log('[VideoSider] Building Shadow DOM Floating Card Content Script...');
   await build({
     root: rootDir,
     configFile: false,
+    plugins: [react()],
+    css: {
+      postcss: rootDir,
+    },
+    define: {
+      'process.env.NODE_ENV': JSON.stringify('production'),
+    },
     build: {
       outDir: 'dist',
       emptyOutDir: false,
+      cssCodeSplit: false,
       lib: {
         entry: resolve(rootDir, 'src/content/index.ts'),
         formats: ['iife'],

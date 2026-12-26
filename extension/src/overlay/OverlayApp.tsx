@@ -1,0 +1,1379 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  FileText,
+  GripHorizontal,
+  MessageSquare,
+  Minus,
+  Moon,
+  RefreshCw,
+  Settings,
+  Sparkles,
+  Sun,
+} from 'lucide-react';
+import { clampCardGeometry, getDefaultCardGeometry } from '../shared/floatingCard';
+import {
+  buildUnifiedChatMessages,
+  createPendingChatAction,
+  shouldPromptForStt,
+} from '../shared/prompts';
+import {
+  clearAllVideoCache,
+  clearCardGeometry,
+  DEFAULT_SETTINGS,
+  loadCardGeometry,
+  loadSettings,
+  loadVideoCache,
+  saveCardGeometry,
+  saveSettings,
+  saveVideoCache,
+} from '../shared/storage';
+import { formatTimestamp } from '../shared/timestamps';
+import {
+  getVideoKey,
+  type AppSettings,
+  type ChatActionKind,
+  type ChatMessage,
+  type FloatingCardGeometry,
+  type LlmJobSnapshot,
+  type PendingChatAction,
+  type ProviderProfile,
+  type SttEngine,
+  type SttJobSnapshot,
+  type SubtitleTrack,
+  type TabJobsState,
+  type TranscriptData,
+  type VideoCacheEntry,
+  type VideoInfo,
+} from '../shared/types';
+import { shouldApplyAsyncVideoResult } from '../shared/videoResolver';
+import {
+  cancelBackgroundLlmJob,
+  cancelBackgroundSttJob,
+  clearSettledTabJobs,
+  connectTabChannel,
+  fetchPlatformSubtitles,
+  fetchSubtitleTrack,
+  getTabJobState,
+  notifyVideoNavigated,
+  resolveTabVideo,
+  startBackgroundLlmJob,
+  startBackgroundSttJob,
+  testLlmProvider,
+  type TabChannelHandle,
+} from './api';
+import { ChatTab } from './components/ChatTab';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { FloatingCardShell } from './components/FloatingCardShell';
+import { SettingsView } from './components/SettingsView';
+import { TranscriptTab } from './components/TranscriptTab';
+import { extractVideoInfoFromDom, getPlaybackTimeFromDom, seekVideoInDom } from './videoDom';
+
+type MainTab = 'chat' | 'transcript';
+
+function isSttSnapshotActive(job: SttJobSnapshot | null): boolean {
+  if (!job) return false;
+  return (
+    job.status === 'submitting' ||
+    job.status === 'queued' ||
+    job.status === 'downloading' ||
+    job.status === 'converting' ||
+    job.status === 'transcribing'
+  );
+}
+
+function buildSttProgressChatMessage(job: SttJobSnapshot): ChatMessage {
+  const id = job.progressMessageId || `stt_prog_${job.jobId}`;
+  return {
+    id,
+    role: 'assistant',
+    content: job.message,
+    createdAt: job.startedAt,
+    kind: 'stt_progress',
+    sttProgress: {
+      jobId: job.jobId,
+      status: job.status,
+      progress: job.progress,
+      message: job.message,
+      engine: job.engine,
+      chunkCurrent: job.chunkCurrent,
+      chunkTotal: job.chunkTotal,
+      elapsedSec: job.elapsedSec,
+      error: job.error,
+      segmentCount: job.transcript?.segments.length,
+      sourceLabel: job.transcript?.sourceLabel,
+      pendingAction: job.pendingAction,
+    },
+  };
+}
+
+function sanitizeChatHistoryForStorage(messages: ChatMessage[]): ChatMessage[] {
+  return messages.filter((m) => {
+    // Do not persist unresolved ephemeral prompts or half-running spinners across full browser restarts
+    if (m.kind === 'stt_prompt' && !m.sttPrompt?.resolution) return false;
+    if (m.kind === 'stt_progress') {
+      return m.sttProgress?.status === 'completed';
+    }
+    return true;
+  });
+}
+
+export interface OverlayAppProps {
+  videoUrl: string;
+  videoIdentityKey: string;
+  openSignal: number;
+  toggleSignal: number;
+}
+
+export const OverlayApp: React.FC<OverlayAppProps> = ({
+  videoUrl,
+  videoIdentityKey,
+  openSignal,
+  toggleSignal,
+}) => {
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [isDark, setIsDark] = useState(false);
+
+  const [cardOpen, setCardOpen] = useState(false);
+  const [geometry, setGeometry] = useState<FloatingCardGeometry>(() =>
+    getDefaultCardGeometry({ width: window.innerWidth, height: window.innerHeight })
+  );
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [showModelMenu, setShowModelMenu] = useState(false);
+  const [activeTab, setActiveTab] = useState<MainTab>('chat');
+
+  const [video, setVideo] = useState<VideoInfo | null>(() => extractVideoInfoFromDom());
+  const [transcript, setTranscript] = useState<TranscriptData | null>(null);
+  const [transcriptLoading, setTranscriptLoading] = useState(false);
+  const [transcriptHint, setTranscriptHint] = useState<string | null>(null);
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+
+  const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
+  const [llmJob, setLlmJob] = useState<LlmJobSnapshot | null>(null);
+  const [sttJob, setSttJob] = useState<SttJobSnapshot | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+
+  const currentVideoKeyRef = useRef<string | null>(null);
+  const videoGenerationRef = useRef(0);
+  const transcriptCheckedRef = useRef(false);
+  const chatHistoryRef = useRef<ChatMessage[]>([]);
+  const mountedRef = useRef(true);
+  const channelRef = useRef<TabChannelHandle | null>(null);
+  const prevOpenSignalRef = useRef(openSignal);
+  const prevToggleSignalRef = useRef(toggleSignal);
+
+  useEffect(() => {
+    chatHistoryRef.current = chatHistory;
+  }, [chatHistory]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      channelRef.current?.dispose();
+      channelRef.current = null;
+    };
+  }, []);
+
+  // Respond to Chrome toolbar icon toggle/open commands
+  useEffect(() => {
+    if (openSignal !== prevOpenSignalRef.current) {
+      prevOpenSignalRef.current = openSignal;
+      setCardOpen(true);
+    }
+  }, [openSignal]);
+
+  useEffect(() => {
+    if (toggleSignal !== prevToggleSignalRef.current) {
+      prevToggleSignalRef.current = toggleSignal;
+      setCardOpen((prev) => !prev);
+    }
+  }, [toggleSignal]);
+
+  const showToast = useCallback((message: string, durationMs = 2200) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const activeProvider: ProviderProfile =
+    settings.providers.find((p) => p.id === settings.activeProviderId) ?? settings.providers[0];
+
+  // Resolve light/dark theme inside Shadow DOM (never mutating host page <html>)
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const compute = () => {
+      const dark = settings.theme === 'dark' || (settings.theme === 'system' && mq.matches);
+      setIsDark(dark);
+    };
+    compute();
+    mq.addEventListener('change', compute);
+    return () => mq.removeEventListener('change', compute);
+  }, [settings.theme]);
+
+  // Load settings, card geometry, and quiet Magpie model auto-discovery
+  useEffect(() => {
+    void (async () => {
+      const [loadedSettings, savedGeom] = await Promise.all([
+        loadSettings(),
+        loadCardGeometry(),
+      ]);
+      if (!mountedRef.current) return;
+
+      setSettings(loadedSettings);
+      setSettingsLoaded(true);
+
+      if (savedGeom) {
+        setGeometry(
+          clampCardGeometry(savedGeom, {
+            width: window.innerWidth,
+            height: window.innerHeight,
+          })
+        );
+      }
+
+      const active = loadedSettings.providers.find(
+        (p) => p.id === loadedSettings.activeProviderId
+      );
+      if (active && active.type === 'magpie' && !active.model) {
+        try {
+          const res = await testLlmProvider(active);
+          if (mountedRef.current && res.ok && res.models && res.models.length > 0) {
+            const updated: AppSettings = {
+              ...loadedSettings,
+              providers: loadedSettings.providers.map((p) =>
+                p.id === active.id
+                  ? { ...p, models: res.models, model: res.models?.[0] ?? '' }
+                  : p
+              ),
+            };
+            setSettings(updated);
+            await saveSettings(updated);
+          }
+        } catch {
+          // Magpie may not be running; user can configure manually in Settings
+        }
+      }
+    })();
+
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string
+    ) => {
+      if (area !== 'local') return;
+      if (changes.videosider_settings_v1?.newValue) {
+        void loadSettings().then((next) => {
+          if (mountedRef.current) setSettings(next);
+        });
+      }
+    };
+    chrome.storage.onChanged.addListener(onStorageChange);
+    return () => chrome.storage.onChanged.removeListener(onStorageChange);
+  }, []);
+
+  const persistVideoCache = useCallback(
+    async (
+      targetVideo: VideoInfo,
+      patch: Partial<Pick<VideoCacheEntry, 'transcript' | 'chatHistory'>>
+    ) => {
+      try {
+        const key = getVideoKey(targetVideo);
+        const existing = await loadVideoCache(key);
+        const next: VideoCacheEntry = {
+          videoInfo: targetVideo,
+          transcript: patch.transcript !== undefined ? patch.transcript : existing?.transcript,
+          chatHistory:
+            patch.chatHistory !== undefined
+              ? sanitizeChatHistoryForStorage(patch.chatHistory)
+              : existing?.chatHistory,
+          updatedAt: Date.now(),
+        };
+        await saveVideoCache(key, next);
+      } catch (err) {
+        console.warn('[VideoSider] Failed to persist video cache:', err);
+      }
+    },
+    []
+  );
+
+  // Apply an incoming background LLM job snapshot into local React state seamlessly
+  const applyLlmSnapshot = useCallback((job: LlmJobSnapshot | null) => {
+    if (!mountedRef.current) return;
+    if (job && job.videoKey !== currentVideoKeyRef.current) return;
+
+    setLlmJob(job);
+    if (!job) return;
+
+    if (job.status === 'running') {
+      setChatError(null);
+      return;
+    }
+
+    if (job.status === 'completed') {
+      setChatError(null);
+      if (job.accumulatedText.trim().length > 0) {
+        setChatHistory((prev) => {
+          const existsIdx = prev.findIndex((m) => m.id === job.assistantMessageId);
+          const assistantMsg: ChatMessage = {
+            id: job.assistantMessageId,
+            role: 'assistant',
+            content: job.accumulatedText,
+            createdAt: job.completedAt ?? job.updatedAt,
+            kind: 'text',
+          };
+          if (existsIdx >= 0) {
+            if (prev[existsIdx].content === assistantMsg.content) return prev;
+            const copy = [...prev];
+            copy[existsIdx] = assistantMsg;
+            return copy;
+          }
+          return [...prev, assistantMsg];
+        });
+      }
+      return;
+    }
+
+    if (job.status === 'error' && job.error) {
+      setChatError(job.error);
+    }
+  }, []);
+
+  // Apply an incoming background STT job snapshot into local React state + inline chat progress card
+  const applySttSnapshot = useCallback((job: SttJobSnapshot | null) => {
+    if (!mountedRef.current) return;
+    if (job && job.videoKey !== currentVideoKeyRef.current) return;
+
+    setSttJob(job);
+    if (!job) return;
+
+    const progressMsg = buildSttProgressChatMessage(job);
+    setChatHistory((prev) => {
+      const idx = prev.findIndex((m) => m.id === progressMsg.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = progressMsg;
+        return copy;
+      }
+      return [...prev, progressMsg];
+    });
+
+    if (job.status === 'completed' && job.transcript && job.transcript.segments.length > 0) {
+      transcriptCheckedRef.current = true;
+      setTranscript((prev) => ({
+        ...job.transcript!,
+        tracks:
+          job.transcript!.tracks ??
+          (prev && prev.videoKey === job.videoKey ? prev.tracks : undefined),
+      }));
+      setTranscriptHint(null);
+      setTranscriptError(null);
+    } else if (job.status === 'failed' && job.error) {
+      setTranscriptError(job.error);
+    }
+  }, []);
+
+  const applyTabJobsState = useCallback(
+    (state: TabJobsState) => {
+      if (!mountedRef.current || state.videoKey !== currentVideoKeyRef.current) return;
+      applySttSnapshot(state.sttJob);
+      applyLlmSnapshot(state.llmJob);
+    },
+    [applyLlmSnapshot, applySttSnapshot]
+  );
+
+  const loadPlatformSubtitlesForVideo = useCallback(
+    async (targetVideo: VideoInfo, expectedGen?: number): Promise<TranscriptData | null> => {
+      const key = getVideoKey(targetVideo);
+      const gen = expectedGen ?? videoGenerationRef.current;
+      setTranscriptLoading(true);
+      setTranscriptError(null);
+      setTranscriptHint(null);
+      try {
+        const res = await fetchPlatformSubtitles(targetVideo);
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey: key,
+            targetGeneration: gen,
+            resultVideoKey: res.transcript?.videoKey,
+          })
+        ) {
+          return null;
+        }
+        transcriptCheckedRef.current = true;
+        if (res.ok && res.transcript) {
+          setTranscript(res.transcript);
+          setTranscriptHint(null);
+          await persistVideoCache(targetVideo, { transcript: res.transcript });
+          return res.transcript;
+        }
+        if (res.hint) {
+          setTranscriptHint(res.hint);
+        } else if (res.error) {
+          setTranscriptError(res.error);
+        }
+        return null;
+      } catch (err) {
+        if (
+          shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey: key,
+            targetGeneration: gen,
+          })
+        ) {
+          transcriptCheckedRef.current = true;
+          setTranscriptError(err instanceof Error ? err.message : String(err));
+        }
+        return null;
+      } finally {
+        if (
+          shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey: key,
+            targetGeneration: gen,
+          })
+        ) {
+          setTranscriptLoading(false);
+        }
+      }
+    },
+    [persistVideoCache]
+  );
+
+  // Handle genuine video navigation on THIS tab (NEVER triggered by tab focus/blur or other tabs!)
+  useEffect(() => {
+    if (!settingsLoaded || !videoIdentityKey) return;
+
+    const prevKey = currentVideoKeyRef.current;
+    const isGenuineVideoChange = prevKey !== videoIdentityKey;
+
+    if (!isGenuineVideoChange) {
+      return;
+    }
+
+    const nextGen = ++videoGenerationRef.current;
+    currentVideoKeyRef.current = videoIdentityKey;
+    transcriptCheckedRef.current = false;
+
+    // Inform background so ONLY old videoKey jobs on THIS tab are cancelled
+    void notifyVideoNavigated(videoIdentityKey);
+
+    // Tear down old port and connect fresh per-tab channel for the new videoKey
+    channelRef.current?.dispose();
+    channelRef.current = connectTabChannel(videoIdentityKey, (event) => {
+      if (!mountedRef.current || currentVideoKeyRef.current !== videoIdentityKey) return;
+      if (event.type === 'STATE_SYNC') {
+        applyTabJobsState(event.state);
+      } else if (event.type === 'LLM_JOB_UPDATE') {
+        applyLlmSnapshot(event.job);
+      } else if (event.type === 'STT_JOB_UPDATE') {
+        applySttSnapshot(event.job);
+      }
+    });
+
+    // Reset per-video UI state cleanly before hydrating cache + background jobs
+    setTranscript(null);
+    setTranscriptHint(null);
+    setTranscriptError(null);
+    setChatHistory([]);
+    setLlmJob(null);
+    setSttJob(null);
+    setChatError(null);
+    setCurrentTime(0);
+
+    const domFallback = extractVideoInfoFromDom();
+    if (domFallback && getVideoKey(domFallback) === videoIdentityKey) {
+      setVideo(domFallback);
+    }
+
+    void (async () => {
+      // 1. Resolve authoritative video metadata for THIS tab
+      const resolved = await resolveTabVideo(videoUrl, {
+        title: domFallback?.title,
+        author: domFallback?.author,
+        duration: domFallback?.duration,
+        totalPages: domFallback?.totalPages,
+      }).catch(() => domFallback);
+
+      if (
+        !mountedRef.current ||
+        !shouldApplyAsyncVideoResult({
+          currentKey: currentVideoKeyRef.current,
+          currentGeneration: videoGenerationRef.current,
+          targetKey: videoIdentityKey,
+          targetGeneration: nextGen,
+        })
+      ) {
+        return;
+      }
+
+      const activeVideo = resolved ?? domFallback;
+      if (activeVideo) {
+        setVideo(activeVideo);
+      }
+
+      // 2. Load cached transcript & chat history
+      const cached = await loadVideoCache(videoIdentityKey);
+      if (
+        !mountedRef.current ||
+        !shouldApplyAsyncVideoResult({
+          currentKey: currentVideoKeyRef.current,
+          currentGeneration: videoGenerationRef.current,
+          targetKey: videoIdentityKey,
+          targetGeneration: nextGen,
+        })
+      ) {
+        return;
+      }
+
+      if (cached?.chatHistory && cached.chatHistory.length > 0) {
+        setChatHistory((prev) => (prev.length === 0 ? cached.chatHistory! : prev));
+      }
+
+      let hasCachedTranscript = false;
+      if (
+        cached?.transcript &&
+        cached.transcript.segments.length > 0 &&
+        cached.transcript.videoKey === videoIdentityKey
+      ) {
+        hasCachedTranscript = true;
+        transcriptCheckedRef.current = true;
+        setTranscript(cached.transcript);
+        setTranscriptHint(null);
+        setTranscriptError(null);
+      }
+
+      // 3. Immediately sync any in-flight/recent background jobs for (thisTab, videoIdentityKey)
+      const stateRes = await getTabJobState(videoIdentityKey).catch(() => null);
+      if (
+        mountedRef.current &&
+        stateRes?.ok &&
+        stateRes.state &&
+        shouldApplyAsyncVideoResult({
+          currentKey: currentVideoKeyRef.current,
+          currentGeneration: videoGenerationRef.current,
+          targetKey: videoIdentityKey,
+          targetGeneration: nextGen,
+        })
+      ) {
+        applyTabJobsState(stateRes.state);
+        if (stateRes.state.sttJob?.transcript?.segments?.length) {
+          hasCachedTranscript = true;
+        }
+      }
+
+      // 4. Fetch platform subtitles in background if not already cached
+      if (!hasCachedTranscript && activeVideo) {
+        void loadPlatformSubtitlesForVideo(activeVideo, nextGen);
+      }
+    })();
+  }, [
+    settingsLoaded,
+    videoIdentityKey,
+    videoUrl,
+    applyTabJobsState,
+    applyLlmSnapshot,
+    applySttSnapshot,
+    loadPlatformSubtitlesForVideo,
+  ]);
+
+  // Tab-Switch Return Resilience:
+  // When user switches back to this tab, NEVER abort anything — immediately snap to
+  // the latest background LLM stream buffer and STT progress state!
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const key = currentVideoKeyRef.current;
+      if (!key) return;
+
+      channelRef.current?.syncNow();
+      void getTabJobState(key)
+        .then((res) => {
+          if (mountedRef.current && res?.ok && res.state && currentVideoKeyRef.current === key) {
+            applyTabJobsState(res.state);
+          }
+        })
+        .catch(() => {});
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+  }, [applyTabJobsState]);
+
+  const sttRunning = isSttSnapshotActive(sttJob);
+  const llmRunning = llmJob?.status === 'running';
+
+  // Smooth 1s elapsed timer while STT is running visibly
+  useEffect(() => {
+    if (!sttRunning || !sttJob) return;
+    const timer = window.setInterval(() => {
+      setSttJob((prev) => {
+        if (!prev || !isSttSnapshotActive(prev)) return prev;
+        const computed = Math.max(
+          prev.elapsedSec,
+          Math.floor((Date.now() - prev.startedAt) / 1000)
+        );
+        if (computed === prev.elapsedSec) return prev;
+        const next = { ...prev, elapsedSec: computed };
+        // Keep the inline chat progress card clock ticking smoothly too
+        const msgId = next.progressMessageId || `stt_prog_${next.jobId}`;
+        setChatHistory((history) =>
+          history.map((m) =>
+            m.id === msgId && m.sttProgress
+              ? { ...m, sttProgress: { ...m.sttProgress, elapsedSec: computed } }
+              : m
+          )
+        );
+        return next;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [sttRunning, sttJob?.jobId]);
+
+  // Direct in-page playback time sync while viewing Subtitle tab
+  useEffect(() => {
+    if (!cardOpen || activeTab !== 'transcript' || showSettings) return;
+    const update = () => {
+      const res = getPlaybackTimeFromDom();
+      if (res.ok) setCurrentTime(res.currentTime);
+    };
+    update();
+    const timer = window.setInterval(update, 900);
+    return () => window.clearInterval(timer);
+  }, [cardOpen, activeTab, showSettings]);
+
+  const handleSeek = useCallback(
+    (seconds: number) => {
+      setCurrentTime(seconds);
+      if (seekVideoInDom(seconds)) {
+        showToast(`已跳转至 ${formatTimestamp(seconds)}`);
+      }
+    },
+    [showToast]
+  );
+
+  // Launch LLM generation in the resilient Background Service Worker
+  const dispatchLlmChat = useCallback(
+    async (
+      targetVideo: VideoInfo,
+      activeTranscript: TranscriptData | null,
+      historyBefore: ChatMessage[],
+      pendingAction: PendingChatAction,
+      userMessageId?: string
+    ) => {
+      if (!activeProvider.model.trim()) {
+        setChatError('请先在设置中配置并选择大模型');
+        return;
+      }
+
+      setChatError(null);
+      const llmMessages = buildUnifiedChatMessages(
+        targetVideo,
+        activeTranscript?.segments ?? [],
+        historyBefore,
+        pendingAction
+      );
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const assistantMessageId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const res = await startBackgroundLlmJob({
+        requestId,
+        video: targetVideo,
+        provider: activeProvider,
+        messages: llmMessages,
+        assistantMessageId,
+        userMessageId,
+      });
+
+      if (res.ok && res.job) {
+        applyLlmSnapshot(res.job);
+      } else {
+        setChatError(res.error || '启动 AI 对话请求失败');
+      }
+    },
+    [activeProvider, applyLlmSnapshot]
+  );
+
+  // Unified entry point for 「总结这个视频」, 「生成章节大纲」, and custom user chat input
+  const handleTriggerChatAction = useCallback(
+    async (action: ChatActionKind, customText?: string) => {
+      if (!video) return;
+      if (!activeProvider.model.trim()) {
+        setChatError('请先在设置中配置并选择大模型');
+        return;
+      }
+      if (llmRunning || sttRunning) return;
+
+      const pendingAction = createPendingChatAction(action, customText);
+      if (!pendingAction.displayText) return;
+
+      const targetVideo = video;
+      const targetKey = getVideoKey(targetVideo);
+      const targetGen = videoGenerationRef.current;
+
+      setChatError(null);
+
+      // Append user message bubble immediately and persist
+      const userMsg: ChatMessage = {
+        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        role: 'user',
+        content: pendingAction.displayText,
+        createdAt: Date.now(),
+        kind: 'text',
+      };
+
+      const historyBefore = chatHistoryRef.current;
+      const nextHistory = [...historyBefore, userMsg];
+      setChatHistory(nextHistory);
+      void persistVideoCache(targetVideo, { chatHistory: nextHistory });
+
+      // Ensure we've checked platform subtitles once before deciding whether to prompt STT
+      let activeTranscript =
+        transcript && transcript.videoKey === targetKey ? transcript : null;
+      if (!activeTranscript && !transcriptCheckedRef.current) {
+        activeTranscript = await loadPlatformSubtitlesForVideo(targetVideo, targetGen);
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+            resultVideoKey: activeTranscript?.videoKey,
+          })
+        ) {
+          return;
+        }
+      }
+
+      // REQUIREMENT 4: Intercept missing subtitles with an interactive in-chat STT confirmation card!
+      if (shouldPromptForStt(activeTranscript, false)) {
+        const promptCard: ChatMessage = {
+          id: `stt_prompt_${Date.now()}`,
+          role: 'assistant',
+          content: '',
+          createdAt: Date.now(),
+          kind: 'stt_prompt',
+          sttPrompt: {
+            pendingAction,
+            hint: transcriptHint ?? undefined,
+          },
+        };
+        setChatHistory((prev) => [...prev, promptCard]);
+        return;
+      }
+
+      await dispatchLlmChat(targetVideo, activeTranscript, historyBefore, pendingAction, userMsg.id);
+    },
+    [
+      video,
+      activeProvider.model,
+      llmRunning,
+      sttRunning,
+      transcript,
+      transcriptHint,
+      loadPlatformSubtitlesForVideo,
+      persistVideoCache,
+      dispatchLlmChat,
+    ]
+  );
+
+  // User clicked 「使用语音转文字 (STT) 并继续」 inside the chat prompt card
+  const handleAcceptSttPrompt = useCallback(
+    async (promptMessageId: string, pendingAction: PendingChatAction) => {
+      if (!video || sttRunning) return;
+
+      const progressMessageId = `stt_prog_${Date.now()}`;
+      const assistantMessageId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const historyBefore = chatHistoryRef.current;
+
+      // Resolve prompt card + insert live in-chat progress card immediately
+      setChatHistory((prev) => [
+        ...prev.map((m) =>
+          m.id === promptMessageId && m.sttPrompt
+            ? {
+                ...m,
+                sttPrompt: { ...m.sttPrompt, resolution: 'accepted_stt' as const },
+              }
+            : m
+        ),
+        {
+          id: progressMessageId,
+          role: 'assistant',
+          content: '正在提交语音转文字任务到 Companion…',
+          createdAt: Date.now(),
+          kind: 'stt_progress',
+          sttProgress: {
+            status: 'submitting',
+            progress: 4,
+            message: '正在提交语音转文字任务到 Companion…',
+            engine: settings.stt.engine,
+            elapsedSec: 0,
+            pendingAction,
+          },
+        },
+      ]);
+
+      const res = await startBackgroundSttJob({
+        video,
+        stt: settings.stt,
+        force: false,
+        progressMessageId,
+        autoFollowUp: {
+          provider: activeProvider,
+          video,
+          pendingAction,
+          historyBefore,
+          assistantMessageId,
+        },
+      });
+
+      if (res.ok && res.job) {
+        applySttSnapshot(res.job);
+      } else {
+        setChatHistory((prev) =>
+          prev.map((m) =>
+            m.id === progressMessageId && m.sttProgress
+              ? {
+                  ...m,
+                  sttProgress: {
+                    ...m.sttProgress,
+                    status: 'failed',
+                    error: res.error || '无法启动语音转文字任务',
+                    message: res.error || '无法启动语音转文字任务',
+                  },
+                }
+              : m
+          )
+        );
+      }
+    },
+    [video, sttRunning, settings.stt, activeProvider, applySttSnapshot]
+  );
+
+  // User clicked 「仅直接对话（不提取字幕）」 inside the chat prompt card
+  const handleBypassSttPrompt = useCallback(
+    async (promptMessageId: string, pendingAction: PendingChatAction) => {
+      if (!video || llmRunning) return;
+
+      const historyBefore = chatHistoryRef.current;
+      setChatHistory((prev) =>
+        prev.map((m) =>
+          m.id === promptMessageId && m.sttPrompt
+            ? {
+                ...m,
+                sttPrompt: { ...m.sttPrompt, resolution: 'bypassed_direct' as const },
+              }
+            : m
+        )
+      );
+
+      await dispatchLlmChat(video, null, historyBefore, pendingAction);
+    },
+    [video, llmRunning, dispatchLlmChat]
+  );
+
+  // Manual STT launch from Subtitle tab (also mirrors live progress card into AI Chat!)
+  const handleRunManualStt = useCallback(
+    async (force: boolean) => {
+      if (!video || sttRunning) return;
+
+      const progressMessageId = `stt_prog_${Date.now()}`;
+      setTranscriptError(null);
+
+      const res = await startBackgroundSttJob({
+        video,
+        stt: settings.stt,
+        force,
+        progressMessageId,
+      });
+
+      if (res.ok && res.job) {
+        applySttSnapshot(res.job);
+      } else {
+        setTranscriptError(res.error || '启动语音转文字失败');
+      }
+    },
+    [video, sttRunning, settings.stt, applySttSnapshot]
+  );
+
+  // Retry STT directly from a failed/cancelled inline chat card
+  const handleRetryStt = useCallback(
+    async (progressMessageId: string, pendingAction?: PendingChatAction) => {
+      if (!video || sttRunning) return;
+
+      const assistantMessageId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const historyBefore = chatHistoryRef.current;
+
+      setChatHistory((prev) =>
+        prev.map((m) =>
+          m.id === progressMessageId
+            ? {
+                ...m,
+                content: '正在重新提交语音转文字任务…',
+                sttProgress: {
+                  status: 'submitting',
+                  progress: 4,
+                  message: '正在重新提交语音转文字任务…',
+                  engine: settings.stt.engine,
+                  elapsedSec: 0,
+                  error: null,
+                  pendingAction,
+                },
+              }
+            : m
+        )
+      );
+
+      const res = await startBackgroundSttJob({
+        video,
+        stt: settings.stt,
+        force: false,
+        progressMessageId,
+        autoFollowUp: pendingAction
+          ? {
+              provider: activeProvider,
+              video,
+              pendingAction,
+              historyBefore,
+              assistantMessageId,
+            }
+          : undefined,
+      });
+
+      if (res.ok && res.job) {
+        applySttSnapshot(res.job);
+      }
+    },
+    [video, sttRunning, settings.stt, activeProvider, applySttSnapshot]
+  );
+
+  const handleCancelStt = useCallback(() => {
+    const key = currentVideoKeyRef.current;
+    if (!key) return;
+    void cancelBackgroundSttJob(key);
+  }, []);
+
+  const handleStopLlm = useCallback(() => {
+    const key = currentVideoKeyRef.current;
+    if (!key) return;
+    void cancelBackgroundLlmJob(key, llmJob?.requestId);
+  }, [llmJob?.requestId]);
+
+  const handleSelectTrack = useCallback(
+    async (track: SubtitleTrack) => {
+      if (!video) return;
+      const targetVideo = video;
+      const targetKey = getVideoKey(targetVideo);
+      const targetGen = videoGenerationRef.current;
+
+      setTranscriptLoading(true);
+      setTranscriptError(null);
+      try {
+        const res = await fetchSubtitleTrack(targetVideo, track);
+        if (
+          !shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+            resultVideoKey: res.transcript?.videoKey,
+          })
+        ) {
+          return;
+        }
+        if (res.ok && res.transcript) {
+          const merged: TranscriptData = {
+            ...res.transcript,
+            tracks:
+              transcript && transcript.videoKey === targetKey ? transcript.tracks : undefined,
+          };
+          setTranscript(merged);
+          await persistVideoCache(targetVideo, { transcript: merged });
+        } else if (res.error) {
+          setTranscriptError(res.error);
+        }
+      } finally {
+        if (
+          shouldApplyAsyncVideoResult({
+            currentKey: currentVideoKeyRef.current,
+            currentGeneration: videoGenerationRef.current,
+            targetKey,
+            targetGeneration: targetGen,
+          })
+        ) {
+          setTranscriptLoading(false);
+        }
+      }
+    },
+    [video, transcript, persistVideoCache]
+  );
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    setSettings(next);
+    await saveSettings(next);
+  };
+
+  const handleSwitchSttEngine = async (engine: SttEngine) => {
+    const next: AppSettings = {
+      ...settings,
+      stt: { ...settings.stt, engine },
+    };
+    setSettings(next);
+    await saveSettings(next);
+  };
+
+  const handleQuickSwitchProvider = async (providerId: string) => {
+    const next: AppSettings = {
+      ...settings,
+      activeProviderId: providerId,
+    };
+    setSettings(next);
+    await saveSettings(next);
+    setShowModelMenu(false);
+  };
+
+  const toggleTheme = async () => {
+    const nextTheme = isDark ? 'light' : 'dark';
+    const next: AppSettings = { ...settings, theme: nextTheme };
+    setSettings(next);
+    await saveSettings(next);
+  };
+
+  const handleGeometryChange = useCallback(
+    (next: FloatingCardGeometry, persist: boolean) => {
+      setGeometry(next);
+      if (persist) {
+        void saveCardGeometry(next);
+      }
+    },
+    []
+  );
+
+  const handleResetCardGeometry = useCallback(async () => {
+    await clearCardGeometry();
+    const def = getDefaultCardGeometry({
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    setGeometry(def);
+    showToast('已重置悬浮卡片位置与大小');
+  }, [showToast]);
+
+  const handleRefreshVideoMetadata = useCallback(async () => {
+    const domFallback = extractVideoInfoFromDom();
+    const resolved = await resolveTabVideo(window.location.href, {
+      title: domFallback?.title,
+      author: domFallback?.author,
+      duration: domFallback?.duration,
+      totalPages: domFallback?.totalPages,
+    }).catch(() => domFallback);
+    if (mountedRef.current && resolved) {
+      setVideo(resolved);
+      if (!transcript) {
+        void loadPlatformSubtitlesForVideo(resolved);
+      }
+    }
+  }, [transcript, loadPlatformSubtitlesForVideo]);
+
+  const backgroundActivityLabel = useMemo(() => {
+    if (sttRunning && sttJob) {
+      return `STT ${Math.max(2, Math.min(100, Math.round(sttJob.progress)))}%`;
+    }
+    if (llmRunning) {
+      return 'AI 生成中…';
+    }
+    return null;
+  }, [sttRunning, sttJob, llmRunning]);
+
+  const headerBar = (
+    <header className="relative flex items-center justify-between border-b border-slate-200/80 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-brand-600 to-violet-600 text-white shadow-sm">
+          <Sparkles className="h-3.5 w-3.5" />
+        </div>
+        <span className="truncate text-[13.5px] font-bold tracking-tight text-slate-900 dark:text-white">
+          VideoSider
+        </span>
+        <GripHorizontal
+          className="ml-0.5 h-3.5 w-3.5 shrink-0 text-slate-300 dark:text-slate-600"
+          aria-hidden="true"
+        />
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
+        {/* Quick Model Switcher */}
+        <button
+          type="button"
+          onClick={() => setShowModelMenu((v) => !v)}
+          className="inline-flex max-w-[136px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          title={`${activeProvider.name}: ${activeProvider.model || '未选择模型'}`}
+        >
+          <span className="truncate">{activeProvider.model || activeProvider.name}</span>
+          <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void toggleTheme()}
+          className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          title="切换浅色/深色主题"
+        >
+          {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setShowModelMenu(false);
+            setShowSettings((v) => !v);
+          }}
+          className={`rounded-lg p-1.5 transition ${
+            showSettings
+              ? 'bg-brand-50 text-brand-600 dark:bg-brand-500/20 dark:text-brand-300'
+              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+          }`}
+          title="设置 (大模型 / STT)"
+        >
+          <Settings className="h-3.5 w-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setShowModelMenu(false);
+            setCardOpen(false);
+          }}
+          className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          title="收起为悬浮按钮（后台任务不会中断）"
+          aria-label="收起悬浮卡片"
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      {/* Quick Model Switcher Popover */}
+      {showModelMenu && (
+        <div
+          data-no-drag="true"
+          className="absolute right-3 top-11 z-30 w-64 rounded-xl border border-slate-200 bg-white p-2 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+        >
+          <div className="mb-1.5 px-1.5 text-[11px] font-semibold text-slate-400">
+            切换模型提供商
+          </div>
+          <div className="vs-scroll max-h-60 space-y-1 overflow-y-auto">
+            {settings.providers.map((p) => {
+              const isSelected = p.id === activeProvider.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => void handleQuickSwitchProvider(p.id)}
+                  className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition ${
+                    isSelected
+                      ? 'bg-brand-50 font-medium text-brand-700 dark:bg-brand-500/20 dark:text-brand-200'
+                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span className="truncate">{p.name}</span>
+                  <span className="ml-2 max-w-[100px] truncate font-mono text-[10.5px] opacity-70">
+                    {p.model || '未设'}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setShowModelMenu(false);
+              setShowSettings(true);
+            }}
+            className="mt-1.5 w-full rounded-lg border-t border-slate-100 pt-1.5 text-center text-[11.5px] font-medium text-brand-600 hover:underline dark:border-slate-800 dark:text-brand-400"
+          >
+            管理所有模型与 Magpie 网关 →
+          </button>
+        </div>
+      )}
+    </header>
+  );
+
+  return (
+    <ErrorBoundary>
+      <FloatingCardShell
+        open={cardOpen}
+        isDark={isDark}
+        geometry={geometry}
+        toastMessage={toastMessage}
+        backgroundActivityLabel={backgroundActivityLabel}
+        onOpen={() => setCardOpen(true)}
+        onGeometryChange={handleGeometryChange}
+        header={headerBar}
+      >
+        {showSettings ? (
+          <SettingsView
+            settings={settings}
+            onSave={handleSaveSettings}
+            onClearExtensionCache={async () => {
+              await clearAllVideoCache();
+              setChatHistory([]);
+              setTranscript(null);
+              transcriptCheckedRef.current = false;
+              showToast('已清空本地视频缓存');
+            }}
+            onResetCardGeometry={handleResetCardGeometry}
+            onBack={() => setShowSettings(false)}
+          />
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {/* Compact Video Context Strip */}
+            {video && (
+              <div className="shrink-0 border-b border-slate-200/80 bg-white/90 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-900/50">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide ${
+                          video.platform === 'youtube'
+                            ? 'bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300'
+                            : 'bg-pink-100 text-pink-700 dark:bg-pink-500/20 dark:text-pink-300'
+                        }`}
+                      >
+                        {video.platform === 'youtube' ? 'YouTube' : 'Bilibili'}
+                      </span>
+                      {video.page && video.page > 1 && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          P{video.page}
+                        </span>
+                      )}
+                      {video.author && (
+                        <span className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                          {video.author}
+                        </span>
+                      )}
+                    </div>
+                    <h1
+                      className="mt-0.5 truncate text-[12px] font-semibold text-slate-800 dark:text-slate-100"
+                      title={video.title}
+                    >
+                      {video.title}
+                    </h1>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshVideoMetadata()}
+                    className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    title="刷新当前视频信息"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Ultra-clean 2-Tab Navigation: AI 对话 (Default) | 字幕 */}
+            <nav className="grid shrink-0 grid-cols-2 border-b border-slate-200/80 bg-white px-2 dark:border-slate-800 dark:bg-slate-900">
+              {(
+                [
+                  ['chat', 'AI 对话', MessageSquare],
+                  ['transcript', '字幕', FileText],
+                ] as const
+              ).map(([id, label, Icon]) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setActiveTab(id)}
+                    className={`flex items-center justify-center gap-1.5 border-b-2 py-2 text-[12.5px] font-medium transition ${
+                      active
+                        ? 'border-brand-600 text-brand-600 dark:border-brand-400 dark:text-brand-300'
+                        : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{label}</span>
+                    {id === 'transcript' && transcript && transcript.segments.length > 0 && (
+                      <span className="rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        {transcript.segments.length}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Main View */}
+            <main className="min-h-0 flex-1 overflow-hidden">
+              {activeTab === 'chat' ? (
+                <ChatTab
+                  messages={chatHistory}
+                  streamingText={llmRunning ? llmJob?.accumulatedText ?? '' : ''}
+                  isStreaming={llmRunning}
+                  sttRunning={sttRunning}
+                  error={chatError}
+                  transcript={transcript}
+                  transcriptLoading={transcriptLoading}
+                  sttSettings={settings.stt}
+                  hasActiveModel={Boolean(activeProvider.model.trim())}
+                  onTriggerAction={(action, text) => void handleTriggerChatAction(action, text)}
+                  onAcceptSttPrompt={(id, pending) => void handleAcceptSttPrompt(id, pending)}
+                  onBypassSttPrompt={(id, pending) => void handleBypassSttPrompt(id, pending)}
+                  onSwitchSttEngine={(engine) => void handleSwitchSttEngine(engine)}
+                  onCancelStt={handleCancelStt}
+                  onRetryStt={(id, pending) => void handleRetryStt(id, pending)}
+                  onStopLlm={handleStopLlm}
+                  onClear={() => {
+                    setChatHistory([]);
+                    setChatError(null);
+                    setLlmJob(null);
+                    if (!sttRunning) {
+                      setSttJob(null);
+                    }
+                    if (video) {
+                      void clearSettledTabJobs(getVideoKey(video));
+                      void persistVideoCache(video, { chatHistory: [] });
+                    }
+                  }}
+                  onSeek={handleSeek}
+                  onOpenSettings={() => setShowSettings(true)}
+                />
+              ) : (
+                <TranscriptTab
+                  transcript={transcript}
+                  loading={transcriptLoading}
+                  hint={transcriptHint}
+                  error={transcriptError}
+                  currentTime={currentTime}
+                  sttRunning={sttRunning}
+                  sttJob={sttJob}
+                  sttSettings={settings.stt}
+                  onRefreshPlatform={() => video && void loadPlatformSubtitlesForVideo(video)}
+                  onSelectTrack={(track) => void handleSelectTrack(track)}
+                  onRunStt={(force) => void handleRunManualStt(force)}
+                  onCancelStt={handleCancelStt}
+                  onSeek={handleSeek}
+                />
+              )}
+            </main>
+          </div>
+        )}
+      </FloatingCardShell>
+    </ErrorBoundary>
+  );
+};

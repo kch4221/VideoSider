@@ -1,7 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { MarkdownWithTimestamps } from '../../sidepanel/components/MarkdownWithTimestamps';
+import { MarkdownWithTimestamps } from '../../overlay/components/MarkdownWithTimestamps';
 import { parseMarkdownBlocks } from '../markdown';
 
 describe('parseMarkdownBlocks (OOM crash regression & edge cases)', () => {

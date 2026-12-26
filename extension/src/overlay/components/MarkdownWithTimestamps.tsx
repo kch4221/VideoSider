@@ -14,7 +14,6 @@ function renderInlineWithTimestamps(
   onSeek: (seconds: number) => void,
   keyPrefix: string
 ): React.ReactNode[] {
-  // Split inline code first so timestamps inside code blocks stay literal
   const codeParts = text.split(/(`[^`]+`)/g);
   const output: React.ReactNode[] = [];
 
@@ -22,7 +21,6 @@ function renderInlineWithTimestamps(
     if (!part) return;
     if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
       const inner = part.slice(1, -1);
-      // If the LLM wrapped a timestamp like `[01:23]` in backticks, still make it clickable!
       const tsTokens = tokenizeTimestamps(inner);
       if (tsTokens.length === 1 && tsTokens[0].type === 'timestamp' && tsTokens[0].seconds !== undefined) {
         const sec = tsTokens[0].seconds;
@@ -52,7 +50,6 @@ function renderInlineWithTimestamps(
       return;
     }
 
-    // Handle **bold** segments
     const boldParts = part.split(/(\*\*[^*]+\*\*)/g);
     boldParts.forEach((bPart, bIdx) => {
       if (!bPart) return;

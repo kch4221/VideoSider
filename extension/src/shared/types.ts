@@ -53,12 +53,39 @@ export interface TranscriptData {
   hint?: string;
 }
 
-export type SummaryPreset = 'concise' | 'detailed' | 'takeaways';
+export type ChatActionKind = 'summarize_video' | 'chapter_outline' | 'custom';
 
-export interface SummaryRecord {
-  content: string;
-  model: string;
-  updatedAt: number;
+export interface PendingChatAction {
+  action: ChatActionKind;
+  /** Short user-facing label displayed in the user's chat bubble */
+  displayText: string;
+  /** Full prompt text sent to the LLM when executing */
+  promptText: string;
+}
+
+export type ChatMessageKind = 'text' | 'stt_prompt' | 'stt_progress';
+
+export interface SttPromptPayload {
+  pendingAction: PendingChatAction;
+  resolution?: 'accepted_stt' | 'bypassed_direct';
+  hint?: string;
+}
+
+export type SttJobLifecycleStatus = CompanionJobStatus | 'submitting' | 'cancelled';
+
+export interface SttProgressPayload {
+  jobId?: string;
+  status: SttJobLifecycleStatus;
+  progress: number;
+  message: string;
+  engine: SttEngine;
+  chunkCurrent?: number | null;
+  chunkTotal?: number | null;
+  elapsedSec: number;
+  error?: string | null;
+  segmentCount?: number;
+  sourceLabel?: string;
+  pendingAction?: PendingChatAction;
 }
 
 export interface ChatMessage {
@@ -66,12 +93,14 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   createdAt: number;
+  kind?: ChatMessageKind;
+  sttPrompt?: SttPromptPayload;
+  sttProgress?: SttProgressPayload;
 }
 
 export interface VideoCacheEntry {
   videoInfo: VideoInfo;
   transcript?: TranscriptData;
-  summaries?: Partial<Record<SummaryPreset, SummaryRecord>>;
   chatHistory?: ChatMessage[];
   updatedAt: number;
 }
@@ -108,7 +137,13 @@ export interface AppSettings {
   activeProviderId: string;
   providers: ProviderProfile[];
   stt: SttSettings;
-  defaultSummaryPreset: SummaryPreset;
+}
+
+export interface FloatingCardGeometry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 export interface LlmMessage {
@@ -156,6 +191,57 @@ export interface CompanionJobResponse {
   } | null;
 }
 
+export type LlmJobStatus = 'running' | 'completed' | 'error' | 'aborted';
+
+export interface LlmJobSnapshot {
+  requestId: string;
+  tabId: number;
+  videoKey: string;
+  status: LlmJobStatus;
+  accumulatedText: string;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  assistantMessageId: string;
+  userMessageId?: string;
+  model: string;
+}
+
+export interface SttAutoFollowUp {
+  provider: ProviderProfile;
+  video: VideoInfo;
+  pendingAction: PendingChatAction;
+  historyBefore: ChatMessage[];
+  userMessageId?: string;
+  assistantMessageId: string;
+}
+
+export interface SttJobSnapshot {
+  jobId: string;
+  tabId: number;
+  videoKey: string;
+  status: SttJobLifecycleStatus;
+  progress: number;
+  message: string;
+  error?: string | null;
+  chunkCurrent?: number | null;
+  chunkTotal?: number | null;
+  elapsedSec: number;
+  engine: SttEngine;
+  startedAt: number;
+  updatedAt: number;
+  transcript?: TranscriptData;
+  pendingAction?: PendingChatAction;
+  progressMessageId?: string;
+}
+
+export interface TabJobsState {
+  videoKey: string;
+  llmJob: LlmJobSnapshot | null;
+  sttJob: SttJobSnapshot | null;
+}
+
 export function getVideoKey(video: Pick<VideoInfo, 'platform' | 'videoId'>): string {
   return `${video.platform}:${video.videoId}`;
 }
@@ -175,4 +261,29 @@ export function getTranscriptSourceLabel(source: TranscriptSource): string {
     case 'cloud-stt':
       return '云端 STT';
   }
+}
+
+export function getSttEngineDisplayLabel(
+  stt: Pick<SttSettings, 'engine' | 'cloudBaseUrl' | 'cloudModel'>,
+  overrideEngine?: SttEngine
+): string {
+  const engine = overrideEngine ?? stt.engine;
+  if (engine === 'local') {
+    return '本地 mlx-whisper';
+  }
+  const base = (stt.cloudBaseUrl || '').toLowerCase();
+  const model = (stt.cloudModel || '').toLowerCase();
+  if (base.includes('volces.com') || model.includes('doubao')) {
+    return '云端 STT（火山方舟）';
+  }
+  if (base.includes('openai.com')) {
+    return '云端 STT（OpenAI）';
+  }
+  if (base.includes('groq.com')) {
+    return '云端 STT（Groq）';
+  }
+  if (base.includes('siliconflow')) {
+    return '云端 STT（SiliconFlow）';
+  }
+  return '云端 STT';
 }

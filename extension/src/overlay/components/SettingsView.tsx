@@ -8,6 +8,7 @@ import {
   Loader2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   Trash2,
   XCircle,
@@ -17,19 +18,15 @@ import type {
   CompanionHealthResponse,
   ProviderProfile,
   ProviderType,
-  SummaryPreset,
   ThemeMode,
 } from '../../shared/types';
-import {
-  checkCompanionHealth,
-  clearCompanionCache,
-  testLlmProvider,
-} from '../api';
+import { checkCompanionHealth, clearCompanionCache, testLlmProvider } from '../api';
 
 interface SettingsViewProps {
   settings: AppSettings;
   onSave: (next: AppSettings) => Promise<void>;
   onClearExtensionCache: () => Promise<void>;
+  onResetCardGeometry: () => Promise<void>;
   onBack: () => void;
 }
 
@@ -43,8 +40,14 @@ const PROVIDER_TYPE_LABELS: Record<ProviderType, string> = {
 };
 
 const LOCAL_WHISPER_MODELS = [
-  { id: 'mlx-community/whisper-large-v3-turbo', label: 'whisper-large-v3-turbo (推荐 · 速度与中文精度均衡)' },
-  { id: 'mlx-community/whisper-small-mlx', label: 'whisper-small-mlx (轻量快速 · 首次下载更小)' },
+  {
+    id: 'mlx-community/whisper-large-v3-turbo',
+    label: 'whisper-large-v3-turbo (推荐 · 速度与中文精度均衡)',
+  },
+  {
+    id: 'mlx-community/whisper-small-mlx',
+    label: 'whisper-small-mlx (轻量快速 · 首次下载更小)',
+  },
   { id: 'mlx-community/whisper-medium-mlx', label: 'whisper-medium-mlx (中量均衡)' },
 ];
 
@@ -55,14 +58,23 @@ const CLOUD_STT_PRESETS = [
     model: 'doubao-seed-asr-2.0',
   },
   { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'whisper-1' },
-  { name: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo' },
-  { name: 'SiliconFlow', baseUrl: 'https://api.siliconflow.cn/v1', model: 'FunAudioLLM/SenseVoiceSmall' },
+  {
+    name: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'whisper-large-v3-turbo',
+  },
+  {
+    name: 'SiliconFlow',
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    model: 'FunAudioLLM/SenseVoiceSmall',
+  },
 ];
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onSave,
   onClearExtensionCache,
+  onResetCardGeometry,
   onBack,
 }) => {
   const [section, setSection] = useState<Section>('llm');
@@ -72,11 +84,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [showCloudSttKey, setShowCloudSttKey] = useState(false);
   const [modelFilter, setModelFilter] = useState('');
 
-  // LLM connection test state
   const [testingLlm, setTestingLlm] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
-  // Companion health state
   const [checkingHealth, setCheckingHealth] = useState(false);
   const [health, setHealth] = useState<CompanionHealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
@@ -92,7 +102,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const updateSelectedProvider = (patch: Partial<ProviderProfile>) => {
     updateDraft((prev) => ({
       ...prev,
-      providers: prev.providers.map((p) => (p.id === selectedProvider.id ? { ...p, ...patch } : p)),
+      providers: prev.providers.map((p) =>
+        p.id === selectedProvider.id ? { ...p, ...patch } : p
+      ),
     }));
   };
 
@@ -197,20 +209,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-slate-50 dark:bg-slate-950">
-      {/* Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900">
+      {/* Settings Header */}
+      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[13px] font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
         >
           <ArrowLeft className="h-4 w-4" />
-          <span>返回工作区</span>
+          <span>返回对话</span>
         </button>
 
         <button
           type="button"
-          onClick={() => handleSave()}
+          onClick={() => void handleSave()}
           className="rounded-lg bg-brand-600 px-3 py-1.5 text-[12px] font-medium text-white shadow-sm transition hover:bg-brand-700"
         >
           {savedFlash ? '已保存 ✓' : '保存设置'}
@@ -244,10 +256,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Section Content */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-3">
+      <div className="vs-scroll flex-1 space-y-3 overflow-y-auto p-3">
         {section === 'llm' && (
           <>
-            {/* Provider Selector Pills */}
             <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-[12px] font-semibold text-slate-700 dark:text-slate-200">
@@ -289,7 +300,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            {/* Active Provider Editor */}
             <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex items-center justify-between">
                 <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] font-medium text-slate-700 dark:text-slate-200">
@@ -334,7 +344,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </label>
                 <select
                   value={selectedProvider.type}
-                  onChange={(e) => updateSelectedProvider({ type: e.target.value as ProviderType })}
+                  onChange={(e) =>
+                    updateSelectedProvider({ type: e.target.value as ProviderType })
+                  }
                   className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[12.5px] outline-none focus:border-brand-500 dark:border-slate-700 dark:bg-slate-800"
                 >
                   {(Object.keys(PROVIDER_TYPE_LABELS) as ProviderType[]).map((t) => (
@@ -428,7 +440,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {/* Model selection with search + manual fallback */}
               <div className="space-y-1.5">
                 <label className="block text-[11.5px] font-medium text-slate-600 dark:text-slate-400">
                   模型 ID（支持下拉选择或手动输入）
@@ -450,7 +461,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       placeholder={`筛选已拉取的 ${selectedProvider.models?.length} 个模型...`}
                       className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11.5px] outline-none focus:border-brand-500 dark:border-slate-700 dark:bg-slate-950"
                     />
-                    <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-950">
+                    <div className="vs-scroll max-h-36 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-1 dark:border-slate-700 dark:bg-slate-950">
                       {filteredModels.length === 0 ? (
                         <p className="py-2 text-center text-[11px] text-slate-400">无匹配模型</p>
                       ) : (
@@ -479,7 +490,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {section === 'stt' && (
           <>
-            {/* Companion Service Card */}
             <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
                 <Server className="h-4 w-4 text-brand-500" />
@@ -549,7 +559,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
-            {/* STT Engine Selection */}
             <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
               <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
                 <Cpu className="h-4 w-4 text-brand-500" />
@@ -726,7 +735,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               )}
 
-              {/* Common STT Options */}
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <div>
                   <label className="mb-1 block text-[11.5px] text-slate-500 dark:text-slate-400">
@@ -791,24 +799,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </select>
             </div>
 
-            <div>
-              <label className="mb-1 block text-[12px] font-medium text-slate-700 dark:text-slate-200">
-                默认总结模板
-              </label>
-              <select
-                value={draft.defaultSummaryPreset}
-                onChange={(e) =>
-                  updateDraft((prev) => ({
-                    ...prev,
-                    defaultSummaryPreset: e.target.value as SummaryPreset,
-                  }))
-                }
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[12.5px] outline-none dark:border-slate-700 dark:bg-slate-800"
+            <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => void onResetCardGeometry()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
               >
-                <option value="concise">精简总结</option>
-                <option value="detailed">详细章节大纲</option>
-                <option value="takeaways">核心观点与金句</option>
-              </select>
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>重置悬浮卡片默认位置与大小</span>
+              </button>
             </div>
 
             <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
@@ -818,7 +817,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[12px] font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>清空本地已缓存的视频总结与对话记录</span>
+                <span>清空本地已缓存的视频字幕与对话记录</span>
               </button>
             </div>
           </div>

@@ -1,0 +1,157 @@
+import { describe, expect, it } from 'vitest';
+import {
+  buildUnifiedChatMessages,
+  CHAT_QUICK_ACTIONS,
+  createPendingChatAction,
+  filterLlmHistory,
+  shouldPromptForStt,
+} from '../prompts';
+import {
+  getSttEngineDisplayLabel,
+  type ChatMessage,
+  type TranscriptData,
+  type VideoInfo,
+} from '../types';
+
+const SAMPLE_VIDEO: VideoInfo = {
+  platform: 'youtube',
+  videoId: 'abc123XYZ99',
+  rawId: 'abc123XYZ99',
+  title: '深入理解 TypeScript 类型系统',
+  author: 'TechTalks',
+  url: 'https://www.youtube.com/watch?v=abc123XYZ99',
+};
+
+const SAMPLE_TRANSCRIPT: TranscriptData = {
+  videoKey: 'youtube:abc123XYZ99',
+  segments: [
+    { start: 0, end: 8, text: '欢迎来到今天的 TypeScript 教程。' },
+    { start: 65, end: 78, text: '条件类型可以根据泛型参数动态推导结果类型。' },
+  ],
+  source: 'youtube-official',
+  sourceLabel: 'YouTube 官方字幕',
+  fetchedAt: 1700000000000,
+};
+
+describe('Unified AI Chat Prompts & Removal of 精简 / 金句 Presets', () => {
+  it('exposes only unified chat quick actions (总结这个视频 & 生成章节大纲) without 精简 or 金句', () => {
+    const labels = CHAT_QUICK_ACTIONS.map((a) => a.label);
+    const shortLabels = CHAT_QUICK_ACTIONS.map((a) => a.shortLabel);
+    expect(labels).toEqual(['总结这个视频', '生成章节大纲']);
+    expect(labels.join(' ')).not.toContain('精简');
+    expect(labels.join(' ')).not.toContain('金句');
+    expect(shortLabels.join(' ')).not.toContain('精简');
+    expect(shortLabels.join(' ')).not.toContain('金句');
+  });
+
+  it('builds structured summary & chapter outline prompts with [MM:SS] timestamp rules and transcript context', () => {
+    const summaryAction = createPendingChatAction('summarize_video');
+    expect(summaryAction.displayText).toBe('总结这个视频');
+
+    const messages = buildUnifiedChatMessages(
+      SAMPLE_VIDEO,
+      SAMPLE_TRANSCRIPT.segments,
+      [],
+      summaryAction
+    );
+    expect(messages[0].role).toBe('system');
+    expect(messages[0].content).toContain('[MM:SS]');
+    expect(messages[0].content).toContain('[01:05]');
+    expect(messages[0].content).toContain('条件类型');
+    expect(messages[messages.length - 1].role).toBe('user');
+    expect(messages[messages.length - 1].content).toContain('一句话总结');
+
+    const outlineAction = createPendingChatAction('chapter_outline');
+    const outlineMsgs = buildUnifiedChatMessages(
+      SAMPLE_VIDEO,
+      SAMPLE_TRANSCRIPT.segments,
+      [],
+      outlineAction
+    );
+    expect(outlineMsgs[outlineMsgs.length - 1].content).toContain('### [MM:SS] 章节名称');
+  });
+});
+
+describe('No-Subtitle Interception & In-Chat STT Prompt Flow', () => {
+  it('intercepts when transcript is missing or empty so empty transcript is never blindly sent to LLM', () => {
+    expect(shouldPromptForStt(null)).toBe(true);
+    expect(shouldPromptForStt(undefined)).toBe(true);
+    expect(
+      shouldPromptForStt({
+        ...SAMPLE_TRANSCRIPT,
+        segments: [],
+      })
+    ).toBe(true);
+
+    // When user explicitly chooses "仅直接对话（不提取字幕）", allow bypass
+    expect(shouldPromptForStt(null, true)).toBe(false);
+
+    // When transcript has real segments, proceed directly without prompting
+    expect(shouldPromptForStt(SAMPLE_TRANSCRIPT)).toBe(false);
+  });
+
+  it('filters interactive stt_prompt and stt_progress cards out of LLM conversation history', () => {
+    const history: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: '总结这个视频', createdAt: 1, kind: 'text' },
+      {
+        id: 'p1',
+        role: 'assistant',
+        content: '',
+        createdAt: 2,
+        kind: 'stt_prompt',
+        sttPrompt: {
+          pendingAction: createPendingChatAction('summarize_video'),
+          resolution: 'accepted_stt',
+        },
+      },
+      {
+        id: 'prog1',
+        role: 'assistant',
+        content: '语音转文字完成（共 2 条字幕）',
+        createdAt: 3,
+        kind: 'stt_progress',
+        sttProgress: {
+          status: 'completed',
+          progress: 100,
+          message: '完成',
+          engine: 'cloud',
+          elapsedSec: 12,
+          segmentCount: 2,
+        },
+      },
+      { id: 'a1', role: 'assistant', content: '这是总结内容 [01:05]', createdAt: 4, kind: 'text' },
+    ];
+
+    const filtered = filterLlmHistory(history);
+    expect(filtered).toEqual([
+      { role: 'user', content: '总结这个视频' },
+      { role: 'assistant', content: '这是总结内容 [01:05]' },
+    ]);
+  });
+
+  it('formats STT engine display labels cleanly for Volcengine Ark, OpenAI, and local mlx-whisper', () => {
+    expect(
+      getSttEngineDisplayLabel({
+        engine: 'cloud',
+        cloudBaseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3',
+        cloudModel: 'doubao-seed-asr-2.0',
+      })
+    ).toBe('云端 STT（火山方舟）');
+
+    expect(
+      getSttEngineDisplayLabel({
+        engine: 'local',
+        cloudBaseUrl: 'https://ark.cn-beijing.volces.com/api/plan/v3',
+        cloudModel: 'doubao-seed-asr-2.0',
+      })
+    ).toBe('本地 mlx-whisper');
+
+    expect(
+      getSttEngineDisplayLabel({
+        engine: 'cloud',
+        cloudBaseUrl: 'https://api.openai.com/v1',
+        cloudModel: 'whisper-1',
+      })
+    ).toBe('云端 STT（OpenAI）');
+  });
+});

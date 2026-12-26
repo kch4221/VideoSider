@@ -1,28 +1,31 @@
 import React from 'react';
 import { Loader2, X } from 'lucide-react';
-import type { CompanionJobStatus, SttEngine } from '../../shared/types';
+import type { SttEngine, SttJobLifecycleStatus } from '../../shared/types';
 
 export interface SttProgressBannerProps {
-  status: CompanionJobStatus;
+  status: SttJobLifecycleStatus;
   progress: number;
   message: string | null;
   chunkCurrent?: number | null;
   chunkTotal?: number | null;
   elapsedSec: number;
+  engineLabel: string;
   engine: SttEngine;
   onCancel: () => void;
 }
 
-const STAGE_LABEL: Record<CompanionJobStatus, string> = {
+export const STT_STAGE_LABELS: Record<SttJobLifecycleStatus, string> = {
+  submitting: '提交中',
   queued: '排队中',
   downloading: '下载音频',
   converting: '格式转换',
   transcribing: '语音转写',
   completed: '已完成',
   failed: '失败',
+  cancelled: '已取消',
 };
 
-function formatElapsed(sec: number): string {
+export function formatSttElapsed(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
@@ -37,11 +40,12 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
   chunkCurrent,
   chunkTotal,
   elapsedSec,
+  engineLabel,
   engine,
   onCancel,
 }) => {
   const clampedPct = Math.max(2, Math.min(100, Math.round(progress)));
-  const stageLabel = STAGE_LABEL[status] ?? '处理中';
+  const stageLabel = STT_STAGE_LABELS[status] ?? '处理中';
   const showChunks = Boolean(chunkTotal && chunkTotal > 1 && chunkCurrent && chunkCurrent > 0);
 
   return (
@@ -60,7 +64,7 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
                 : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200'
             }`}
           >
-            {engine === 'cloud' ? '云端 STT' : '本地 mlx-whisper'}
+            {engineLabel}
           </span>
           <span className="shrink-0 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-brand-700 ring-1 ring-inset ring-brand-200/80 dark:bg-slate-800/90 dark:text-brand-200 dark:ring-brand-500/30">
             {stageLabel}
@@ -74,7 +78,7 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
 
         <div className="flex shrink-0 items-center gap-2">
           <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
-            {formatElapsed(elapsedSec)}
+            {formatSttElapsed(elapsedSec)}
           </span>
           <span className="font-mono text-[11.5px] font-bold text-brand-700 dark:text-brand-300">
             {clampedPct}%
@@ -83,7 +87,7 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
             type="button"
             onClick={onCancel}
             className="inline-flex items-center gap-0.5 rounded-md border border-slate-200/90 bg-white/90 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
-            title="取消当前转写进度等待"
+            title="取消当前语音转文字"
           >
             <X className="h-3 w-3" />
             <span>取消</span>
@@ -91,15 +95,17 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
         </div>
       </div>
 
-      {/* Progress Bar */}
       <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-brand-200/70 dark:bg-slate-800">
         <div
-          className="h-full rounded-full bg-gradient-to-r from-brand-600 via-indigo-500 to-violet-500 transition-all duration-300 ease-out"
+          className="vs-progress-animated h-full rounded-full bg-gradient-to-r from-brand-600 via-violet-500 to-brand-600 transition-all duration-300 ease-out"
           style={{ width: `${clampedPct}%` }}
         />
       </div>
 
-      <p className="mt-1.5 truncate text-[11.5px] font-medium text-slate-700 dark:text-slate-200" title={message || undefined}>
+      <p
+        className="mt-1.5 truncate text-[11.5px] font-medium text-slate-700 dark:text-slate-200"
+        title={message || undefined}
+      >
         {message || '正在执行语音转文字…'}
       </p>
     </div>

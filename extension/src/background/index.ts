@@ -1,5 +1,11 @@
+import { isSupportedVideoUrl } from '../shared/floatingCard';
 import { fetchProviderModels, normalizeBaseUrl, streamChatCompletion } from '../shared/llm';
-import type { BackgroundRequest, StreamPortRequest } from '../shared/messages';
+import type {
+  BackgroundRequest,
+  TabChannelClientMessage,
+  TabChannelServerEvent,
+} from '../shared/messages';
+import { loadVideoCache, saveVideoCache } from '../shared/storage';
 import {
   extractWbiKeyFromUrl,
   extractYouTubePlayerResponseFromHtml,
@@ -12,62 +18,215 @@ import {
   signBilibiliWbiParams,
 } from '../shared/transcript';
 import {
+  getTranscriptSourceLabel,
+  getVideoKey,
+  type ChatMessage,
+  type CompanionHealthResponse,
+  type CompanionJobResponse,
+  type SttSettings,
+  type SubtitleTrack,
+  type TranscriptData,
+  type TranscriptSegment,
+  type VideoCacheEntry,
+  type VideoInfo,
+} from '../shared/types';
+import {
   buildCanonicalVideoUrl,
   extractVerifiedYouTubePlayerResponse,
   resolveBilibiliVideoMetadata,
 } from '../shared/videoResolver';
-import {
-  getTranscriptSourceLabel,
-  getVideoKey,
-  type CompanionHealthResponse,
-  type CompanionJobResponse,
-  type SubtitleTrack,
-  type TranscriptData,
-  type TranscriptSegment,
-  type VideoInfo,
-} from '../shared/types';
+import { BackgroundTaskManager, type PortEmitter } from './taskManager';
 
 // ---------------------------------------------------------------------------
-// Extension Lifecycle & Side Panel Behavior
+// Extension Action Click: Toggle Per-Tab Floating Card on Supported Video Tabs
 // ---------------------------------------------------------------------------
 
-function configureSidePanelBehavior(): void {
-  if (chrome.sidePanel?.setPanelBehavior) {
-    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {
-      // Ignore if unsupported
-    });
+chrome.action.onClicked.addListener((tab) => {
+  if (!tab.id || !tab.url || !isSupportedVideoUrl(tab.url)) {
+    return;
   }
-}
-
-chrome.runtime.onInstalled.addListener(() => {
-  configureSidePanelBehavior();
-});
-chrome.runtime.onStartup.addListener(() => {
-  configureSidePanelBehavior();
-});
-configureSidePanelBehavior();
-
-// Track active Side Panel connections so we can push tab/video updates cleanly
-const uiPorts = new Set<chrome.runtime.Port>();
-
-function notifyUiPorts(payload: Record<string, unknown>): void {
-  for (const port of uiPorts) {
+  const tabId = tab.id;
+  void (async () => {
     try {
-      port.postMessage(payload);
+      await chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_FLOATING_CARD' });
     } catch {
-      uiPorts.delete(port);
+      // Tab may have been open before extension reload; inject content script cleanly
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          files: ['content.js'],
+        });
+        await new Promise((r) => setTimeout(r, 150));
+        await chrome.tabs.sendMessage(tabId, { type: 'OPEN_FLOATING_CARD' });
+      } catch {
+        // Ignore restricted/closed tab errors
+      }
     }
+  })();
+});
+
+// ---------------------------------------------------------------------------
+// MV3 Service Worker Keepalive (ONLY active while LLM/STT jobs are running)
+// ---------------------------------------------------------------------------
+
+let keepaliveInterval: ReturnType<typeof setInterval> | null = null;
+
+function updateKeepalive(activeCount: number): void {
+  if (activeCount > 0 && keepaliveInterval === null) {
+    keepaliveInterval = setInterval(() => {
+      try {
+        chrome.runtime.getPlatformInfo(() => {
+          // Lightweight MV3 API call resets idle timer while jobs are streaming/polling
+        });
+      } catch {
+        // ignore
+      }
+    }, 20_000);
+  } else if (activeCount === 0 && keepaliveInterval !== null) {
+    clearInterval(keepaliveInterval);
+    keepaliveInterval = null;
   }
 }
 
-chrome.tabs.onActivated.addListener((activeInfo) => {
-  notifyUiPorts({ type: 'ACTIVE_TAB_UPDATED', tabId: activeInfo.tabId });
+// ---------------------------------------------------------------------------
+// Companion HTTP Proxy (bypasses CORS cleanly from MV3 Service Worker)
+// ---------------------------------------------------------------------------
+
+async function fetchCompanionJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    const text = await resp.text().catch(() => '');
+    throw new Error(`Companion 服务错误 (${resp.status}): ${text.slice(0, 240) || resp.statusText}`);
+  }
+  return (await resp.json()) as T;
+}
+
+async function startCompanionTranscribeRequest(
+  video: VideoInfo,
+  stt: SttSettings,
+  force: boolean,
+  signal?: AbortSignal
+): Promise<CompanionJobResponse> {
+  const base = normalizeBaseUrl(stt.companionUrl || 'http://127.0.0.1:18425');
+  const canonicalUrl = buildCanonicalVideoUrl({
+    platform: video.platform,
+    rawId: video.rawId,
+    bvid: video.bvid,
+    aid: video.aid,
+    page: video.page,
+  });
+  const canonicalParsed = parseVideoUrl(canonicalUrl);
+  const canonicalVideoId = canonicalParsed?.videoId ?? video.videoId;
+
+  const body: Record<string, unknown> = {
+    url: canonicalUrl,
+    video_id: canonicalVideoId,
+    platform: video.platform,
+    engine: stt.engine,
+    language: stt.language || null,
+    local_model: stt.localModel || 'mlx-community/whisper-large-v3-turbo',
+    cookies_browser: stt.cookiesBrowser || null,
+    force: Boolean(force),
+  };
+  if (stt.engine === 'cloud') {
+    body.cloud_config = {
+      base_url: stt.cloudBaseUrl,
+      api_key: stt.cloudApiKey,
+      model: stt.cloudModel,
+    };
+  }
+
+  try {
+    return await fetchCompanionJson<CompanionJobResponse>(`${base}/api/transcribe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+      throw new Error(
+        `无法连接本地 STT Companion (${base})，请确认已运行 ./scripts/start-companion.sh`
+      );
+    }
+    throw err;
+  }
+}
+
+async function pollCompanionJobRequest(
+  companionUrl: string,
+  jobId: string,
+  signal?: AbortSignal
+): Promise<CompanionJobResponse> {
+  const base = normalizeBaseUrl(companionUrl || 'http://127.0.0.1:18425');
+  return fetchCompanionJson<CompanionJobResponse>(
+    `${base}/api/jobs/${encodeURIComponent(jobId)}`,
+    { signal }
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Background Cache Helpers for Resilient Task Completion
+// ---------------------------------------------------------------------------
+
+async function upsertCachedChatMessage(video: VideoInfo, message: ChatMessage): Promise<void> {
+  const videoKey = getVideoKey(video);
+  const existing = await loadVideoCache(videoKey);
+  const prevHistory = existing?.chatHistory ?? [];
+  const idx = prevHistory.findIndex((m) => m.id === message.id);
+  const nextHistory =
+    idx >= 0
+      ? prevHistory.map((m, i) => (i === idx ? message : m))
+      : [...prevHistory, message];
+
+  const nextEntry: VideoCacheEntry = {
+    videoInfo: existing?.videoInfo ?? video,
+    transcript: existing?.transcript,
+    chatHistory: nextHistory,
+    updatedAt: Date.now(),
+  };
+  await saveVideoCache(videoKey, nextEntry);
+}
+
+async function persistCachedTranscript(video: VideoInfo, transcript: TranscriptData): Promise<void> {
+  const videoKey = getVideoKey(video);
+  const existing = await loadVideoCache(videoKey);
+  const existingTracks =
+    existing?.transcript && existing.transcript.videoKey === videoKey
+      ? existing.transcript.tracks
+      : undefined;
+  const mergedTranscript: TranscriptData = {
+    ...transcript,
+    tracks: transcript.tracks ?? existingTracks,
+  };
+  const nextEntry: VideoCacheEntry = {
+    videoInfo: existing?.videoInfo ?? video,
+    transcript: mergedTranscript,
+    chatHistory: existing?.chatHistory,
+    updatedAt: Date.now(),
+  };
+  await saveVideoCache(videoKey, nextEntry);
+}
+
+// ---------------------------------------------------------------------------
+// Resilient Per-Tab Background Task Manager
+// ---------------------------------------------------------------------------
+
+const taskManager = new BackgroundTaskManager({
+  streamLlm: streamChatCompletion,
+  startCompanionTranscribe: startCompanionTranscribeRequest,
+  pollCompanionJob: pollCompanionJobRequest,
+  persistTranscript: persistCachedTranscript,
+  persistAssistantMessage: upsertCachedChatMessage,
+  persistSttProgressMessage: upsertCachedChatMessage,
+  onActiveCountChange: updateKeepalive,
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (tab.active && (changeInfo.url || changeInfo.status === 'complete')) {
-    notifyUiPorts({ type: 'ACTIVE_TAB_UPDATED', tabId, url: tab.url });
-  }
+// Clean up ONLY when a tab is actually closed (never on tab switch!)
+chrome.tabs.onRemoved.addListener((tabId) => {
+  taskManager.handleTabRemoved(tabId);
 });
 
 // ---------------------------------------------------------------------------
@@ -123,13 +282,8 @@ async function getBilibiliWbiKeys(): Promise<WbiKeyCache> {
 }
 
 // ---------------------------------------------------------------------------
-// Active Tab Video Resolution
+// Per-Tab Video Metadata Resolution
 // ---------------------------------------------------------------------------
-
-async function getActiveTab(): Promise<chrome.tabs.Tab | null> {
-  const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-  return tab ?? null;
-}
 
 async function readBilibiliInitialStateFromTab(tabId: number): Promise<unknown | null> {
   try {
@@ -189,75 +343,6 @@ async function readBilibiliInitialStateFromTab(tabId: number): Promise<unknown |
   }
 }
 
-async function resolveActiveVideoInfo(): Promise<VideoInfo | null> {
-  const tab = await getActiveTab();
-  if (!tab?.id || !tab.url) return null;
-
-  // tab.url is ALWAYS the single source of truth for the active video identity
-  const parsed = parseVideoUrl(tab.url);
-  if (!parsed) return null;
-
-  // Read lightweight DOM info (only trusted when its parsed videoId matches tab.url)
-  let domVideo: VideoInfo | null = null;
-  try {
-    const resp = (await chrome.tabs.sendMessage(tab.id, { type: 'GET_VIDEO_INFO' })) as
-      | { ok?: boolean; video?: VideoInfo | null }
-      | undefined;
-    if (
-      resp?.ok &&
-      resp.video &&
-      resp.video.platform === parsed.platform &&
-      resp.video.videoId === parsed.videoId
-    ) {
-      domVideo = resp.video;
-    }
-  } catch {
-    // Content script might not be injected yet (e.g., tab open before extension install)
-  }
-
-  const fallbackTitle = (tab.title || parsed.rawId)
-    .replace(/^\(\d+\)\s*/, '')
-    .replace(/\s*-\s*YouTube$/i, '')
-    .replace(/_哔哩哔哩_bilibili$/i, '')
-    .replace(/\s*-\s*哔哩哔哩$/i, '')
-    .trim();
-
-  if (parsed.platform === 'bilibili') {
-    const initialState = await readBilibiliInitialStateFromTab(tab.id);
-    return resolveBilibiliVideoMetadata(parsed, {
-      initialState,
-      domFallback: {
-        title: domVideo?.title || fallbackTitle,
-        author: domVideo?.author || '',
-        duration: domVideo?.duration,
-        totalPages: domVideo?.totalPages,
-      },
-      tabId: tab.id,
-    });
-  }
-
-  // YouTube: verify ytInitialPlayerResponse matches current URL videoId; never use stale SPA state
-  const pageResp = await readYouTubePlayerResponseFromTab(tab.id);
-  const verifiedYt = pageResp
-    ? extractVerifiedYouTubePlayerResponse(pageResp, parsed.rawId)
-    : null;
-
-  return {
-    platform: 'youtube',
-    videoId: parsed.videoId,
-    rawId: parsed.rawId,
-    title: verifiedYt?.title?.trim() || domVideo?.title || fallbackTitle || parsed.rawId,
-    author: verifiedYt?.author?.trim() || domVideo?.author || '',
-    url: buildCanonicalVideoUrl(parsed),
-    duration: verifiedYt?.duration ?? domVideo?.duration,
-    tabId: tab.id,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Tier 1 Platform Subtitle Extraction (YouTube & Bilibili)
-// ---------------------------------------------------------------------------
-
 async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown | null> {
   try {
     const results = await chrome.scripting.executeScript({
@@ -300,7 +385,6 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
         };
         const raw = w.ytInitialPlayerResponse ?? w.ytplayer?.config?.args?.raw_player_response;
         if (!raw || typeof raw !== 'object') return null;
-        // Return only the minimal fields needed to avoid structured-cloning multi-MB player objects
         return {
           videoDetails: raw.videoDetails
             ? {
@@ -326,8 +410,50 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
   }
 }
 
+async function resolveVideoInfoForTab(
+  tabId: number,
+  url: string,
+  domFallback?: {
+    title?: string;
+    author?: string;
+    duration?: number;
+    totalPages?: number;
+  }
+): Promise<VideoInfo | null> {
+  const parsed = parseVideoUrl(url);
+  if (!parsed) return null;
+
+  if (parsed.platform === 'bilibili') {
+    const initialState = await readBilibiliInitialStateFromTab(tabId);
+    return resolveBilibiliVideoMetadata(parsed, {
+      initialState,
+      domFallback,
+      tabId,
+    });
+  }
+
+  const pageResp = await readYouTubePlayerResponseFromTab(tabId);
+  const verifiedYt = pageResp
+    ? extractVerifiedYouTubePlayerResponse(pageResp, parsed.rawId)
+    : null;
+
+  return {
+    platform: 'youtube',
+    videoId: parsed.videoId,
+    rawId: parsed.rawId,
+    title: verifiedYt?.title?.trim() || domFallback?.title || parsed.rawId,
+    author: verifiedYt?.author?.trim() || domFallback?.author || '',
+    url: buildCanonicalVideoUrl(parsed),
+    duration: verifiedYt?.duration ?? domFallback?.duration,
+    tabId,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Tier 1 Platform Subtitle Extraction (YouTube & Bilibili)
+// ---------------------------------------------------------------------------
+
 async function fetchYouTubeTrackSegments(trackUrl: string): Promise<TranscriptSegment[]> {
-  // Prefer json3 for cleanest timing, fallback to XML
   const json3Url = trackUrl.includes('fmt=')
     ? trackUrl.replace(/fmt=[^&]+/, 'fmt=json3')
     : `${trackUrl}${trackUrl.includes('?') ? '&' : '?'}fmt=json3`;
@@ -348,7 +474,6 @@ async function fetchYouTubeTrackSegments(trackUrl: string): Promise<TranscriptSe
     }
   }
 
-  // Fallback raw XML URL
   const xmlResp = await fetch(trackUrl, { credentials: 'include' });
   if (!xmlResp.ok) {
     throw new Error(`拉取 YouTube 字幕轨道失败 (HTTP ${xmlResp.status})`);
@@ -363,7 +488,6 @@ async function fetchYouTubeTrackSegments(trackUrl: string): Promise<TranscriptSe
 async function fetchYouTubeSubtitles(video: VideoInfo): Promise<{ transcript?: TranscriptData; hint?: string }> {
   let tracks: SubtitleTrack[] = [];
 
-  // 1. Try MAIN world ytInitialPlayerResponse ONLY if videoId strictly matches current URL video
   if (video.tabId) {
     const pageResp = await readYouTubePlayerResponseFromTab(video.tabId);
     if (pageResp) {
@@ -374,7 +498,6 @@ async function fetchYouTubeSubtitles(video: VideoInfo): Promise<{ transcript?: T
     }
   }
 
-  // 2. Fallback: fetch fresh watch page HTML (handles YouTube SPA transitions where window.ytInitialPlayerResponse is stale!)
   if (tracks.length === 0) {
     const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(video.rawId)}`;
     const htmlResp = await fetch(watchUrl, { credentials: 'include' });
@@ -392,7 +515,7 @@ async function fetchYouTubeSubtitles(video: VideoInfo): Promise<{ transcript?: T
 
   if (tracks.length === 0) {
     return {
-      hint: '该 YouTube 视频未提供官方或自动字幕，可使用下方「语音转文字 (STT)」通过本地 mlx-whisper 或云端 API 提取字幕。',
+      hint: '该 YouTube 视频未提供官方或自动字幕，可使用语音转文字 (STT) 提取字幕。',
     };
   }
 
@@ -445,7 +568,6 @@ async function resolveBilibiliCid(video: VideoInfo): Promise<{ cid: number; aid?
     }
   }
 
-  // Fallback via view API (supports both bvid and aid)
   const viewQuery = video.bvid
     ? `bvid=${encodeURIComponent(video.bvid)}`
     : video.aid
@@ -477,7 +599,6 @@ async function resolveBilibiliCid(video: VideoInfo): Promise<{ cid: number; aid?
     }
   }
 
-  // Bangumi episode support (/bangumi/play/ep...)
   if (video.rawId.startsWith('ep')) {
     const epId = video.rawId.slice(2);
     const resp = await fetch(
@@ -508,7 +629,6 @@ async function fetchBilibiliSubtitles(video: VideoInfo): Promise<{ transcript?: 
 
   let rawSubtitles: unknown = [];
 
-  // Primary: WBI-signed /x/player/wbi/v2
   try {
     const signedQuery = signBilibiliWbiParams(params, wbi.imgKey, wbi.subKey);
     const wbiResp = await fetch(`https://api.bilibili.com/x/player/wbi/v2?${signedQuery}`, {
@@ -528,7 +648,6 @@ async function fetchBilibiliSubtitles(video: VideoInfo): Promise<{ transcript?: 
     // Fallback below
   }
 
-  // Fallback: legacy /x/player/v2
   if (!Array.isArray(rawSubtitles) || rawSubtitles.length === 0) {
     const plainQuery = new URLSearchParams(
       Object.entries(params).map(([k, v]) => [k, String(v)])
@@ -550,8 +669,8 @@ async function fetchBilibiliSubtitles(video: VideoInfo): Promise<{ transcript?: 
   const tracks = parseBilibiliTrackList(rawSubtitles);
   if (tracks.length === 0) {
     const loginHint = !wbi.isLogin
-      ? '当前未登录 B站账号，B站会隐藏大部分 CC / AI 字幕。请先登录 B站后刷新重试，或直接使用下方「语音转文字 (STT)」提取字幕。'
-      : '该 B站视频暂无官方 CC 或 AI 字幕，可点击下方「语音转文字 (STT)」通过本地 mlx-whisper 或云端 API 自动生成字幕。';
+      ? '当前未登录 B站账号，B站会隐藏大部分 CC / AI 字幕。请先登录 B站后刷新重试，或直接使用语音转文字 (STT) 提取字幕。'
+      : '该 B站视频暂无官方 CC 或 AI 字幕，可使用语音转文字 (STT) 提取字幕。';
     return { hint: loginHint };
   }
 
@@ -597,105 +716,45 @@ async function fetchSpecificTrack(video: VideoInfo, track: SubtitleTrack): Promi
 }
 
 // ---------------------------------------------------------------------------
-// Companion HTTP Proxy (bypasses CORS cleanly from MV3 Service Worker)
-// ---------------------------------------------------------------------------
-
-async function fetchCompanionJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
-  if (!resp.ok) {
-    const text = await resp.text().catch(() => '');
-    throw new Error(`Companion 服务错误 (${resp.status}): ${text.slice(0, 240) || resp.statusText}`);
-  }
-  return (await resp.json()) as T;
-}
-
-// ---------------------------------------------------------------------------
 // Runtime Message Router
 // ---------------------------------------------------------------------------
 
 chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sendResponse) => {
   if (!rawMessage || typeof rawMessage !== 'object') return false;
+  const senderTabId = sender.tab?.id;
 
-  if (rawMessage.type === 'OPEN_SIDE_PANEL') {
-    const tabId = sender.tab?.id;
-    if (!tabId || !chrome.sidePanel?.open) {
-      sendResponse({ ok: false, needsToolbarClick: true });
+  if (rawMessage.type === 'RESOLVE_TAB_VIDEO') {
+    if (!senderTabId) {
+      sendResponse({ ok: false, error: '无法确定当前标签页 ID' });
       return false;
     }
-    chrome.sidePanel
-      .open({ tabId })
-      .then(() => sendResponse({ ok: true }))
-      .catch(() => sendResponse({ ok: false, needsToolbarClick: true }));
-    return true;
-  }
-
-  if (rawMessage.type === 'VIDEO_CHANGED') {
-    (async () => {
-      const activeTab = await getActiveTab();
-      if (sender.tab?.id && activeTab?.id === sender.tab.id) {
-        // Trigger authoritative resolution via resolveActiveVideoInfo so stale DOM / __INITIAL_STATE__ never leaks
-        notifyUiPorts({
-          type: 'ACTIVE_TAB_UPDATED',
-          tabId: sender.tab.id,
-          url: sender.tab.url,
-        });
-      }
-      sendResponse({ ok: true });
-    })();
-    return true;
-  }
-
-  if (rawMessage.type === 'GET_ACTIVE_VIDEO') {
-    resolveActiveVideoInfo()
+    resolveVideoInfoForTab(senderTabId, rawMessage.url, rawMessage.domFallback)
       .then((video) => sendResponse({ ok: true, video }))
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      .catch((err) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      );
     return true;
   }
 
-  if (rawMessage.type === 'SEEK_ACTIVE_VIDEO') {
-    (async () => {
-      const tabId = rawMessage.tabId ?? (await getActiveTab())?.id;
-      if (!tabId) {
-        sendResponse({ ok: false, error: '未找到活动标签页' });
-        return;
-      }
-      try {
-        const resp = await chrome.tabs.sendMessage(tabId, {
-          type: 'SEEK_VIDEO',
-          seconds: rawMessage.seconds,
-        });
-        sendResponse(resp ?? { ok: false });
-      } catch (err) {
-        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) });
-      }
-    })();
-    return true;
-  }
-
-  if (rawMessage.type === 'GET_PLAYBACK_TIME') {
-    (async () => {
-      const tabId = rawMessage.tabId ?? (await getActiveTab())?.id;
-      if (!tabId) {
-        sendResponse({ ok: false, currentTime: 0, duration: 0, paused: true });
-        return;
-      }
-      try {
-        const resp = await chrome.tabs.sendMessage(tabId, { type: 'GET_PLAYBACK_TIME' });
-        sendResponse(resp ?? { ok: false, currentTime: 0, duration: 0, paused: true });
-      } catch {
-        sendResponse({ ok: false, currentTime: 0, duration: 0, paused: true });
-      }
-    })();
-    return true;
+  if (rawMessage.type === 'VIDEO_NAVIGATED') {
+    if (senderTabId !== undefined) {
+      taskManager.handleTabVideoChanged(senderTabId, rawMessage.videoKey);
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (rawMessage.type === 'FETCH_PLATFORM_SUBTITLES') {
+    const videoWithTab: VideoInfo = {
+      ...rawMessage.video,
+      tabId: rawMessage.video.tabId ?? senderTabId,
+    };
     (async () => {
       try {
         const result =
-          rawMessage.video.platform === 'youtube'
-            ? await fetchYouTubeSubtitles(rawMessage.video)
-            : await fetchBilibiliSubtitles(rawMessage.video);
+          videoWithTab.platform === 'youtube'
+            ? await fetchYouTubeSubtitles(videoWithTab)
+            : await fetchBilibiliSubtitles(videoWithTab);
         sendResponse({ ok: true, ...result });
       } catch (err) {
         sendResponse({
@@ -736,7 +795,9 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
   if (rawMessage.type === 'TEST_LLM_PROVIDER') {
     fetchProviderModels(rawMessage.provider)
       .then((res) => sendResponse({ ok: true, models: res.models, latencyMs: res.latencyMs }))
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      .catch((err) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      );
     return true;
   }
 
@@ -756,134 +817,150 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
     return true;
   }
 
-  if (rawMessage.type === 'COMPANION_START_TRANSCRIBE') {
-    const { video, stt, force } = rawMessage;
-    const base = normalizeBaseUrl(stt.companionUrl || 'http://127.0.0.1:18425');
-    // Always construct canonical URL from verified video identity so url and video_id are guaranteed atomic
-    const canonicalUrl = buildCanonicalVideoUrl({
-      platform: video.platform,
-      rawId: video.rawId,
-      bvid: video.bvid,
-      aid: video.aid,
-      page: video.page,
-    });
-    const canonicalParsed = parseVideoUrl(canonicalUrl);
-    const canonicalVideoId = canonicalParsed?.videoId ?? video.videoId;
-    const body: Record<string, unknown> = {
-      url: canonicalUrl,
-      video_id: canonicalVideoId,
-      platform: video.platform,
-      engine: stt.engine,
-      language: stt.language || null,
-      local_model: stt.localModel || 'mlx-community/whisper-large-v3-turbo',
-      cookies_browser: stt.cookiesBrowser || null,
-      force: Boolean(force),
-    };
-    if (stt.engine === 'cloud') {
-      body.cloud_config = {
-        base_url: stt.cloudBaseUrl,
-        api_key: stt.cloudApiKey,
-        model: stt.cloudModel,
-      };
-    }
-    fetchCompanionJson<CompanionJobResponse>(`${base}/api/transcribe`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-      .then((data) => sendResponse({ ok: true, data }))
-      .catch((err) =>
-        sendResponse({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      );
-    return true;
-  }
-
-  if (rawMessage.type === 'COMPANION_POLL_JOB') {
-    const base = normalizeBaseUrl(rawMessage.companionUrl || 'http://127.0.0.1:18425');
-    fetchCompanionJson<CompanionJobResponse>(
-      `${base}/api/jobs/${encodeURIComponent(rawMessage.jobId)}`
-    )
-      .then((data) => sendResponse({ ok: true, data }))
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
-    return true;
-  }
-
   if (rawMessage.type === 'COMPANION_CLEAR_CACHE') {
     const base = normalizeBaseUrl(rawMessage.companionUrl || 'http://127.0.0.1:18425');
     fetchCompanionJson<{ cleared: number }>(`${base}/api/cache`, { method: 'DELETE' })
       .then((data) => sendResponse({ ok: true, data }))
-      .catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      .catch((err) =>
+        sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+      );
     return true;
+  }
+
+  if (rawMessage.type === 'START_LLM_JOB') {
+    const tabId = senderTabId ?? rawMessage.video.tabId ?? -1;
+    if (tabId < 0) {
+      sendResponse({ ok: false, error: '无法确定当前标签页 ID' });
+      return false;
+    }
+    const job = taskManager.startLlmJob({
+      tabId,
+      requestId: rawMessage.requestId,
+      video: { ...rawMessage.video, tabId },
+      provider: rawMessage.provider,
+      messages: rawMessage.messages,
+      assistantMessageId: rawMessage.assistantMessageId,
+      userMessageId: rawMessage.userMessageId,
+    });
+    sendResponse({ ok: true, job });
+    return false;
+  }
+
+  if (rawMessage.type === 'CANCEL_LLM_JOB') {
+    if (senderTabId !== undefined) {
+      taskManager.cancelLlmJob(senderTabId, rawMessage.videoKey, rawMessage.requestId);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (rawMessage.type === 'START_STT_JOB') {
+    const tabId = senderTabId ?? rawMessage.video.tabId ?? -1;
+    if (tabId < 0) {
+      sendResponse({ ok: false, error: '无法确定当前标签页 ID' });
+      return false;
+    }
+    const job = taskManager.startSttJob({
+      tabId,
+      video: { ...rawMessage.video, tabId },
+      stt: rawMessage.stt,
+      force: rawMessage.force,
+      progressMessageId: rawMessage.progressMessageId,
+      autoFollowUp: rawMessage.autoFollowUp,
+    });
+    sendResponse({ ok: true, job });
+    return false;
+  }
+
+  if (rawMessage.type === 'CANCEL_STT_JOB') {
+    if (senderTabId !== undefined) {
+      taskManager.cancelSttJob(senderTabId, rawMessage.videoKey);
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (rawMessage.type === 'GET_TAB_JOB_STATE') {
+    if (senderTabId === undefined) {
+      sendResponse({ ok: false, error: '无法确定当前标签页 ID' });
+      return false;
+    }
+    const state = taskManager.getTabJobState(senderTabId, rawMessage.videoKey);
+    sendResponse({ ok: true, state });
+    return false;
+  }
+
+  if (rawMessage.type === 'CLEAR_SETTLED_JOBS') {
+    if (senderTabId !== undefined) {
+      taskManager.clearSettledJobs(senderTabId, rawMessage.videoKey);
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 
   return false;
 });
 
 // ---------------------------------------------------------------------------
-// Long-Lived Ports (Side Panel Event Bus + LLM Streaming)
+// Long-Lived Per-Tab Event Channel (`videosider-tab-channel`)
+// Disconnecting NEVER aborts in-flight LLM streams or STT jobs!
 // ---------------------------------------------------------------------------
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name === 'videosider-events') {
-    uiPorts.add(port);
-    port.onDisconnect.addListener(() => {
-      uiPorts.delete(port);
-    });
-    return;
-  }
+  if (port.name !== 'videosider-tab-channel') return;
 
-  if (port.name === 'videosider-llm-stream') {
-    const controllers = new Map<string, AbortController>();
+  const tabId = port.sender?.tab?.id;
+  if (tabId === undefined) return;
 
-    port.onDisconnect.addListener(() => {
-      for (const ctrl of controllers.values()) {
-        ctrl.abort();
+  let attachedVideoKey: string | null = null;
+  const emitter: PortEmitter = (event: TabChannelServerEvent) => {
+    port.postMessage(event);
+  };
+
+  port.onMessage.addListener((msg: TabChannelClientMessage) => {
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.type === 'PING') {
+      try {
+        port.postMessage({ type: 'PONG' });
+      } catch {
+        // ignore
       }
-      controllers.clear();
-    });
+      return;
+    }
 
-    port.onMessage.addListener((msg: StreamPortRequest) => {
-      if (msg.type === 'ABORT_STREAM') {
-        const ctrl = controllers.get(msg.requestId);
-        if (ctrl) {
-          ctrl.abort();
-          controllers.delete(msg.requestId);
+    if (msg.type === 'ATTACH') {
+      if (attachedVideoKey && attachedVideoKey !== msg.videoKey) {
+        taskManager.detachSubscriber(tabId, attachedVideoKey, emitter);
+      }
+      attachedVideoKey = msg.videoKey;
+      taskManager.attachSubscriber(tabId, msg.videoKey, emitter);
+      return;
+    }
+
+    if (msg.type === 'SYNC_STATE') {
+      if (attachedVideoKey !== msg.videoKey) {
+        if (attachedVideoKey) {
+          taskManager.detachSubscriber(tabId, attachedVideoKey, emitter);
         }
-        return;
+        attachedVideoKey = msg.videoKey;
+        taskManager.attachSubscriber(tabId, msg.videoKey, emitter);
+      } else {
+        const state = taskManager.getTabJobState(tabId, msg.videoKey);
+        try {
+          port.postMessage({ type: 'STATE_SYNC', state });
+        } catch {
+          // ignore
+        }
       }
+    }
+  });
 
-      if (msg.type === 'START_STREAM') {
-        const ctrl = new AbortController();
-        controllers.set(msg.requestId, ctrl);
-
-        const safePost = (payload: Record<string, unknown>) => {
-          try {
-            port.postMessage(payload);
-          } catch {
-            ctrl.abort();
-          }
-        };
-
-        void streamChatCompletion(
-          msg.provider,
-          msg.messages,
-          {
-            onDelta: (text) => safePost({ type: 'DELTA', requestId: msg.requestId, text }),
-            onDone: () => {
-              controllers.delete(msg.requestId);
-              safePost({ type: 'DONE', requestId: msg.requestId });
-            },
-            onError: (error) => {
-              controllers.delete(msg.requestId);
-              safePost({ type: 'ERROR', requestId: msg.requestId, error });
-            },
-          },
-          ctrl.signal
-        );
-      }
-    });
-  }
+  port.onDisconnect.addListener(() => {
+    if (attachedVideoKey) {
+      // ONLY detach the port subscriber; running LLM/STT jobs keep executing & buffering!
+      taskManager.detachSubscriber(tabId, attachedVideoKey, emitter);
+      attachedVideoKey = null;
+    }
+  });
 });

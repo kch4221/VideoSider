@@ -24,7 +24,7 @@ export class ErrorBoundary extends React.Component<
   }
 
   override componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    console.error('[VideoSider] Side Panel render error:', error, info.componentStack);
+    console.error('[VideoSider] Floating card render error:', error, info.componentStack);
   }
 
   private handleRetry = () => {
@@ -50,7 +50,7 @@ export class ErrorBoundary extends React.Component<
         <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-rose-100 text-rose-600 dark:bg-rose-500/20 dark:text-rose-300">
           <AlertTriangle className="h-6 w-6" />
         </div>
-        <h2 className="text-[14.5px] font-semibold">侧边栏渲染遇到异常</h2>
+        <h2 className="text-[14.5px] font-semibold">悬浮卡片渲染遇到异常</h2>
         <p className="mt-1.5 max-w-[280px] break-words text-[12px] leading-relaxed text-slate-500 dark:text-slate-400">
           {this.state.errorMessage || '发生未知渲染错误，可点击重试恢复。'}
         </p>

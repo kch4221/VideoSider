@@ -1,39 +1,75 @@
 import type {
   CompanionHealthResponse,
-  CompanionJobResponse,
+  LlmJobSnapshot,
   LlmMessage,
   ProviderProfile,
+  SttAutoFollowUp,
+  SttJobSnapshot,
   SttSettings,
   SubtitleTrack,
+  TabJobsState,
   TranscriptData,
   VideoInfo,
 } from './types';
 
 export type BackgroundRequest =
-  | { type: 'OPEN_SIDE_PANEL' }
-  | { type: 'VIDEO_CHANGED'; video: VideoInfo | null }
-  | { type: 'GET_ACTIVE_VIDEO' }
-  | { type: 'SEEK_ACTIVE_VIDEO'; seconds: number; tabId?: number }
-  | { type: 'GET_PLAYBACK_TIME'; tabId?: number }
+  | {
+      type: 'RESOLVE_TAB_VIDEO';
+      url: string;
+      domFallback?: {
+        title?: string;
+        author?: string;
+        duration?: number;
+        totalPages?: number;
+      };
+    }
+  | {
+      type: 'VIDEO_NAVIGATED';
+      videoKey: string | null;
+    }
   | { type: 'FETCH_PLATFORM_SUBTITLES'; video: VideoInfo }
   | { type: 'FETCH_SUBTITLE_TRACK'; video: VideoInfo; track: SubtitleTrack }
   | { type: 'TEST_LLM_PROVIDER'; provider: ProviderProfile }
   | { type: 'COMPANION_HEALTH'; companionUrl: string }
+  | { type: 'COMPANION_CLEAR_CACHE'; companionUrl: string }
   | {
-      type: 'COMPANION_START_TRANSCRIBE';
+      type: 'START_LLM_JOB';
+      requestId: string;
+      video: VideoInfo;
+      provider: ProviderProfile;
+      messages: LlmMessage[];
+      userMessageId?: string;
+      assistantMessageId: string;
+    }
+  | {
+      type: 'CANCEL_LLM_JOB';
+      videoKey: string;
+      requestId?: string;
+    }
+  | {
+      type: 'START_STT_JOB';
       video: VideoInfo;
       stt: SttSettings;
       force?: boolean;
+      progressMessageId?: string;
+      autoFollowUp?: SttAutoFollowUp;
     }
-  | { type: 'COMPANION_POLL_JOB'; companionUrl: string; jobId: string }
-  | { type: 'COMPANION_CLEAR_CACHE'; companionUrl: string };
+  | {
+      type: 'CANCEL_STT_JOB';
+      videoKey: string;
+    }
+  | {
+      type: 'GET_TAB_JOB_STATE';
+      videoKey: string;
+    }
+  | {
+      type: 'CLEAR_SETTLED_JOBS';
+      videoKey: string;
+    };
 
-export interface PlaybackTimeResponse {
-  ok: boolean;
-  currentTime: number;
-  duration: number;
-  paused: boolean;
-}
+export type ContentScriptCommand =
+  | { type: 'TOGGLE_FLOATING_CARD' }
+  | { type: 'OPEN_FLOATING_CARD' };
 
 export interface SubtitleFetchResponse {
   ok: boolean;
@@ -55,25 +91,36 @@ export interface CompanionHealthResult {
   error?: string;
 }
 
-export interface CompanionJobResult {
+export interface StartLlmJobResponse {
   ok: boolean;
-  data?: CompanionJobResponse;
+  job?: LlmJobSnapshot;
   error?: string;
 }
 
-export type StreamPortRequest =
-  | {
-      type: 'START_STREAM';
-      requestId: string;
-      provider: ProviderProfile;
-      messages: LlmMessage[];
-    }
-  | {
-      type: 'ABORT_STREAM';
-      requestId: string;
-    };
+export interface StartSttJobResponse {
+  ok: boolean;
+  job?: SttJobSnapshot;
+  error?: string;
+}
 
-export type StreamPortEvent =
-  | { type: 'DELTA'; requestId: string; text: string }
-  | { type: 'DONE'; requestId: string }
-  | { type: 'ERROR'; requestId: string; error: string };
+export interface TabJobStateResponse {
+  ok: boolean;
+  state?: TabJobsState;
+  error?: string;
+}
+
+/**
+ * Long-lived per-tab port (`videosider-tab-channel`) used to receive live
+ * buffered LLM stream chunks and STT job progress updates without aborting
+ * on disconnect or tab switches.
+ */
+export type TabChannelClientMessage =
+  | { type: 'ATTACH'; videoKey: string }
+  | { type: 'SYNC_STATE'; videoKey: string }
+  | { type: 'PING' };
+
+export type TabChannelServerEvent =
+  | { type: 'STATE_SYNC'; state: TabJobsState }
+  | { type: 'LLM_JOB_UPDATE'; job: LlmJobSnapshot }
+  | { type: 'STT_JOB_UPDATE'; job: SttJobSnapshot }
+  | { type: 'PONG' };

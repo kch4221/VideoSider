@@ -1,7 +1,9 @@
-import type { AppSettings, ProviderProfile, VideoCacheEntry } from './types';
+import type { AppSettings, FloatingCardGeometry, ProviderProfile, VideoCacheEntry } from './types';
 
 const SETTINGS_KEY = 'videosider_settings_v1';
 const VIDEO_CACHE_KEY = 'videosider_video_cache_v1';
+const CARD_GEOMETRY_KEY = 'videosider_card_geometry_v1';
+const CARD_OPEN_KEY = 'videosider_card_open_v1';
 const MAX_CACHED_VIDEOS = 25;
 // Stay well below Chrome's 10MB chrome.storage.local quota
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
@@ -61,7 +63,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     cloudApiKey: '',
     cloudModel: 'whisper-1',
   },
-  defaultSummaryPreset: 'concise',
 };
 
 export async function loadSettings(): Promise<AppSettings> {
@@ -87,12 +88,72 @@ export async function loadSettings(): Promise<AppSettings> {
       ...DEFAULT_SETTINGS.stt,
       ...(saved.stt ?? {}),
     },
-    defaultSummaryPreset: saved.defaultSummaryPreset ?? DEFAULT_SETTINGS.defaultSummaryPreset,
   };
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
   await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+}
+
+export async function loadCardGeometry(): Promise<FloatingCardGeometry | null> {
+  try {
+    const raw = await chrome.storage.local.get(CARD_GEOMETRY_KEY);
+    const saved = raw[CARD_GEOMETRY_KEY] as Partial<FloatingCardGeometry> | undefined;
+    if (
+      saved &&
+      typeof saved.x === 'number' &&
+      typeof saved.y === 'number' &&
+      typeof saved.width === 'number' &&
+      typeof saved.height === 'number' &&
+      Number.isFinite(saved.x) &&
+      Number.isFinite(saved.y) &&
+      Number.isFinite(saved.width) &&
+      Number.isFinite(saved.height)
+    ) {
+      return {
+        x: saved.x,
+        y: saved.y,
+        width: saved.width,
+        height: saved.height,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCardGeometry(geometry: FloatingCardGeometry): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [CARD_GEOMETRY_KEY]: geometry });
+  } catch {
+    // ignore storage write errors
+  }
+}
+
+export async function clearCardGeometry(): Promise<void> {
+  try {
+    await chrome.storage.local.remove(CARD_GEOMETRY_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadCardOpenPreference(): Promise<boolean | null> {
+  try {
+    const raw = await chrome.storage.local.get(CARD_OPEN_KEY);
+    return typeof raw[CARD_OPEN_KEY] === 'boolean' ? (raw[CARD_OPEN_KEY] as boolean) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCardOpenPreference(open: boolean): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [CARD_OPEN_KEY]: open });
+  } catch {
+    // ignore
+  }
 }
 
 export function pruneVideoCacheMap(
