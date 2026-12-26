@@ -1,4 +1,10 @@
-import type { AppSettings, FloatingCardGeometry, ProviderProfile, VideoCacheEntry } from './types';
+import type {
+  AppSettings,
+  ChatMessage,
+  FloatingCardGeometry,
+  ProviderProfile,
+  VideoCacheEntry,
+} from './types';
 
 const SETTINGS_KEY = 'videosider_settings_v1';
 const VIDEO_CACHE_KEY = 'videosider_video_cache_v1';
@@ -7,6 +13,8 @@ const CARD_OPEN_KEY = 'videosider_card_open_v1';
 const MAX_CACHED_VIDEOS = 25;
 // Stay well below Chrome's 10MB chrome.storage.local quota
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
+export const MAX_PERSISTED_IMAGES_PER_VIDEO = 4;
+export const MAX_PERSISTED_IMAGE_DATA_URL_CHARS = 240_000;
 
 let cacheWriteQueue: Promise<void> = Promise.resolve();
 
@@ -156,13 +164,78 @@ export async function saveCardOpenPreference(open: boolean): Promise<void> {
   }
 }
 
+function stripImagesFromChatHistory(history?: ChatMessage[]): ChatMessage[] | undefined {
+  if (!Array.isArray(history)) return history;
+  return history.map((msg) => {
+    if (!msg.images || msg.images.length === 0) return msg;
+    const { images: _dropped, ...rest } = msg;
+    return rest;
+  });
+}
+
+/**
+ * Bound persisted image attachments per video so Chrome's storage.local quota is never blown:
+ * - Drops oversized individual image data URLs (> maxImageDataUrlChars)
+ * - Retains at most `maxImagesPerVideo` most recent image attachments per video
+ */
+export function sanitizeVideoCacheEntryForStorage(
+  entry: VideoCacheEntry,
+  options?: {
+    maxImagesPerVideo?: number;
+    maxImageDataUrlChars?: number;
+  }
+): VideoCacheEntry {
+  const maxImages = options?.maxImagesPerVideo ?? MAX_PERSISTED_IMAGES_PER_VIDEO;
+  const maxChars = options?.maxImageDataUrlChars ?? MAX_PERSISTED_IMAGE_DATA_URL_CHARS;
+
+  if (!Array.isArray(entry.chatHistory) || entry.chatHistory.length === 0) {
+    return entry;
+  }
+
+  let remainingImages = Math.max(0, maxImages);
+  const nextHistory: ChatMessage[] = new Array(entry.chatHistory.length);
+
+  // Walk newest -> oldest so the most recent thumbnails are preserved
+  for (let i = entry.chatHistory.length - 1; i >= 0; i--) {
+    const msg = entry.chatHistory[i];
+    if (!msg.images || msg.images.length === 0) {
+      nextHistory[i] = msg;
+      continue;
+    }
+
+    const kept = msg.images.filter((img) => {
+      if (remainingImages <= 0) return false;
+      if (!img || typeof img.dataUrl !== 'string' || img.dataUrl.length === 0) return false;
+      if (img.dataUrl.length > maxChars) return false;
+      remainingImages -= 1;
+      return true;
+    });
+
+    if (kept.length > 0) {
+      nextHistory[i] = { ...msg, images: kept };
+    } else {
+      const { images: _dropped, ...rest } = msg;
+      nextHistory[i] = rest;
+    }
+  }
+
+  return {
+    ...entry,
+    chatHistory: nextHistory,
+  };
+}
+
 export function pruneVideoCacheMap(
   map: Record<string, VideoCacheEntry>,
   protectedKey?: string,
   maxEntries = MAX_CACHED_VIDEOS,
   maxBytes = MAX_CACHE_BYTES
 ): Record<string, VideoCacheEntry> {
-  const next: Record<string, VideoCacheEntry> = { ...map };
+  const next: Record<string, VideoCacheEntry> = {};
+  for (const [k, v] of Object.entries(map)) {
+    next[k] = sanitizeVideoCacheEntryForStorage(v);
+  }
+
   const sortedOldestFirst = () =>
     Object.keys(next).sort((a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0));
 
@@ -180,10 +253,36 @@ export function pruneVideoCacheMap(
 
   // Enforce approximate byte budget
   const encoder = new TextEncoder();
-  while (Object.keys(next).length > 1 && encoder.encode(JSON.stringify(next)).length > maxBytes) {
+  const serializedSize = () => encoder.encode(JSON.stringify(next)).length;
+
+  // Step 1: Strip image attachments from non-protected entries first if over budget
+  if (serializedSize() > maxBytes) {
+    for (const k of sortedOldestFirst()) {
+      if (k === protectedKey) continue;
+      const entry = next[k];
+      if (entry?.chatHistory?.some((m) => m.images && m.images.length > 0)) {
+        next[k] = {
+          ...entry,
+          chatHistory: stripImagesFromChatHistory(entry.chatHistory),
+        };
+        if (serializedSize() <= maxBytes) break;
+      }
+    }
+  }
+
+  // Step 2: Evict oldest videos while keeping protectedKey
+  while (Object.keys(next).length > 1 && serializedSize() > maxBytes) {
     const oldest = sortedOldestFirst().find((k) => k !== protectedKey);
     if (!oldest) break;
     delete next[oldest];
+  }
+
+  // Step 3: If protectedKey alone still exceeds byte budget, strip its persisted image attachments
+  if (protectedKey && next[protectedKey] && serializedSize() > maxBytes) {
+    next[protectedKey] = {
+      ...next[protectedKey],
+      chatHistory: stripImagesFromChatHistory(next[protectedKey].chatHistory),
+    };
   }
 
   return next;
@@ -203,17 +302,26 @@ export async function saveVideoCache(videoKey: string, entry: VideoCacheEntry): 
       raw[VIDEO_CACHE_KEY] && typeof raw[VIDEO_CACHE_KEY] === 'object'
         ? (raw[VIDEO_CACHE_KEY] as Record<string, VideoCacheEntry>)
         : {};
+    const sanitizedEntry = sanitizeVideoCacheEntryForStorage({
+      ...entry,
+      updatedAt: Date.now(),
+    });
     const updated: Record<string, VideoCacheEntry> = {
       ...existing,
-      [videoKey]: { ...entry, updatedAt: Date.now() },
+      [videoKey]: sanitizedEntry,
     };
 
     let pruned = pruneVideoCacheMap(updated, videoKey);
     try {
       await chrome.storage.local.set({ [VIDEO_CACHE_KEY]: pruned });
     } catch {
-      // On storage quota error, aggressively shrink to only the newest entry and retry once
-      pruned = { [videoKey]: updated[videoKey] };
+      // On storage quota error, aggressively shrink to only the newest entry (without images) and retry once
+      pruned = {
+        [videoKey]: {
+          ...sanitizedEntry,
+          chatHistory: stripImagesFromChatHistory(sanitizedEntry.chatHistory),
+        },
+      };
       try {
         await chrome.storage.local.set({ [VIDEO_CACHE_KEY]: pruned });
       } catch {

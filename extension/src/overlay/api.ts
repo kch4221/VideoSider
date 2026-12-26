@@ -1,5 +1,6 @@
 import type {
   BackgroundRequest,
+  CaptureVisibleTabResponse,
   CompanionHealthResult,
   StartLlmJobResponse,
   StartSttJobResponse,
@@ -8,6 +9,7 @@ import type {
   TabChannelServerEvent,
   TabJobStateResponse,
   TestProviderResponse,
+  TranscribeVoiceAudioResponse,
 } from '../shared/messages';
 import type {
   LlmMessage,
@@ -156,6 +158,28 @@ export async function clearSettledTabJobs(videoKey: string): Promise<void> {
   } catch {
     // ignore
   }
+}
+
+export async function captureVisibleTabFrame(): Promise<string | null> {
+  try {
+    const resp = await sendBg<CaptureVisibleTabResponse>({
+      type: 'CAPTURE_VISIBLE_TAB',
+    });
+    return resp?.ok && resp.dataUrl ? resp.dataUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function transcribeVoiceAudio(params: {
+  audioBase64: string;
+  mimeType: string;
+  stt: SttSettings;
+}): Promise<TranscribeVoiceAudioResponse> {
+  return sendBg<TranscribeVoiceAudioResponse>({
+    type: 'TRANSCRIBE_VOICE_AUDIO',
+    ...params,
+  });
 }
 
 export interface TabChannelHandle {

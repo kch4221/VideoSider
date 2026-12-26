@@ -273,6 +273,9 @@ export class BackgroundTaskManager {
 
     const controller = new AbortController();
     const startedAt = this.now();
+    const hadImages = params.messages.some(
+      (m) => m.role === 'user' && Array.isArray(m.images) && m.images.length > 0
+    );
     const snapshot: LlmJobSnapshot = {
       requestId: params.requestId,
       tabId: params.tabId,
@@ -284,6 +287,7 @@ export class BackgroundTaskManager {
       assistantMessageId: params.assistantMessageId,
       userMessageId: params.userMessageId,
       model: params.provider.model,
+      hadImages,
     };
 
     const internal: InternalLlmJob = {

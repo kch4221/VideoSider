@@ -33,10 +33,12 @@ import {
   getVideoKey,
   type AppSettings,
   type ChatActionKind,
+  type ChatImageAttachment,
   type ChatMessage,
   type FloatingCardGeometry,
   type LlmJobSnapshot,
   type PendingChatAction,
+  type PlaybackContext,
   type ProviderProfile,
   type SttEngine,
   type SttJobSnapshot,
@@ -60,6 +62,7 @@ import {
   startBackgroundLlmJob,
   startBackgroundSttJob,
   testLlmProvider,
+  transcribeVoiceAudio,
   type TabChannelHandle,
 } from './api';
 import { ChatTab } from './components/ChatTab';
@@ -67,7 +70,17 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingCardShell } from './components/FloatingCardShell';
 import { SettingsView } from './components/SettingsView';
 import { TranscriptTab } from './components/TranscriptTab';
-import { extractVideoInfoFromDom, getPlaybackTimeFromDom, seekVideoInDom } from './videoDom';
+import {
+  captureCurrentVideoFrame,
+  extractVideoInfoFromDom,
+  findActiveVideoElement,
+  getPlaybackTimeFromDom,
+  pauseVideoInDom,
+  readVideoPlaybackState,
+  seekVideoInDom,
+  subscribeToVideoPlayback,
+  type VideoPlaybackState,
+} from './videoDom';
 
 type MainTab = 'chat' | 'transcript';
 
@@ -157,12 +170,27 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const [llmJob, setLlmJob] = useState<LlmJobSnapshot | null>(null);
   const [sttJob, setSttJob] = useState<SttJobSnapshot | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [currentTime, setCurrentTime] = useState(0);
+  const [playbackState, setPlaybackState] = useState<VideoPlaybackState>(() =>
+    readVideoPlaybackState(findActiveVideoElement())
+  );
+  const [includePlaybackContext, setIncludePlaybackContext] = useState(true);
+  const [stagedFrame, setStagedFrame] = useState<ChatImageAttachment | null>(null);
+  const [capturingFrame, setCapturingFrame] = useState(false);
+  const [visionRetryContext, setVisionRetryContext] = useState<{
+    video: VideoInfo;
+    transcript: TranscriptData | null;
+    historyBefore: ChatMessage[];
+    pendingAction: PendingChatAction;
+    userMessageId?: string;
+  } | null>(null);
 
   const currentVideoKeyRef = useRef<string | null>(null);
   const videoGenerationRef = useRef(0);
   const transcriptCheckedRef = useRef(false);
   const chatHistoryRef = useRef<ChatMessage[]>([]);
+  const cardOpenRef = useRef(cardOpen);
+  const stagedFrameRef = useRef<ChatImageAttachment | null>(stagedFrame);
+  const captureSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const channelRef = useRef<TabChannelHandle | null>(null);
   const prevOpenSignalRef = useRef(openSignal);
@@ -171,6 +199,14 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   useEffect(() => {
     chatHistoryRef.current = chatHistory;
   }, [chatHistory]);
+
+  useEffect(() => {
+    cardOpenRef.current = cardOpen;
+  }, [cardOpen]);
+
+  useEffect(() => {
+    stagedFrameRef.current = stagedFrame;
+  }, [stagedFrame]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -325,6 +361,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
     if (job.status === 'completed') {
       setChatError(null);
+      setVisionRetryContext(null);
       if (job.accumulatedText.trim().length > 0) {
         setChatHistory((prev) => {
           const existsIdx = prev.findIndex((m) => m.id === job.assistantMessageId);
@@ -496,7 +533,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     setLlmJob(null);
     setSttJob(null);
     setChatError(null);
-    setCurrentTime(0);
+    setStagedFrame(null);
+    setVisionRetryContext(null);
+    setPlaybackState(readVideoPlaybackState(findActiveVideoElement()));
 
     const domFallback = extractVideoInfoFromDom();
     if (domFallback && getVideoKey(domFallback) === videoIdentityKey) {
@@ -647,21 +686,116 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     return () => window.clearInterval(timer);
   }, [sttRunning, sttJob?.jobId]);
 
-  // Direct in-page playback time sync while viewing Subtitle tab
+  // Capture current video frame (auto on pause/seek-while-paused, or manual 📷 snap)
+  const captureAndStageFrame = useCallback(
+    async (source: 'auto_pause' | 'manual', videoEl?: HTMLVideoElement | null) => {
+      if (source === 'auto_pause' && stagedFrameRef.current?.source === 'manual') {
+        return;
+      }
+
+      const target = videoEl ?? findActiveVideoElement();
+      if (!target) {
+        if (source === 'manual') {
+          showToast('未检测到正在播放的视频画面');
+        }
+        return;
+      }
+
+      if (source === 'auto_pause') {
+        const rect = target.getBoundingClientRect();
+        const hasDims = target.readyState >= 2 && target.videoWidth > 0;
+        const hasVisibleRect = rect.width >= 16 && rect.height >= 16;
+        if (!hasDims && !hasVisibleRect) {
+          return;
+        }
+      }
+
+      const seq = ++captureSeqRef.current;
+      if (source === 'manual') {
+        setCapturingFrame(true);
+      }
+
+      try {
+        const captured = await captureCurrentVideoFrame(target);
+        if (!mountedRef.current || captureSeqRef.current !== seq) return;
+        if (source === 'auto_pause' && !target.paused) return;
+
+        if (captured) {
+          const nextAttachment: ChatImageAttachment = {
+            dataUrl: captured.dataUrl,
+            timestampSec: captured.timestampSec,
+            source,
+            width: captured.width,
+            height: captured.height,
+          };
+          setStagedFrame(nextAttachment);
+          if (source === 'manual') {
+            showToast(`已截取当前画面 ${formatTimestamp(captured.timestampSec)}`);
+          }
+        } else if (source === 'manual') {
+          showToast('当前视频尚未加载完成，暂无法截帧');
+        }
+      } finally {
+        if (mountedRef.current && source === 'manual') {
+          setCapturingFrame(false);
+        }
+      }
+    },
+    [showToast]
+  );
+
+  // Real-time playback awareness + auto frame capture on pause / seek-while-paused / play clear
   useEffect(() => {
-    if (!cardOpen || activeTab !== 'transcript' || showSettings) return;
-    const update = () => {
-      const res = getPlaybackTimeFromDom();
-      if (res.ok) setCurrentTime(res.currentTime);
-    };
-    update();
-    const timer = window.setInterval(update, 900);
-    return () => window.clearInterval(timer);
-  }, [cardOpen, activeTab, showSettings]);
+    return subscribeToVideoPlayback(
+      {
+        onUpdate: (state) => {
+          if (!mountedRef.current) return;
+          setPlaybackState((prev) => {
+            if (
+              prev.hasVideo === state.hasVideo &&
+              Math.floor(prev.currentTime) === Math.floor(state.currentTime) &&
+              Math.floor(prev.duration) === Math.floor(state.duration) &&
+              prev.paused === state.paused &&
+              prev.readyState === state.readyState
+            ) {
+              return prev;
+            }
+            return state;
+          });
+        },
+        onPause: (_state, videoEl) => {
+          if (!mountedRef.current || !cardOpenRef.current) return;
+          void captureAndStageFrame('auto_pause', videoEl);
+        },
+        onSeeked: (state, videoEl) => {
+          if (!mountedRef.current || !cardOpenRef.current || !state.paused) return;
+          void captureAndStageFrame('auto_pause', videoEl);
+        },
+        onPlay: () => {
+          if (!mountedRef.current) return;
+          // Invalidate any in-flight auto capture and clear auto-staged frame (keep manually pinned frame)
+          captureSeqRef.current += 1;
+          setStagedFrame((prev) => (prev?.source === 'auto_pause' ? null : prev));
+        },
+      },
+      { throttleMs: 500 }
+    );
+  }, [captureAndStageFrame]);
+
+  // If user opens the floating card while video is already paused, auto-stage the current frame
+  useEffect(() => {
+    if (!cardOpen) return;
+    const videoEl = findActiveVideoElement();
+    const st = readVideoPlaybackState(videoEl);
+    setPlaybackState(st);
+    if (videoEl && st.paused && !stagedFrameRef.current) {
+      void captureAndStageFrame('auto_pause', videoEl);
+    }
+  }, [cardOpen, videoIdentityKey, captureAndStageFrame]);
 
   const handleSeek = useCallback(
     (seconds: number) => {
-      setCurrentTime(seconds);
+      setPlaybackState((prev) => ({ ...prev, currentTime: seconds }));
       if (seekVideoInDom(seconds)) {
         showToast(`已跳转至 ${formatTimestamp(seconds)}`);
       }
@@ -684,6 +818,19 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       }
 
       setChatError(null);
+      const hasImages = Boolean(pendingAction.images && pendingAction.images.length > 0);
+      if (hasImages) {
+        setVisionRetryContext({
+          video: targetVideo,
+          transcript: activeTranscript,
+          historyBefore,
+          pendingAction,
+          userMessageId,
+        });
+      } else {
+        setVisionRetryContext(null);
+      }
+
       const llmMessages = buildUnifiedChatMessages(
         targetVideo,
         activeTranscript?.segments ?? [],
@@ -711,7 +858,38 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     [activeProvider, applyLlmSnapshot]
   );
 
-  // Unified entry point for 「总结这个视频」, 「生成章节大纲」, and custom user chat input
+  // One-click retry without image attachment when a text-only model rejects vision input
+  const handleRetryTextOnly = useCallback(async () => {
+    if (!visionRetryContext || llmRunning || sttRunning) return;
+    const {
+      video: retryVideo,
+      transcript: retryTranscript,
+      historyBefore,
+      pendingAction,
+      userMessageId,
+    } = visionRetryContext;
+
+    const textOnlyAction: PendingChatAction = {
+      ...pendingAction,
+      images: undefined,
+    };
+
+    // Strip the rejected image attachment from the sent user bubble so history stays accurate
+    if (userMessageId) {
+      setChatHistory((prev) => {
+        const updated = prev.map((m) =>
+          m.id === userMessageId ? { ...m, images: undefined } : m
+        );
+        void persistVideoCache(retryVideo, { chatHistory: updated });
+        return updated;
+      });
+    }
+
+    setVisionRetryContext(null);
+    await dispatchLlmChat(retryVideo, retryTranscript, historyBefore, textOnlyAction, userMessageId);
+  }, [visionRetryContext, llmRunning, sttRunning, persistVideoCache, dispatchLlmChat]);
+
+  // Unified entry point for 「总结这个视频」, 「生成章节大纲」, 「解释刚才这段」, and custom user chat input
   const handleTriggerChatAction = useCallback(
     async (action: ChatActionKind, customText?: string) => {
       if (!video) return;
@@ -721,8 +899,40 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       }
       if (llmRunning || sttRunning) return;
 
-      const pendingAction = createPendingChatAction(action, customText);
+      // Capture exact live playback snapshot at send time
+      const livePos = getPlaybackTimeFromDom();
+      const shouldAttachPlayback =
+        livePos.ok &&
+        livePos.currentTime > 0 &&
+        (action === 'explain_recent' || includePlaybackContext);
+      const playbackContext: PlaybackContext | undefined = shouldAttachPlayback
+        ? {
+            currentTime: livePos.currentTime,
+            duration: livePos.duration > 0 ? livePos.duration : video.duration,
+            paused: livePos.paused,
+          }
+        : undefined;
+
+      // Attach staged frame for custom / explain_recent, or when user manually pinned a frame
+      const currentStaged = stagedFrameRef.current;
+      const shouldAttachFrame = Boolean(
+        currentStaged &&
+          (action === 'custom' ||
+            action === 'explain_recent' ||
+            currentStaged.source === 'manual')
+      );
+      const attachedImages = shouldAttachFrame && currentStaged ? [currentStaged] : undefined;
+
+      const pendingAction = createPendingChatAction(action, customText, {
+        playbackContext,
+        images: attachedImages,
+      });
       if (!pendingAction.displayText) return;
+
+      // Consume staged frame upon sending so subsequent unrelated questions don't re-send it
+      if (attachedImages) {
+        setStagedFrame(null);
+      }
 
       const targetVideo = video;
       const targetKey = getVideoKey(targetVideo);
@@ -737,6 +947,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         content: pendingAction.displayText,
         createdAt: Date.now(),
         kind: 'text',
+        ...(attachedImages ? { images: attachedImages } : {}),
+        ...(playbackContext ? { playbackTimeSec: playbackContext.currentTime } : {}),
       };
 
       const historyBefore = chatHistoryRef.current;
@@ -786,6 +998,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       activeProvider.model,
       llmRunning,
       sttRunning,
+      includePlaybackContext,
       transcript,
       transcriptHint,
       loadPlatformSubtitlesForVideo,
@@ -884,7 +1097,10 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         )
       );
 
-      await dispatchLlmChat(video, null, historyBefore, pendingAction);
+      const lastUserMsg = [...historyBefore]
+        .reverse()
+        .find((m) => m.role === 'user' && (!m.kind || m.kind === 'text'));
+      await dispatchLlmChat(video, null, historyBefore, pendingAction, lastUserMsg?.id);
     },
     [video, llmRunning, dispatchLlmChat]
   );
@@ -1328,10 +1544,32 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   isStreaming={llmRunning}
                   sttRunning={sttRunning}
                   error={chatError}
+                  canRetryTextOnly={Boolean(visionRetryContext)}
                   transcript={transcript}
                   transcriptLoading={transcriptLoading}
                   sttSettings={settings.stt}
                   hasActiveModel={Boolean(activeProvider.model.trim())}
+                  playbackState={playbackState}
+                  includePlaybackContext={includePlaybackContext}
+                  stagedFrame={stagedFrame}
+                  capturingFrame={capturingFrame}
+                  onTogglePlaybackContext={() => setIncludePlaybackContext((v) => !v)}
+                  onManualCaptureFrame={() => void captureAndStageFrame('manual')}
+                  onDismissStagedFrame={() => {
+                    captureSeqRef.current += 1;
+                    setStagedFrame(null);
+                  }}
+                  onBeforeVoiceRecord={() => {
+                    pauseVideoInDom();
+                  }}
+                  onTranscribeVoiceAudio={(audioBase64, mimeType) =>
+                    transcribeVoiceAudio({
+                      audioBase64,
+                      mimeType,
+                      stt: settings.stt,
+                    })
+                  }
+                  onRetryTextOnly={() => void handleRetryTextOnly()}
                   onTriggerAction={(action, text) => void handleTriggerChatAction(action, text)}
                   onAcceptSttPrompt={(id, pending) => void handleAcceptSttPrompt(id, pending)}
                   onBypassSttPrompt={(id, pending) => void handleBypassSttPrompt(id, pending)}
@@ -1343,6 +1581,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                     setChatHistory([]);
                     setChatError(null);
                     setLlmJob(null);
+                    setVisionRetryContext(null);
                     if (!sttRunning) {
                       setSttJob(null);
                     }
@@ -1360,7 +1599,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   loading={transcriptLoading}
                   hint={transcriptHint}
                   error={transcriptError}
-                  currentTime={currentTime}
+                  currentTime={playbackState.currentTime}
                   sttRunning={sttRunning}
                   sttJob={sttJob}
                   sttSettings={settings.stt}

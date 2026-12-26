@@ -4,6 +4,7 @@ import type {
   LlmMessage,
   ProviderProfile,
   SttAutoFollowUp,
+  SttEngine,
   SttJobSnapshot,
   SttSettings,
   SubtitleTrack,
@@ -65,6 +66,15 @@ export type BackgroundRequest =
   | {
       type: 'CLEAR_SETTLED_JOBS';
       videoKey: string;
+    }
+  | {
+      type: 'CAPTURE_VISIBLE_TAB';
+    }
+  | {
+      type: 'TRANSCRIBE_VOICE_AUDIO';
+      audioBase64: string;
+      mimeType: string;
+      stt: SttSettings;
     };
 
 export type ContentScriptCommand =
@@ -106,6 +116,21 @@ export interface StartSttJobResponse {
 export interface TabJobStateResponse {
   ok: boolean;
   state?: TabJobsState;
+  error?: string;
+}
+
+export interface CaptureVisibleTabResponse {
+  ok: boolean;
+  dataUrl?: string;
+  error?: string;
+}
+
+export interface TranscribeVoiceAudioResponse {
+  ok: boolean;
+  text?: string;
+  language?: string | null;
+  engine?: SttEngine;
+  elapsedMs?: number;
   error?: string;
 }
 

@@ -1,9 +1,188 @@
-import type { LlmMessage, ProviderProfile } from './types';
+import type { ChatImageAttachment, LlmMessage, ProviderProfile } from './types';
 
 export interface SseParseResult {
   delta?: string;
   done?: boolean;
   error?: string;
+}
+
+export interface ParsedBase64Image {
+  mimeType: string;
+  data: string;
+}
+
+/**
+ * Parse a `data:image/...;base64,...` data URL into its MIME type and raw base64 payload.
+ */
+export function parseBase64DataUrl(dataUrl: string): ParsedBase64Image | null {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const match = dataUrl.match(/^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/);
+  if (!match) return null;
+  const mimeType = match[1].trim() || 'image/jpeg';
+  const data = match[2].replace(/\s+/g, '');
+  if (!data) return null;
+  return { mimeType, data };
+}
+
+function getValidImages(images?: ChatImageAttachment[]): ChatImageAttachment[] {
+  if (!Array.isArray(images) || images.length === 0) return [];
+  return images.filter((img) => Boolean(img && typeof img.dataUrl === 'string' && img.dataUrl.startsWith('data:image/')));
+}
+
+export type OpenAIMessagePayload = {
+  role: 'system' | 'user' | 'assistant';
+  content:
+    | string
+    | Array<
+        | { type: 'text'; text: string }
+        | { type: 'image_url'; image_url: { url: string } }
+      >;
+};
+
+export function formatOpenAIMessages(messages: LlmMessage[]): OpenAIMessagePayload[] {
+  return messages.map((m) => {
+    const imgs = m.role === 'user' ? getValidImages(m.images) : [];
+    if (imgs.length === 0) {
+      return { role: m.role, content: m.content };
+    }
+    return {
+      role: m.role,
+      content: [
+        { type: 'text', text: m.content },
+        ...imgs.map((img) => ({
+          type: 'image_url' as const,
+          image_url: { url: img.dataUrl },
+        })),
+      ],
+    };
+  });
+}
+
+export type AnthropicContentBlock =
+  | { type: 'text'; text: string }
+  | {
+      type: 'image';
+      source: {
+        type: 'base64';
+        media_type: string;
+        data: string;
+      };
+    };
+
+export function formatAnthropicPayloadMessages(messages: LlmMessage[]): {
+  system: string | undefined;
+  messages: Array<{ role: 'user' | 'assistant'; content: string | AnthropicContentBlock[] }>;
+} {
+  const systemParts: string[] = [];
+  const chatMessages: Array<{
+    role: 'user' | 'assistant';
+    content: string | AnthropicContentBlock[];
+  }> = [];
+
+  for (const m of messages) {
+    if (m.role === 'system') {
+      systemParts.push(m.content);
+      continue;
+    }
+    const imgs = m.role === 'user' ? getValidImages(m.images) : [];
+    const parsedImages = imgs
+      .map((img) => parseBase64DataUrl(img.dataUrl))
+      .filter((item): item is ParsedBase64Image => item !== null);
+
+    if (parsedImages.length === 0) {
+      chatMessages.push({ role: m.role, content: m.content });
+    } else {
+      chatMessages.push({
+        role: m.role,
+        content: [
+          ...parsedImages.map((img) => ({
+            type: 'image' as const,
+            source: {
+              type: 'base64' as const,
+              media_type: img.mimeType,
+              data: img.data,
+            },
+          })),
+          { type: 'text' as const, text: m.content },
+        ],
+      });
+    }
+  }
+
+  return {
+    system: systemParts.join('\n\n') || undefined,
+    messages: chatMessages,
+  };
+}
+
+export type GeminiPartPayload =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
+export function formatGeminiContents(messages: LlmMessage[]): {
+  systemInstruction?: { parts: Array<{ text: string }> };
+  contents: Array<{ role: 'user' | 'model'; parts: GeminiPartPayload[] }>;
+} {
+  const systemParts: string[] = [];
+  const contents: Array<{ role: 'user' | 'model'; parts: GeminiPartPayload[] }> = [];
+
+  for (const m of messages) {
+    if (m.role === 'system') {
+      systemParts.push(m.content);
+      continue;
+    }
+    const imgs = m.role === 'user' ? getValidImages(m.images) : [];
+    const parsedImages = imgs
+      .map((img) => parseBase64DataUrl(img.dataUrl))
+      .filter((item): item is ParsedBase64Image => item !== null);
+
+    const parts: GeminiPartPayload[] = [
+      ...parsedImages.map((img) => ({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.data,
+        },
+      })),
+      { text: m.content },
+    ];
+
+    contents.push({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts,
+    });
+  }
+
+  return {
+    ...(systemParts.length > 0
+      ? { systemInstruction: { parts: [{ text: systemParts.join('\n\n') }] } }
+      : {}),
+    contents,
+  };
+}
+
+/**
+ * Detect whether an LLM API error indicates that the selected model does not support
+ * image/vision/multimodal inputs (e.g. text-only DeepSeek / OpenAI-compat / Gemini / Anthropic models).
+ */
+export function isVisionUnsupportedError(errorMessage: string | null | undefined): boolean {
+  if (!errorMessage) return false;
+  const msg = errorMessage.toLowerCase();
+
+  const patterns: RegExp[] = [
+    /unknown variant [`'"]?image_url[`'"]?/i,
+    /image_url.{0,80}(not supported|unsupported|invalid|expected|unknown|cannot|deserialize|not allowed|must be)/i,
+    /(not supported|unsupported|invalid|unknown|cannot).{0,60}image_url/i,
+    /(does not|doesn't|not)\s+support\s+(image|images|vision|multimodal|media|file)/i,
+    /(image|images|vision|multimodal|inline_?data)\s+(input|inputs|content|attachments?)?\s*(is\s+|are\s+)?(not supported|unsupported|not allowed|disabled)/i,
+    /unsupported\s+(content|media|input)\s+type.{0,40}image/i,
+    /messages\.\d+\.content.{0,80}(expected a string|must be a string|string)/i,
+    /cannot\s+(read|process|accept)\s+image/i,
+    /only\s+supports?\s+text/i,
+    /不支持.{0,6}(图片|图像|视觉|多模态|截图)/,
+    /(图片|图像|视觉|多模态).{0,6}不支持/,
+  ];
+
+  return patterns.some((re) => re.test(msg));
 }
 
 export function normalizeBaseUrl(url: string): string {
@@ -186,7 +365,7 @@ async function streamOpenAICompatible(
     headers,
     body: JSON.stringify({
       model: provider.model.trim(),
-      messages,
+      messages: formatOpenAIMessages(messages),
       stream: true,
     }),
     signal,
@@ -264,15 +443,7 @@ async function streamAnthropic(
   const base = normalizeBaseUrl(provider.baseUrl || 'https://api.anthropic.com');
   const url = base.endsWith('/v1') ? `${base}/messages` : `${base}/v1/messages`;
 
-  const systemParts: string[] = [];
-  const chatMessages: Array<{ role: 'user' | 'assistant'; content: string }> = [];
-  for (const m of messages) {
-    if (m.role === 'system') {
-      systemParts.push(m.content);
-    } else {
-      chatMessages.push({ role: m.role, content: m.content });
-    }
-  }
+  const { system, messages: chatMessages } = formatAnthropicPayloadMessages(messages);
 
   const resp = await fetch(url, {
     method: 'POST',
@@ -285,7 +456,7 @@ async function streamAnthropic(
     body: JSON.stringify({
       model: provider.model.trim(),
       max_tokens: 4096,
-      system: systemParts.join('\n\n') || undefined,
+      system,
       messages: chatMessages,
       stream: true,
     }),
@@ -358,23 +529,11 @@ async function streamGemini(
   const versionPrefix = /\/v\d+(?:alpha|beta)?$/i.test(base) ? base : `${base}/v1beta`;
   const url = `${versionPrefix}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
 
-  const systemParts: string[] = [];
-  const contents: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
-
-  for (const m of messages) {
-    if (m.role === 'system') {
-      systemParts.push(m.content);
-    } else {
-      contents.push({
-        role: m.role === 'assistant' ? 'model' : 'user',
-        parts: [{ text: m.content }],
-      });
-    }
-  }
+  const { systemInstruction, contents } = formatGeminiContents(messages);
 
   const body: Record<string, unknown> = { contents };
-  if (systemParts.length > 0) {
-    body.systemInstruction = { parts: [{ text: systemParts.join('\n\n') }] };
+  if (systemInstruction) {
+    body.systemInstruction = systemInstruction;
   }
 
   const resp = await fetch(url, {

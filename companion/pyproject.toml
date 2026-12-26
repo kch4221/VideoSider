@@ -5,6 +5,7 @@ description = "Local STT companion service for VideoSider Chrome extension (mlx-
 requires-python = ">=3.11,<3.14"
 dependencies = [
   "fastapi>=0.115.0",
+  "python-multipart>=0.0.9",
   "uvicorn[standard]>=0.32.0",
   "httpx>=0.28.0",
   "websockets>=14.0",

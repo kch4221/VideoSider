@@ -53,7 +53,21 @@ export interface TranscriptData {
   hint?: string;
 }
 
-export type ChatActionKind = 'summarize_video' | 'chapter_outline' | 'custom';
+export type ChatActionKind = 'summarize_video' | 'chapter_outline' | 'explain_recent' | 'custom';
+
+export interface PlaybackContext {
+  currentTime: number;
+  duration?: number;
+  paused?: boolean;
+}
+
+export interface ChatImageAttachment {
+  dataUrl: string;
+  timestampSec?: number;
+  source?: 'auto_pause' | 'manual';
+  width?: number;
+  height?: number;
+}
 
 export interface PendingChatAction {
   action: ChatActionKind;
@@ -61,6 +75,10 @@ export interface PendingChatAction {
   displayText: string;
   /** Full prompt text sent to the LLM when executing */
   promptText: string;
+  /** Optional playback position snapshot captured when the user sent the message */
+  playbackContext?: PlaybackContext;
+  /** Optional attached video frame(s) captured when the user sent the message */
+  images?: ChatImageAttachment[];
 }
 
 export type ChatMessageKind = 'text' | 'stt_prompt' | 'stt_progress';
@@ -94,6 +112,8 @@ export interface ChatMessage {
   content: string;
   createdAt: number;
   kind?: ChatMessageKind;
+  images?: ChatImageAttachment[];
+  playbackTimeSec?: number;
   sttPrompt?: SttPromptPayload;
   sttProgress?: SttProgressPayload;
 }
@@ -149,6 +169,7 @@ export interface FloatingCardGeometry {
 export interface LlmMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  images?: ChatImageAttachment[];
 }
 
 export interface CompanionHealthResponse {
@@ -216,6 +237,7 @@ export interface LlmJobSnapshot {
   assistantMessageId: string;
   userMessageId?: string;
   model: string;
+  hadImages?: boolean;
 }
 
 export interface SttAutoFollowUp {

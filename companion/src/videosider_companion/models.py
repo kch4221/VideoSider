@@ -101,3 +101,11 @@ class HealthResponse(BaseModel):
     ffmpeg: DependencyStatus
     mlx_whisper: DependencyStatus
     cache: CacheStats
+
+
+class AudioSttResponse(BaseModel):
+    text: str
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    language: str | None = None
+    engine: SttEngineType
+    elapsed_ms: int

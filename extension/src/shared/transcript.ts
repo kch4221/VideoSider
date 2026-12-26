@@ -687,3 +687,96 @@ export function buildTranscriptPromptContext(
     coverageNote,
   };
 }
+
+export interface FocusedTranscriptWindowResult {
+  text: string;
+  startSec: number;
+  endSec: number;
+  segmentCount: number;
+  truncated: boolean;
+}
+
+/**
+ * Extract a high-detail timestamped transcript excerpt around `currentTime`
+ * (default: [currentTime - 90s, currentTime + 20s]), trimming from the edges
+ * farthest from `currentTime` if the excerpt exceeds `maxChars`.
+ */
+export function extractFocusedTranscriptWindow(
+  segments: TranscriptSegment[],
+  currentTime: number,
+  options?: {
+    windowBeforeSec?: number;
+    windowAfterSec?: number;
+    maxChars?: number;
+  }
+): FocusedTranscriptWindowResult {
+  const windowBeforeSec = options?.windowBeforeSec ?? 90;
+  const windowAfterSec = options?.windowAfterSec ?? 20;
+  const maxChars = options?.maxChars ?? 4_500;
+
+  if (!Number.isFinite(currentTime) || currentTime < 0 || segments.length === 0) {
+    return {
+      text: '',
+      startSec: 0,
+      endSec: 0,
+      segmentCount: 0,
+      truncated: false,
+    };
+  }
+
+  const startSec = Math.max(0, currentTime - windowBeforeSec);
+  const endSec = currentTime + windowAfterSec;
+
+  const matching = segments.filter((seg) => seg.end >= startSec && seg.start <= endSec);
+  if (matching.length === 0) {
+    return {
+      text: '',
+      startSec,
+      endSec,
+      segmentCount: 0,
+      truncated: false,
+    };
+  }
+
+  const entries = matching.map((seg) => ({
+    line: `[${formatTimestamp(seg.start)}] ${seg.text}`,
+    dist: Math.abs((seg.start + seg.end) / 2 - currentTime),
+    start: seg.start,
+  }));
+
+  const fullText = entries.map((e) => e.line).join('\n');
+  if (fullText.length <= maxChars) {
+    return {
+      text: fullText,
+      startSec,
+      endSec,
+      segmentCount: entries.length,
+      truncated: false,
+    };
+  }
+
+  // Keep segments closest to currentTime within maxChars, then restore chronological order
+  const byProximity = [...entries].sort((a, b) => a.dist - b.dist);
+  const picked: typeof entries = [];
+  let chars = 0;
+  for (const item of byProximity) {
+    const cost = item.line.length + (picked.length > 0 ? 1 : 0);
+    if (chars + cost > maxChars) {
+      if (picked.length === 0) {
+        picked.push({ ...item, line: item.line.slice(0, maxChars) });
+      }
+      break;
+    }
+    picked.push(item);
+    chars += cost;
+  }
+
+  picked.sort((a, b) => a.start - b.start);
+  return {
+    text: picked.map((e) => e.line).join('\n'),
+    startSec,
+    endSec,
+    segmentCount: picked.length,
+    truncated: true,
+  };
+}

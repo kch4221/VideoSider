@@ -1,16 +1,19 @@
-import { buildTranscriptPromptContext } from './transcript';
+import { formatTimestamp } from './timestamps';
+import { buildTranscriptPromptContext, extractFocusedTranscriptWindow } from './transcript';
 import type {
   ChatActionKind,
+  ChatImageAttachment,
   ChatMessage,
   LlmMessage,
   PendingChatAction,
+  PlaybackContext,
   TranscriptData,
   TranscriptSegment,
   VideoInfo,
 } from './types';
 
 export interface ChatQuickActionMeta {
-  id: Exclude<ChatActionKind, 'custom'>;
+  id: Exclude<ChatActionKind, 'custom' | 'explain_recent'>;
   label: string;
   shortLabel: string;
   description: string;
@@ -53,8 +56,15 @@ function formatVideoHeader(video: VideoInfo): string {
 
 export function createPendingChatAction(
   action: ChatActionKind,
-  customQuestion?: string
+  customQuestion?: string,
+  options?: {
+    playbackContext?: PlaybackContext;
+    images?: ChatImageAttachment[];
+  }
 ): PendingChatAction {
+  const playbackContext = options?.playbackContext;
+  const images = options?.images && options.images.length > 0 ? options.images : undefined;
+
   if (action === 'summarize_video') {
     return {
       action: 'summarize_video',
@@ -68,6 +78,8 @@ export function createPendingChatAction(
 
 ## 关键时间节点
 按时间顺序列出重要节点，格式为：\`- [MM:SS] 节点标题：简明说明\``,
+      playbackContext,
+      images,
     };
   }
 
@@ -86,6 +98,35 @@ export function createPendingChatAction(
 
 ## 核心收获与总结
 提炼 3 条最值得带走的收获。`,
+      playbackContext,
+      images,
+    };
+  }
+
+  if (action === 'explain_recent') {
+    const hasPos = Boolean(
+      playbackContext &&
+        Number.isFinite(playbackContext.currentTime) &&
+        playbackContext.currentTime > 0
+    );
+    const tsLabel = hasPos ? formatTimestamp(playbackContext!.currentTime) : '';
+    const displayText = hasPos ? `解释刚才这段 (${tsLabel})` : '解释刚才这段';
+    const hasImages = Boolean(images && images.length > 0);
+
+    const promptText = hasPos
+      ? `我现在看到视频 \`[${tsLabel}]\` 附近，请重点解释刚才这一段（大约到 \`[${tsLabel}]\` 为止）讲了什么核心内容、逻辑或概念${
+          hasImages ? '，并结合我附带的当前画面截图进行说明' : ''
+        }。请引用真实时间戳，不要剧透 \`[${tsLabel}]\` 之后的内容。`
+      : `请重点解释当前视频正在讲的这一段内容、核心概念和上下文逻辑${
+          hasImages ? '，并结合我附带的当前画面截图进行说明' : ''
+        }。`;
+
+    return {
+      action: 'explain_recent',
+      displayText,
+      promptText,
+      playbackContext,
+      images,
     };
   }
 
@@ -94,6 +135,8 @@ export function createPendingChatAction(
     action: 'custom',
     displayText: trimmed,
     promptText: trimmed,
+    playbackContext,
+    images,
   };
 }
 
@@ -119,16 +162,78 @@ export function filterLlmHistory(history: ChatMessage[]): Array<{ role: 'user' |
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+function formatPlaybackStatusSection(
+  playbackContext: PlaybackContext,
+  videoDuration?: number
+): string {
+  const posText = formatTimestamp(playbackContext.currentTime);
+  const effectiveDuration =
+    playbackContext.duration && Number.isFinite(playbackContext.duration) && playbackContext.duration > 0
+      ? playbackContext.duration
+      : videoDuration && Number.isFinite(videoDuration) && videoDuration > 0
+        ? videoDuration
+        : undefined;
+
+  const durationPart = effectiveDuration ? ` / 总时长 ${formatTimestamp(effectiveDuration)}` : '';
+  const statePart =
+    typeof playbackContext.paused === 'boolean'
+      ? playbackContext.paused
+        ? '（当前已暂停）'
+        : '（正在播放）'
+      : '';
+
+  return `【当前播放进度】
+当前观看位置：[${posText}]${durationPart}${statePart}
+定位与防剧透要求：当用户提到“刚才”、“这里”、“这段”、“目前为止”或“画面里”等相对指代时，请严格锚定在 [${posText}] 附近的内容进行解答；除非用户明确要求剧透或总结全片，否则避免剧透 [${posText}] 之后的视频内容。`;
+}
+
 export function buildUnifiedChatMessages(
   video: VideoInfo,
   segments: TranscriptSegment[],
   history: ChatMessage[],
-  pendingAction: PendingChatAction
+  pendingAction: PendingChatAction,
+  options?: {
+    playbackContext?: PlaybackContext;
+    maxTotalTranscriptChars?: number;
+  }
 ): LlmMessage[] {
   const hasTranscript = segments.length > 0;
+  const playbackContext = options?.playbackContext ?? pendingAction.playbackContext;
+  const hasPlaybackPos = Boolean(
+    playbackContext &&
+      Number.isFinite(playbackContext.currentTime) &&
+      playbackContext.currentTime > 0
+  );
+  const totalBudget = options?.maxTotalTranscriptChars ?? 26_000;
+
+  let focusedSection = '';
+  let focusedChars = 0;
+  if (hasTranscript && hasPlaybackPos && playbackContext) {
+    const focused = extractFocusedTranscriptWindow(segments, playbackContext.currentTime, {
+      windowBeforeSec: 90,
+      windowAfterSec: 20,
+      maxChars: Math.min(4_500, Math.floor(totalBudget * 0.35)),
+    });
+    if (focused.text) {
+      focusedSection = `\n\n【用户当前观看位置附近的字幕（${formatTimestamp(focused.startSec)} - ${formatTimestamp(focused.endSec)}）】\n${focused.text}`;
+      focusedChars = focusedSection.length;
+    }
+  }
+
+  const playbackStatusBlock =
+    hasPlaybackPos && playbackContext
+      ? `\n\n${formatPlaybackStatusSection(playbackContext, video.duration)}`
+      : '';
+
+  const fullTranscriptBudget = Math.max(2_000, totalBudget - focusedChars);
   const ctx = hasTranscript
-    ? buildTranscriptPromptContext(segments, { maxChars: 26_000 })
+    ? buildTranscriptPromptContext(segments, { maxChars: fullTranscriptBudget })
     : { text: '' };
+
+  const hasImages = Boolean(pendingAction.images && pendingAction.images.length > 0);
+  const imageInstruction = hasImages
+    ? '\n5. 用户同时附带了当前视频画面截图，请结合画面中的文字、图表、代码或视觉细节与字幕内容一起作答。'
+    : '';
 
   const systemPrompt = hasTranscript
     ? `你是 VideoSider，一位专业、克制、擅长提炼信息密度的中文视频 AI 助手。
@@ -136,18 +241,20 @@ export function buildUnifiedChatMessages(
 1. 始终使用简体中文回答（专有名词、代码或必要英文术语可保留原文）。
 2. 当引用视频中的具体观点、章节、事实或片段时，请务必附上对应的可点击时间戳，格式严格为半角方括号 \`[MM:SS]\` 或 \`[HH:MM:SS]\`（例如 \`[01:25]\`、\`[01:12:05]\`），并且必须来源于字幕中的真实时间，严禁编造时间。
 3. 忠实于视频字幕内容，不凭空捏造视频未提及的事实；如果用户问到的内容视频字幕里没有提到，请明确说明“视频中未提及该内容”，再按需补充背景知识；如字幕存在轻微语音识别错别字，可结合上下文自然纠偏。
-4. 使用清晰紧凑的 Markdown 格式，便于在悬浮对话卡片中阅读。
+4. 使用清晰紧凑的 Markdown 格式，便于在悬浮对话卡片中阅读。${imageInstruction}
 
 【视频信息】
-${formatVideoHeader(video)}
+${formatVideoHeader(video)}${playbackStatusBlock}${focusedSection}
 
 【带时间戳字幕】
 ${ctx.text}`
     : `你是 VideoSider，一个中文视频 AI 助手。
-当前视频暂无可用字幕，用户明确选择了直接对话模式。请基于下方视频标题/元数据和你的通用知识友好回答用户问题；不要编造具体时间戳或假装看过未提供的字幕细节。
+当前视频暂无可用字幕，用户明确选择了直接对话模式。请基于下方视频标题/元数据${
+        hasImages ? '、用户附带的视频画面截图' : ''
+      }和你的通用知识友好回答用户问题；不要编造具体时间戳或假装看过未提供的字幕细节。
 
 【视频信息】
-${formatVideoHeader(video)}`;
+${formatVideoHeader(video)}${playbackStatusBlock}`;
 
   const cleanHistory = filterLlmHistory(history);
 
@@ -161,9 +268,15 @@ ${formatVideoHeader(video)}`;
       ? cleanHistory.slice(0, -1)
       : cleanHistory;
 
+  const userTurn: LlmMessage = {
+    role: 'user',
+    content: pendingAction.promptText,
+    ...(hasImages ? { images: pendingAction.images } : {}),
+  };
+
   return [
     { role: 'system', content: systemPrompt },
     ...dedupedHistory,
-    { role: 'user', content: pendingAction.promptText },
+    userTurn,
   ];
 }

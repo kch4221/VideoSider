@@ -1,6 +1,22 @@
+import {
+  captureVideoFrameWithFallback,
+  type CapturedFrameResult,
+  type VideoLikeElement,
+} from '../shared/frameCapture';
 import { parseVideoUrl } from '../shared/transcript';
 import { buildCanonicalVideoUrl } from '../shared/videoResolver';
 import type { VideoInfo } from '../shared/types';
+import { captureVisibleTabFrame } from './api';
+
+export interface VideoPlaybackState {
+  hasVideo: boolean;
+  currentTime: number;
+  duration: number;
+  paused: boolean;
+  readyState: number;
+  videoWidth: number;
+  videoHeight: number;
+}
 
 export function findActiveVideoElement(): HTMLVideoElement | null {
   const videos = Array.from(document.querySelectorAll('video')) as HTMLVideoElement[];
@@ -107,19 +123,186 @@ export function extractVideoInfoFromDom(): VideoInfo | null {
   };
 }
 
+export function readVideoPlaybackState(video: HTMLVideoElement | null): VideoPlaybackState {
+  if (!video) {
+    return {
+      hasVideo: false,
+      currentTime: 0,
+      duration: 0,
+      paused: true,
+      readyState: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+    };
+  }
+  return {
+    hasVideo: true,
+    currentTime: Number.isFinite(video.currentTime) && video.currentTime >= 0 ? video.currentTime : 0,
+    duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0,
+    paused: Boolean(video.paused),
+    readyState: typeof video.readyState === 'number' ? video.readyState : 0,
+    videoWidth: typeof video.videoWidth === 'number' ? video.videoWidth : 0,
+    videoHeight: typeof video.videoHeight === 'number' ? video.videoHeight : 0,
+  };
+}
+
 export function getPlaybackTimeFromDom(): {
   ok: boolean;
   currentTime: number;
   duration: number;
   paused: boolean;
 } {
-  const video = findActiveVideoElement();
+  const state = readVideoPlaybackState(findActiveVideoElement());
   return {
-    ok: Boolean(video),
-    currentTime: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
-    duration: video && Number.isFinite(video.duration) ? video.duration : 0,
-    paused: video ? Boolean(video.paused) : true,
+    ok: state.hasVideo,
+    currentTime: state.currentTime,
+    duration: state.duration,
+    paused: state.paused,
   };
+}
+
+export function pauseVideoInDom(): boolean {
+  const video = findActiveVideoElement();
+  if (!video || video.paused) return false;
+  try {
+    if (typeof video.pause === 'function') {
+      video.pause();
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export interface VideoPlaybackSubscriptionCallbacks {
+  onUpdate: (state: VideoPlaybackState) => void;
+  onPause?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
+  onPlay?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
+  onSeeked?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
+}
+
+/**
+ * Subscribe to live playback state on YouTube/Bilibili, cleanly surviving SPA `<video>` swaps
+ * while throttling `timeupdate` notifications to avoid unnecessary React re-renders.
+ */
+export function subscribeToVideoPlayback(
+  callbacks: VideoPlaybackSubscriptionCallbacks,
+  options?: { throttleMs?: number }
+): () => void {
+  const throttleMs = options?.throttleMs ?? 500;
+  let disposed = false;
+  let boundVideo: HTMLVideoElement | null = null;
+  let lastEmitTs = 0;
+
+  const emit = (force: boolean) => {
+    if (disposed) return;
+    const now = Date.now();
+    if (!force && now - lastEmitTs < throttleMs) return;
+    lastEmitTs = now;
+    callbacks.onUpdate(readVideoPlaybackState(boundVideo));
+  };
+
+  const handleTimeUpdate = () => emit(false);
+  const handleLoaded = () => emit(true);
+  const handlePause = () => {
+    if (disposed || !boundVideo) return;
+    const st = readVideoPlaybackState(boundVideo);
+    lastEmitTs = Date.now();
+    callbacks.onUpdate(st);
+    callbacks.onPause?.(st, boundVideo);
+  };
+  const handlePlay = () => {
+    if (disposed || !boundVideo) return;
+    const st = readVideoPlaybackState(boundVideo);
+    lastEmitTs = Date.now();
+    callbacks.onUpdate(st);
+    callbacks.onPlay?.(st, boundVideo);
+  };
+  const handleSeeked = () => {
+    if (disposed || !boundVideo) return;
+    const st = readVideoPlaybackState(boundVideo);
+    lastEmitTs = Date.now();
+    callbacks.onUpdate(st);
+    callbacks.onSeeked?.(st, boundVideo);
+  };
+
+  const detach = () => {
+    if (!boundVideo) return;
+    boundVideo.removeEventListener('timeupdate', handleTimeUpdate);
+    boundVideo.removeEventListener('pause', handlePause);
+    boundVideo.removeEventListener('play', handlePlay);
+    boundVideo.removeEventListener('seeked', handleSeeked);
+    boundVideo.removeEventListener('loadeddata', handleLoaded);
+    boundVideo.removeEventListener('loadedmetadata', handleLoaded);
+    boundVideo = null;
+  };
+
+  const rebindIfNeeded = () => {
+    if (disposed) return;
+    const active = findActiveVideoElement();
+    if (active === boundVideo) {
+      if (boundVideo && !boundVideo.paused) {
+        emit(false);
+      }
+      return;
+    }
+    detach();
+    boundVideo = active;
+    if (boundVideo) {
+      boundVideo.addEventListener('timeupdate', handleTimeUpdate);
+      boundVideo.addEventListener('pause', handlePause);
+      boundVideo.addEventListener('play', handlePlay);
+      boundVideo.addEventListener('seeked', handleSeeked);
+      boundVideo.addEventListener('loadeddata', handleLoaded);
+      boundVideo.addEventListener('loadedmetadata', handleLoaded);
+    }
+    emit(true);
+  };
+
+  rebindIfNeeded();
+  const pollTimer = window.setInterval(rebindIfNeeded, Math.max(400, throttleMs));
+
+  return () => {
+    disposed = true;
+    window.clearInterval(pollTimer);
+    detach();
+  };
+}
+
+function loadImageElement(dataUrl: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('Failed to decode captured tab screenshot'));
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * Capture the current video frame via offscreen Canvas (fast path),
+ * automatically falling back to background `captureVisibleTab` + bounding-rect crop
+ * if the canvas is tainted (`SecurityError`) or yields empty dimensions.
+ */
+export async function captureCurrentVideoFrame(
+  video?: HTMLVideoElement | null
+): Promise<CapturedFrameResult | null> {
+  const target = video ?? findActiveVideoElement();
+  if (!target) return null;
+
+  return captureVideoFrameWithFallback(target as unknown as VideoLikeElement, {
+    createCanvas: (width, height) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      return canvas;
+    },
+    captureVisibleTab: captureVisibleTabFrame,
+    loadImage: loadImageElement,
+    devicePixelRatio: window.devicePixelRatio || 1,
+    viewportWidth: window.innerWidth,
+    viewportHeight: window.innerHeight,
+  });
 }
 
 export function seekVideoInDom(seconds: number): boolean {

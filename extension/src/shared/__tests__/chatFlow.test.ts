@@ -155,3 +155,63 @@ describe('No-Subtitle Interception & In-Chat STT Prompt Flow', () => {
     ).toBe('云端 STT（OpenAI）');
   });
 });
+
+describe('Real-Time Playback Awareness Context Builder', () => {
+  it('injects playback position, anti-spoiler guidance, and focused transcript window around currentTime while preserving total budget on long videos', () => {
+    // Build a long 2-hour transcript (> 35,000 chars) with a distinctive segment right at 42:10 (2530s)
+    const longSegments = Array.from({ length: 600 }, (_, i) => {
+      const start = i * 12;
+      const text =
+        i === 210
+          ? '【关键核心公式】这里推导了注意力机制的缩放点积公式 sqrt(d_k)。'
+          : `第 ${i} 段常规讲解内容，包含若干案例说明与背景知识补充，用于模拟超长视频字幕上下文。`;
+      return { start, end: start + 11, text };
+    });
+
+    const action = createPendingChatAction('explain_recent', undefined, {
+      playbackContext: { currentTime: 2535, duration: 7200, paused: true },
+      images: [
+        {
+          dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==',
+          timestampSec: 2535,
+          source: 'auto_pause',
+        },
+      ],
+    });
+
+    expect(action.displayText).toBe('解释刚才这段 (42:15)');
+    expect(action.promptText).toContain('[42:15]');
+    expect(action.promptText).toContain('画面截图');
+
+    const messages = buildUnifiedChatMessages(SAMPLE_VIDEO, longSegments, [], action, {
+      maxTotalTranscriptChars: 8_000,
+    });
+
+    const sys = messages[0].content;
+    // Current playback position and duration
+    expect(sys).toContain('[42:15]');
+    expect(sys).toContain('02:00:00');
+    // Anti-spoiler instruction
+    expect(sys).toContain('避免剧透 [42:15] 之后的视频内容');
+    // Labeled focused transcript window preserving the exact segment near 42:15 despite truncation
+    expect(sys).toContain('【用户当前观看位置附近的字幕');
+    expect(sys).toContain('缩放点积公式 sqrt(d_k)');
+    // Stays safely bounded under budget (+ system prompt boilerplate overhead)
+    expect(sys.length).toBeLessThan(10_500);
+
+    // User turn carries attached video frame images
+    const userTurn = messages[messages.length - 1];
+    expect(userTurn.role).toBe('user');
+    expect(userTurn.images).toHaveLength(1);
+    expect(userTurn.images?.[0].timestampSec).toBe(2535);
+  });
+
+  it('omits playback focus section when playbackContext is disabled or currentTime is 0', () => {
+    const action = createPendingChatAction('custom', '这个视频讲了啥？', {
+      playbackContext: { currentTime: 0, duration: 300, paused: false },
+    });
+    const messages = buildUnifiedChatMessages(SAMPLE_VIDEO, SAMPLE_TRANSCRIPT.segments, [], action);
+    expect(messages[0].content).not.toContain('【当前播放进度】');
+    expect(messages[0].content).not.toContain('【用户当前观看位置附近的字幕');
+  });
+});

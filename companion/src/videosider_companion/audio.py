@@ -560,3 +560,38 @@ def merge_chunk_segments(
 
     merged.sort(key=lambda s: s.start)
     return merged
+
+
+def convert_uploaded_audio_to_16k_wav(
+    input_path: Path,
+    output_path: Path,
+) -> Path:
+    """Convert a short uploaded voice recording (webm/ogg/mp4/m4a/wav) to 16 kHz mono 16-bit PCM WAV."""
+    if not input_path.exists() or input_path.stat().st_size == 0:
+        raise ValueError("音频文件为空，请重新录制")
+
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("未检测到 ffmpeg，请先通过 Homebrew 安装 (brew install ffmpeg)")
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-acodec",
+        "pcm_s16le",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        str(output_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=30)
+    if proc.returncode != 0 or not output_path.exists() or output_path.stat().st_size <= 44:
+        detail = (proc.stderr or "").strip()[-300:]
+        raise ValueError(f"无法解析音频文件，请重新录制{f' ({detail})' if detail else ''}")
+
+    return output_path

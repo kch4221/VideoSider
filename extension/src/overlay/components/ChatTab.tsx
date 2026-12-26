@@ -1,9 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Camera,
   CheckCircle2,
+  History,
   ListTree,
   Loader2,
+  MapPin,
   MessageSquare,
   Mic,
   RefreshCw,
@@ -13,17 +16,32 @@ import {
   Square,
   Trash2,
   X,
+  ZoomIn,
 } from 'lucide-react';
+import { isVisionUnsupportedError } from '../../shared/llm';
+import type { TranscribeVoiceAudioResponse } from '../../shared/messages';
 import { CHAT_QUICK_ACTIONS, QUICK_ASK_CHIPS } from '../../shared/prompts';
+import { formatTimestamp } from '../../shared/timestamps';
 import {
   getSttEngineDisplayLabel,
   type ChatActionKind,
+  type ChatImageAttachment,
   type ChatMessage,
   type PendingChatAction,
   type SttEngine,
   type SttSettings,
   type TranscriptData,
 } from '../../shared/types';
+import {
+  arrayBufferToBase64,
+  formatRecordingDuration,
+  INITIAL_VOICE_INPUT_STATE,
+  insertTranscriptIntoInput,
+  mapMicrophoneErrorToMessage,
+  pickSupportedAudioMimeType,
+  voiceInputReducer,
+} from '../../shared/voiceInput';
+import type { VideoPlaybackState } from '../videoDom';
 import { MarkdownWithTimestamps } from './MarkdownWithTimestamps';
 import { formatSttElapsed, STT_STAGE_LABELS } from './SttProgressBanner';
 
@@ -33,10 +51,24 @@ interface ChatTabProps {
   isStreaming: boolean;
   sttRunning: boolean;
   error: string | null;
+  canRetryTextOnly: boolean;
   transcript: TranscriptData | null;
   transcriptLoading: boolean;
   sttSettings: SttSettings;
   hasActiveModel: boolean;
+  playbackState: VideoPlaybackState;
+  includePlaybackContext: boolean;
+  stagedFrame: ChatImageAttachment | null;
+  capturingFrame: boolean;
+  onTogglePlaybackContext: () => void;
+  onManualCaptureFrame: () => void;
+  onDismissStagedFrame: () => void;
+  onBeforeVoiceRecord: () => void;
+  onTranscribeVoiceAudio: (
+    audioBase64: string,
+    mimeType: string
+  ) => Promise<TranscribeVoiceAudioResponse>;
+  onRetryTextOnly: () => void;
   onTriggerAction: (action: ChatActionKind, customText?: string) => void;
   onAcceptSttPrompt: (promptMessageId: string, pendingAction: PendingChatAction) => void;
   onBypassSttPrompt: (promptMessageId: string, pendingAction: PendingChatAction) => void;
@@ -55,10 +87,21 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   isStreaming,
   sttRunning,
   error,
+  canRetryTextOnly,
   transcript,
   transcriptLoading,
   sttSettings,
   hasActiveModel,
+  playbackState,
+  includePlaybackContext,
+  stagedFrame,
+  capturingFrame,
+  onTogglePlaybackContext,
+  onManualCaptureFrame,
+  onDismissStagedFrame,
+  onBeforeVoiceRecord,
+  onTranscribeVoiceAudio,
+  onRetryTextOnly,
   onTriggerAction,
   onAcceptSttPrompt,
   onBypassSttPrompt,
@@ -71,7 +114,64 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   onOpenSettings,
 }) => {
   const [input, setInput] = useState('');
+  const [lightboxImage, setLightboxImage] = useState<ChatImageAttachment | null>(null);
+  const [voiceState, dispatchVoice] = useReducer(voiceInputReducer, INITIAL_VOICE_INPUT_STATE);
+
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
+  const recordingStartedAtRef = useRef<number>(0);
+  const cancelRecordingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  const stopMediaTracks = useCallback(() => {
+    if (recordingTimerRef.current !== null) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelRecordingRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      stopMediaTracks();
+    };
+  }, [stopMediaTracks]);
+
+  // Close image lightbox on Escape
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImage]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
@@ -84,12 +184,191 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     onTriggerAction('custom', q);
   };
 
+  const startVoiceRecording = useCallback(async () => {
+    if (voiceState.phase === 'recording' || voiceState.phase === 'transcribing') return;
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      dispatchVoice({
+        type: 'FAIL',
+        error: '当前浏览器环境不支持麦克风录音，请确认在 HTTPS 页面使用最新版 Chrome。',
+      });
+      return;
+    }
+
+    // Smart ergonomics: pause playing video so playback audio doesn't bleed into the mic
+    onBeforeVoiceRecord();
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!mountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
+      const preferredMime = pickSupportedAudioMimeType();
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+
+      mediaStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+      recordedChunksRef.current = [];
+      cancelRecordingRef.current = false;
+
+      recorder.ondataavailable = (ev: BlobEvent) => {
+        if (ev.data && ev.data.size > 0) {
+          recordedChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        stopMediaTracks();
+        if (mountedRef.current) {
+          dispatchVoice({ type: 'FAIL', error: '录音过程中发生错误，请重试。' });
+        }
+      };
+
+      recorder.onstop = () => {
+        const wasCancelled = cancelRecordingRef.current;
+        const chunks = recordedChunksRef.current;
+        const mimeType = recorder.mimeType || preferredMime || 'audio/webm';
+        recordedChunksRef.current = [];
+        stopMediaTracks();
+
+        if (wasCancelled || !mountedRef.current) {
+          if (mountedRef.current) {
+            dispatchVoice({ type: 'CANCEL' });
+          }
+          return;
+        }
+
+        const blob = new Blob(chunks, { type: mimeType });
+        if (blob.size < 200) {
+          dispatchVoice({ type: 'FAIL', error: '录音时间过短或未采集到声音，请重试。' });
+          return;
+        }
+
+        dispatchVoice({ type: 'START_TRANSCRIBING' });
+
+        void (async () => {
+          try {
+            const buffer = await blob.arrayBuffer();
+            const audioBase64 = arrayBufferToBase64(buffer);
+            const res = await onTranscribeVoiceAudio(audioBase64, mimeType);
+            if (!mountedRef.current) return;
+
+            if (!res.ok) {
+              dispatchVoice({
+                type: 'FAIL',
+                error: res.error || '语音识别失败，请检查 Companion 服务与 STT 设置。',
+              });
+              return;
+            }
+
+            const recognized = (res.text ?? '').trim();
+            if (!recognized) {
+              dispatchVoice({
+                type: 'FAIL',
+                error: '未识别到有效语音内容，请靠近麦克风重试。',
+              });
+              return;
+            }
+
+            const el = textareaRef.current;
+            const selStart = el ? el.selectionStart : null;
+            const selEnd = el ? el.selectionEnd : null;
+
+            let nextCaret = 0;
+            setInput((prev) => {
+              const inserted = insertTranscriptIntoInput(prev, recognized, selStart, selEnd);
+              nextCaret = inserted.nextCaretPos;
+              return inserted.nextValue;
+            });
+
+            dispatchVoice({ type: 'TRANSCRIBE_SUCCESS' });
+
+            // Focus textarea and place caret right after inserted speech text
+            window.requestAnimationFrame(() => {
+              const target = textareaRef.current;
+              if (!target) return;
+              target.focus();
+              try {
+                target.setSelectionRange(nextCaret, nextCaret);
+              } catch {
+                // ignore
+              }
+            });
+          } catch (err) {
+            if (!mountedRef.current) return;
+            dispatchVoice({
+              type: 'FAIL',
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+      };
+
+      recordingStartedAtRef.current = Date.now();
+      dispatchVoice({ type: 'START_RECORDING' });
+      recorder.start(250);
+
+      recordingTimerRef.current = window.setInterval(() => {
+        if (!mountedRef.current) return;
+        const sec = Math.floor((Date.now() - recordingStartedAtRef.current) / 1000);
+        dispatchVoice({ type: 'TICK', elapsedSec: sec });
+      }, 250);
+    } catch (err) {
+      stopMediaTracks();
+      if (mountedRef.current) {
+        dispatchVoice({ type: 'FAIL', error: mapMicrophoneErrorToMessage(err) });
+      }
+    }
+  }, [voiceState.phase, onBeforeVoiceRecord, onTranscribeVoiceAudio, stopMediaTracks]);
+
+  const stopAndTranscribeVoice = useCallback(() => {
+    const rec = mediaRecorderRef.current;
+    if (!rec || rec.state === 'inactive') return;
+    cancelRecordingRef.current = false;
+    try {
+      rec.stop();
+    } catch {
+      stopMediaTracks();
+      dispatchVoice({ type: 'CANCEL' });
+    }
+  }, [stopMediaTracks]);
+
+  const cancelVoiceRecording = useCallback(() => {
+    cancelRecordingRef.current = true;
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        stopMediaTracks();
+      }
+    } else {
+      stopMediaTracks();
+    }
+    dispatchVoice({ type: 'CANCEL' });
+  }, [stopMediaTracks]);
+
   const currentEngineLabel = getSttEngineDisplayLabel(sttSettings);
   const altEngine: SttEngine = sttSettings.engine === 'cloud' ? 'local' : 'cloud';
   const altEngineLabel = getSttEngineDisplayLabel(sttSettings, altEngine);
 
+  const isVisionErr = Boolean(error && isVisionUnsupportedError(error));
+  const showPlaybackBadge = playbackState.hasVideo && (playbackState.currentTime > 0 || playbackState.duration > 0);
+  const formattedCurrentTime = formatTimestamp(playbackState.currentTime);
+  const isVoiceRecording = voiceState.phase === 'recording';
+  const isVoiceTranscribing = voiceState.phase === 'transcribing';
+
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="relative flex h-full flex-col overflow-hidden">
       {/* Top context bar */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 px-3 py-1.5 text-[11.5px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
         <span className="truncate">
@@ -139,7 +418,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 AI 视频对话与总结助手
               </p>
               <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
-                点击下方快捷指令总结视频，或直接提问；回答中的时间戳可一键跳转
+                暂停视频自动截帧 · 实时感知观看进度 · 支持语音提问
               </p>
             </div>
 
@@ -167,6 +446,32 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 </button>
               ))}
             </div>
+
+            {/* Prominent playback-aware quick action: 解释刚才这段 */}
+            <button
+              type="button"
+              disabled={sttRunning}
+              onClick={() => onTriggerAction('explain_recent')}
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-200/90 bg-gradient-to-r from-emerald-50/90 via-white to-teal-50/70 px-3 py-2 text-left transition hover:border-emerald-400 hover:shadow-sm disabled:opacity-50 dark:border-emerald-500/30 dark:from-emerald-500/15 dark:via-slate-900 dark:to-teal-500/10"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <History className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <div className="min-w-0">
+                  <div className="text-[12.5px] font-semibold text-emerald-800 dark:text-emerald-200">
+                    解释刚才这段
+                    {playbackState.currentTime > 0 ? ` (${formattedCurrentTime})` : ''}
+                  </div>
+                  <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    结合当前播放位置附近字幕{stagedFrame ? '与已截取画面' : ''}讲解，不剧透后续内容
+                  </div>
+                </div>
+              </div>
+              {stagedFrame && (
+                <span className="shrink-0 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200">
+                  含画面
+                </span>
+              )}
+            </button>
 
             {/* Secondary quick ask chips */}
             <div className="space-y-1.5 pt-0.5">
@@ -425,7 +730,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             );
           }
 
-          // Standard text chat bubble
+          // Standard text (and optional multimodal image) chat bubble
           return (
             <div
               key={msg.id}
@@ -439,7 +744,33 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 }`}
               >
                 {msg.role === 'user' ? (
-                  <p className="whitespace-pre-wrap break-words leading-relaxed">{msg.content}</p>
+                  <div className="space-y-1.5">
+                    {msg.images && msg.images.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {msg.images.map((img, idx) => (
+                          <button
+                            key={`${msg.id}_img_${idx}`}
+                            type="button"
+                            onClick={() => setLightboxImage(img)}
+                            className="group relative overflow-hidden rounded-lg border border-white/25 bg-black/20 text-left transition hover:opacity-95"
+                            title="点击放大查看视频画面"
+                          >
+                            <img
+                              src={img.dataUrl}
+                              alt={`视频画面 ${img.timestampSec !== undefined ? formatTimestamp(img.timestampSec) : ''}`}
+                              className="h-16 max-w-[140px] object-cover"
+                            />
+                            {typeof img.timestampSec === 'number' && (
+                              <span className="absolute bottom-1 right-1 rounded bg-black/65 px-1 py-0.2 font-mono text-[9.5px] text-white">
+                                {formatTimestamp(img.timestampSec)}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <p className="whitespace-pre-wrap break-words leading-relaxed">{msg.content}</p>
+                  </div>
                 ) : (
                   <MarkdownWithTimestamps content={msg.content} onSeek={onSeek} />
                 )}
@@ -462,18 +793,58 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         )}
 
         {error && (
-          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[12px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span className="break-words">{error}</span>
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[12px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-1">
+                {isVisionErr ? (
+                  <>
+                    <p className="font-medium leading-snug">
+                      当前模型不支持图片输入，可切换多模态模型，或点击下方仅用文字重发
+                    </p>
+                    <p className="break-words text-[11px] opacity-80">{error}</p>
+                  </>
+                ) : (
+                  <p className="break-words">{error}</p>
+                )}
+              </div>
+            </div>
+
+            {(isVisionErr || canRetryTextOnly) && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-6">
+                {canRetryTextOnly && (
+                  <button
+                    type="button"
+                    disabled={isStreaming || sttRunning}
+                    onClick={onRetryTextOnly}
+                    className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:bg-rose-700 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>仅用文字重发</span>
+                  </button>
+                )}
+                {isVisionErr && (
+                  <button
+                    type="button"
+                    onClick={onOpenSettings}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-rose-700 transition hover:bg-rose-50 dark:border-rose-500/30 dark:bg-slate-900 dark:text-rose-200"
+                  >
+                    <Settings className="h-3 w-3" />
+                    <span>切换模型</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         <div ref={bottomRef} />
       </div>
 
-      {/* Compact Quick-Action Pill Bar + Composer */}
+      {/* Compact Quick-Action Pill Bar + Context/Attachments + Composer */}
       <div className="shrink-0 border-t border-slate-200/80 bg-white px-2.5 pb-2.5 pt-2 dark:border-slate-800 dark:bg-slate-900">
-        <div className="mb-1.5 flex items-center gap-1.5 overflow-x-auto">
+        {/* Quick-action pills including 「解释刚才这段」 */}
+        <div className="mb-1.5 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {CHAT_QUICK_ACTIONS.map((action) => (
             <button
               key={action.id}
@@ -490,10 +861,153 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               <span>{action.label}</span>
             </button>
           ))}
+          <button
+            type="button"
+            disabled={isStreaming || sttRunning}
+            onClick={() => onTriggerAction('explain_recent')}
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-200/90 bg-emerald-50/80 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/25"
+            title="询问当前播放进度附近的视频内容（附带已截取画面）"
+          >
+            <History className="h-3 w-3" />
+            <span>解释刚才这段</span>
+          </button>
         </div>
 
-        <div className="flex items-end gap-2 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 focus-within:border-brand-500 focus-within:bg-white dark:border-slate-700 dark:bg-slate-800/80 dark:focus-within:border-brand-400 dark:focus-within:bg-slate-900">
+        {/* Live Playback Awareness Badge + Staged Video Frame Attachment */}
+        {(showPlaybackBadge || stagedFrame) && (
+          <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+            {showPlaybackBadge && (
+              <button
+                type="button"
+                onClick={onTogglePlaybackContext}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                  includePlaybackContext
+                    ? 'border-brand-200 bg-brand-50/80 text-brand-700 hover:bg-brand-100 dark:border-brand-500/30 dark:bg-brand-500/15 dark:text-brand-200'
+                    : 'border-slate-200 bg-slate-100/80 text-slate-400 line-through hover:text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-500'
+                }`}
+                title={
+                  includePlaybackContext
+                    ? '已开启实时进度感知：发送问题时将附带当前播放位置及附近字幕（点击关闭）'
+                    : '已关闭进度感知（点击重新开启）'
+                }
+              >
+                <MapPin className="h-3 w-3 shrink-0" />
+                <span className="font-mono">进度 {formattedCurrentTime}</span>
+              </button>
+            )}
+
+            {stagedFrame && (
+              <div className="flex max-w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/90 p-1 pr-2 dark:border-slate-700 dark:bg-slate-800/80">
+                <button
+                  type="button"
+                  onClick={() => setLightboxImage(stagedFrame)}
+                  className="group relative h-9 w-16 shrink-0 overflow-hidden rounded-lg bg-slate-900"
+                  title="点击放大预览当前画面"
+                >
+                  <img
+                    src={stagedFrame.dataUrl}
+                    alt="当前视频画面"
+                    className="h-full w-full object-cover"
+                  />
+                  <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-white opacity-0 transition group-hover:bg-black/35 group-hover:opacity-100">
+                    <ZoomIn className="h-3.5 w-3.5" />
+                  </span>
+                </button>
+                <div className="min-w-0 leading-tight">
+                  <div className="truncate text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                    当前画面{' '}
+                    <span className="font-mono">
+                      {formatTimestamp(stagedFrame.timestampSec ?? playbackState.currentTime)}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                    {stagedFrame.source === 'manual' ? '手动截帧 · 已固定' : '暂停自动截帧'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDismissStagedFrame}
+                  className="ml-0.5 rounded-md p-0.5 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  title="移除画面附件"
+                  aria-label="移除画面附件"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Voice Recording / Transcribing / Error Inline Banner */}
+        {isVoiceRecording && (
+          <div className="mb-1.5 flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50/95 px-2.5 py-1.5 text-[11.5px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200">
+            <div className="flex items-center gap-2">
+              <span className="relative flex h-2.5 w-2.5 shrink-0">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-400 opacity-75" />
+                <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-rose-500" />
+              </span>
+              <span className="font-medium">正在录音</span>
+              <span className="font-mono font-semibold">
+                {formatRecordingDuration(voiceState.elapsedSec)}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={stopAndTranscribeVoice}
+                className="rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-rose-700"
+              >
+                停止并转文字
+              </button>
+              <button
+                type="button"
+                onClick={cancelVoiceRecording}
+                className="rounded-lg border border-rose-200 bg-white px-2 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-50 dark:border-rose-500/30 dark:bg-slate-900 dark:text-rose-200"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+
+        {isVoiceTranscribing && (
+          <div className="mb-1.5 flex items-center gap-2 rounded-xl border border-brand-200 bg-brand-50/90 px-2.5 py-1.5 text-[11.5px] text-brand-700 dark:border-brand-500/30 dark:bg-brand-500/15 dark:text-brand-200">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span className="font-medium">正在识别语音…</span>
+            <span className="truncate text-[10.5px] opacity-75">({currentEngineLabel})</span>
+          </div>
+        )}
+
+        {voiceState.phase === 'error' && voiceState.error && (
+          <div className="mb-1.5 flex items-start justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/95 px-2.5 py-1.5 text-[11.5px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
+            <div className="flex min-w-0 items-start gap-1.5">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="break-words leading-snug">{voiceState.error}</span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="rounded-md bg-white px-1.5 py-0.5 text-[10.5px] font-medium text-amber-800 ring-1 ring-inset ring-amber-300 hover:bg-amber-100 dark:bg-slate-900 dark:text-amber-200 dark:ring-amber-500/40"
+              >
+                设置
+              </button>
+              <button
+                type="button"
+                onClick={() => dispatchVoice({ type: 'CLEAR_ERROR' })}
+                className="rounded p-0.5 text-amber-600 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-500/20"
+                aria-label="关闭语音提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Chat Input Composer + Frame Snap + Voice Mic + Send */}
+        <div className="flex items-end gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 focus-within:border-brand-500 focus-within:bg-white dark:border-slate-700 dark:bg-slate-800/80 dark:focus-within:border-brand-400 dark:focus-within:bg-slate-900">
           <textarea
+            ref={textareaRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -506,28 +1020,131 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             placeholder="就这个视频提问… (Enter 发送，Shift+Enter 换行)"
             className="max-h-28 flex-1 resize-none bg-transparent text-[13px] leading-relaxed text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
-          {isStreaming ? (
+
+          <div className="mb-0.5 flex shrink-0 items-center gap-1">
+            {/* Manual Frame Capture Button */}
             <button
               type="button"
-              onClick={onStopLlm}
-              className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-rose-500 text-white transition hover:bg-rose-600"
-              title="停止生成"
+              disabled={capturingFrame || !playbackState.hasVideo}
+              onClick={onManualCaptureFrame}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                stagedFrame?.source === 'manual'
+                  ? 'border-brand-300 bg-brand-50 text-brand-600 dark:border-brand-500/40 dark:bg-brand-500/20 dark:text-brand-300'
+                  : 'border-transparent text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100'
+              }`}
+              title="截取当前视频画面（附带给多模态模型）"
+              aria-label="截取当前视频画面"
             >
-              <Square className="h-3.5 w-3.5 fill-current" />
+              {capturingFrame ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Camera className="h-4 w-4" />
+              )}
             </button>
-          ) : (
+
+            {/* Voice Input Microphone Button */}
             <button
               type="button"
-              onClick={() => submitCustom()}
-              disabled={!input.trim() || sttRunning}
-              className="mb-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-brand-600 text-white transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-40"
-              title="发送"
+              disabled={isVoiceTranscribing}
+              onClick={() => {
+                if (isVoiceRecording) {
+                  stopAndTranscribeVoice();
+                } else {
+                  void startVoiceRecording();
+                }
+              }}
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                isVoiceRecording
+                  ? 'border-rose-400 bg-rose-500 text-white shadow-sm hover:bg-rose-600'
+                  : 'border-transparent text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100'
+              }`}
+              title={
+                isVoiceRecording
+                  ? '停止录音并转为文字'
+                  : `语音输入（使用 ${currentEngineLabel}，自动暂停视频）`
+              }
+              aria-label={isVoiceRecording ? '停止录音并转为文字' : '语音输入'}
             >
-              <Send className="h-3.5 w-3.5" />
+              {isVoiceTranscribing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Mic className={`h-4 w-4 ${isVoiceRecording ? 'animate-pulse' : ''}`} />
+              )}
             </button>
-          )}
+
+            {/* Send / Stop LLM Button */}
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={onStopLlm}
+                className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-500 text-white transition hover:bg-rose-600"
+                title="停止生成"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => submitCustom()}
+                disabled={!input.trim() || sttRunning}
+                className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-600 text-white transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-40"
+                title="发送"
+              >
+                <Send className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
+
+      {/* Image Preview Lightbox Modal */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setLightboxImage(null)}
+          className="absolute inset-0 z-40 flex flex-col items-center justify-center bg-slate-950/85 p-3 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-full max-w-full flex-col overflow-hidden rounded-2xl border border-white/15 bg-slate-900 shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2 text-[12px] text-slate-200">
+              <div className="flex items-center gap-2">
+                <span className="font-medium">视频画面预览</span>
+                {typeof lightboxImage.timestampSec === 'number' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSeek(lightboxImage.timestampSec!);
+                      setLightboxImage(null);
+                    }}
+                    className="rounded-md bg-brand-600/80 px-1.5 py-0.5 font-mono text-[11px] text-white transition hover:bg-brand-500"
+                    title="点击跳转到该时间点"
+                  >
+                    {formatTimestamp(lightboxImage.timestampSec)}
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                className="rounded-lg p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+                aria-label="关闭预览"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-center overflow-auto bg-black p-2">
+              <img
+                src={lightboxImage.dataUrl}
+                alt="视频画面大图预览"
+                className="max-h-[65vh] max-w-full rounded-lg object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

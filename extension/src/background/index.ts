@@ -37,6 +37,7 @@ import {
   fetchYouTubeSubtitlesWithFallback,
   fetchYouTubeTrackSegmentsWithFallback,
 } from '../shared/youtubeSubtitles';
+import { base64ToUint8Array, extensionFromAudioMimeType } from '../shared/voiceInput';
 import { BackgroundTaskManager, type PortEmitter } from './taskManager';
 
 // ---------------------------------------------------------------------------
@@ -177,6 +178,89 @@ async function cancelCompanionJobRequest(companionUrl: string, jobId: string): P
     });
   } catch {
     // Ignore best-effort cancel errors if Companion is offline
+  }
+}
+
+async function transcribeVoiceAudioViaCompanion(
+  audioBase64: string,
+  mimeType: string,
+  stt: SttSettings
+): Promise<{
+  text: string;
+  language?: string | null;
+  engine: 'local' | 'cloud';
+  elapsedMs: number;
+}> {
+  const base = normalizeBaseUrl(stt.companionUrl || 'http://127.0.0.1:18425');
+  const bytes = base64ToUint8Array(audioBase64);
+  if (bytes.byteLength === 0) {
+    throw new Error('录制的音频为空，请重试');
+  }
+
+  const cleanMime = mimeType || 'audio/webm';
+  const ext = extensionFromAudioMimeType(cleanMime);
+  const audioCopy = new Uint8Array(bytes.byteLength);
+  audioCopy.set(bytes);
+  const blob = new Blob([audioCopy.buffer], { type: cleanMime });
+
+  const form = new FormData();
+  form.append('file', blob, `voice_query.${ext}`);
+  form.append('engine', stt.engine);
+  if (stt.language && stt.language.trim()) {
+    form.append('language', stt.language.trim());
+  }
+  if (stt.localModel && stt.localModel.trim()) {
+    form.append('local_model', stt.localModel.trim());
+  }
+  if (stt.engine === 'cloud') {
+    form.append('cloud_base_url', stt.cloudBaseUrl || 'https://api.openai.com/v1');
+    form.append('cloud_api_key', stt.cloudApiKey || '');
+    form.append('cloud_model', stt.cloudModel || 'whisper-1');
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 90_000);
+  try {
+    const resp = await fetch(`${base}/api/stt/audio`, {
+      method: 'POST',
+      body: form,
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      let detail = '';
+      try {
+        const errJson = (await resp.json()) as { detail?: string; error?: string };
+        detail = errJson.detail || errJson.error || '';
+      } catch {
+        detail = (await resp.text().catch(() => '')).slice(0, 240);
+      }
+      throw new Error(detail || `Companion 语音识别失败 (HTTP ${resp.status})`);
+    }
+    const data = (await resp.json()) as {
+      text?: string;
+      language?: string | null;
+      engine?: 'local' | 'cloud';
+      elapsed_ms?: number;
+    };
+    return {
+      text: (data.text ?? '').trim(),
+      language: data.language ?? null,
+      engine: data.engine ?? stt.engine,
+      elapsedMs: typeof data.elapsed_ms === 'number' ? data.elapsed_ms : 0,
+    };
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error('语音识别超时，请检查 Companion 状态或缩短录音时长');
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+      throw new Error(
+        `无法连接本地 STT Companion (${base})，请确认已运行 ./scripts/start-companion.sh`
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
@@ -941,6 +1025,41 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
     }
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (rawMessage.type === 'CAPTURE_VISIBLE_TAB') {
+    const windowId = sender.tab?.windowId ?? chrome.windows.WINDOW_ID_CURRENT;
+    chrome.tabs.captureVisibleTab(windowId, { format: 'jpeg', quality: 82 }, (dataUrl) => {
+      if (chrome.runtime.lastError || !dataUrl) {
+        sendResponse({
+          ok: false,
+          error: chrome.runtime.lastError?.message || '无法截取当前标签页画面',
+        });
+        return;
+      }
+      sendResponse({ ok: true, dataUrl });
+    });
+    return true;
+  }
+
+  if (rawMessage.type === 'TRANSCRIBE_VOICE_AUDIO') {
+    transcribeVoiceAudioViaCompanion(rawMessage.audioBase64, rawMessage.mimeType, rawMessage.stt)
+      .then((res) =>
+        sendResponse({
+          ok: true,
+          text: res.text,
+          language: res.language,
+          engine: res.engine,
+          elapsedMs: res.elapsedMs,
+        })
+      )
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    return true;
   }
 
   return false;

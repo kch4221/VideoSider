@@ -1219,5 +1219,169 @@ def test_resolving_to_downloading_progress_transitions(
     assert any("42%" in m and "5.4/12.8 MB" in m and "8.2 MB/s" in m for m in dl_msgs)
 
 
+def test_direct_audio_stt_local_mlx_and_temp_cleanup_without_cache_write(tmp_path: Path) -> None:
+    cache = TranscriptCache(tmp_path / "cache")
+    observed_temp_dirs: list[Path] = []
+    observed_args: dict[str, object] = {}
+
+    def fake_converter(raw_path: Path, wav_path: Path) -> Path:
+        observed_temp_dirs.append(raw_path.parent)
+        assert raw_path.exists()
+        assert raw_path.read_bytes() == b"fake-webm-opus-voice"
+        wav_path.write_bytes(b"RIFF" + b"\x00" * 100)
+        return wav_path
+
+    def fake_local(audio_path: Path, model_name: str, language: str | None = None, work_dir: Path | None = None):
+        observed_args["audio_path"] = audio_path
+        observed_args["model_name"] = model_name
+        observed_args["language"] = language
+        observed_args["work_dir"] = work_dir
+        assert audio_path.exists()
+        return [
+            TranscriptSegment(start=0.0, end=1.4, text="帮我解释一下"),
+            TranscriptSegment(start=1.4, end=3.1, text="刚才讲的原理"),
+        ], "zh"
+
+    manager = JobManager(cache=cache, local_transcriber=fake_local)
+    app = create_app(
+        cache_dir=tmp_path / "cache",
+        job_manager=manager,
+        audio_converter=fake_converter,
+    )
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/stt/audio",
+            files={"file": ("voice_query.webm", b"fake-webm-opus-voice", "audio/webm")},
+            data={
+                "engine": "local",
+                "language": "zh",
+                "local_model": "mlx-community/whisper-small-mlx",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["text"] == "帮我解释一下刚才讲的原理"
+        assert body["language"] == "zh"
+        assert body["engine"] == "local"
+        assert isinstance(body["elapsed_ms"], int) and body["elapsed_ms"] >= 0
+        assert len(body["segments"]) == 2
+        assert observed_args["model_name"] == "mlx-community/whisper-small-mlx"
+        assert observed_args["language"] == "zh"
+
+    # Temp dir MUST be cleaned up in finally, and video transcript cache MUST remain untouched
+    assert len(observed_temp_dirs) == 1
+    assert not observed_temp_dirs[0].exists()
+    assert cache.stats().entries == 0
+
+
+def test_direct_audio_stt_cloud_volcengine_and_error_cleanup(tmp_path: Path) -> None:
+    cache = TranscriptCache(tmp_path / "cache")
+    observed_temp_dirs: list[Path] = []
+    observed_cloud_cfg: list[CloudSttConfig] = []
+
+    def fake_converter(raw_path: Path, wav_path: Path) -> Path:
+        observed_temp_dirs.append(raw_path.parent)
+        wav_path.write_bytes(b"RIFF" + b"\x00" * 100)
+        return wav_path
+
+    def fake_cloud(audio_path: Path, work_dir: Path, cloud_config: CloudSttConfig, language: str | None = None):
+        observed_cloud_cfg.append(cloud_config)
+        assert audio_path.exists()
+        assert language == "zh"
+        return [
+            TranscriptSegment(start=0.0, end=2.2, text="Explain this chart in English"),
+            TranscriptSegment(start=2.2, end=3.5, text="please"),
+        ], "zh"
+
+    manager = JobManager(cache=cache, cloud_transcriber=fake_cloud)
+    app = create_app(
+        cache_dir=tmp_path / "cache",
+        job_manager=manager,
+        audio_converter=fake_converter,
+    )
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/stt/audio",
+            files={"file": ("mic.ogg", b"ogg-bytes", "audio/ogg")},
+            data={
+                "engine": "cloud",
+                "language": "zh",
+                "cloud_base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
+                "cloud_api_key": "ephemeral-ark-key",
+                "cloud_model": "doubao-seed-asr-2.0",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["text"] == "Explain this chart in English please"
+        assert body["engine"] == "cloud"
+        assert len(observed_cloud_cfg) == 1
+        assert observed_cloud_cfg[0].base_url == "https://ark.cn-beijing.volces.com/api/plan/v3"
+        assert observed_cloud_cfg[0].api_key == "ephemeral-ark-key"
+        assert observed_cloud_cfg[0].model == "doubao-seed-asr-2.0"
+
+    assert len(observed_temp_dirs) == 1
+    assert not observed_temp_dirs[0].exists()
+    assert cache.stats().entries == 0
+
+
+def test_direct_audio_stt_validation_and_invalid_audio_cleanup(tmp_path: Path) -> None:
+    cache = TranscriptCache(tmp_path / "cache")
+    failed_temp_dirs: list[Path] = []
+
+    def failing_converter(raw_path: Path, wav_path: Path) -> Path:
+        failed_temp_dirs.append(raw_path.parent)
+        raise ValueError("无法解析音频文件，请重新录制 (Invalid data)")
+
+    manager = JobManager(cache=cache)
+    app = create_app(
+        cache_dir=tmp_path / "cache",
+        job_manager=manager,
+        audio_converter=failing_converter,
+    )
+
+    with TestClient(app) as client:
+        # 1. Empty audio file -> 400
+        r_empty = client.post(
+            "/api/stt/audio",
+            files={"file": ("empty.webm", b"", "audio/webm")},
+            data={"engine": "local"},
+        )
+        assert r_empty.status_code == 400
+        assert "为空" in r_empty.json()["detail"]
+
+        # 2. Unsupported engine -> 400
+        r_eng = client.post(
+            "/api/stt/audio",
+            files={"file": ("a.webm", b"1234", "audio/webm")},
+            data={"engine": "unknown"},
+        )
+        assert r_eng.status_code == 400
+
+        # 3. Cloud engine without API key -> 400
+        r_key = client.post(
+            "/api/stt/audio",
+            files={"file": ("a.webm", b"1234", "audio/webm")},
+            data={"engine": "cloud", "cloud_api_key": "   "},
+        )
+        assert r_key.status_code == 400
+        assert "API Key" in r_key.json()["detail"]
+
+        # 4. Corrupt audio failing ffmpeg conversion -> 400 AND temp dir cleaned up
+        r_bad = client.post(
+            "/api/stt/audio",
+            files={"file": ("corrupt.webm", b"not-valid-audio", "audio/webm")},
+            data={"engine": "local"},
+        )
+        assert r_bad.status_code == 400
+        assert "无法解析音频文件" in r_bad.json()["detail"]
+
+    assert len(failed_temp_dirs) == 1
+    assert not failed_temp_dirs[0].exists()
+
+
+
 
 

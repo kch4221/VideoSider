@@ -1,11 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  formatAnthropicPayloadMessages,
+  formatGeminiContents,
+  formatOpenAIMessages,
+  isVisionUnsupportedError,
   parseAnthropicSseEvent,
   parseGeminiSseLine,
   parseOpenAISseLine,
   streamChatCompletion,
 } from '../llm';
-import type { ProviderProfile } from '../types';
+import type { LlmMessage, ProviderProfile } from '../types';
 
 function makeSseResponse(chunks: string[], status = 200): Response {
   const encoder = new TextEncoder();
@@ -225,5 +229,90 @@ describe('streamChatCompletion', () => {
     expect(errors).toEqual(['upstream boom']);
     expect(cancelCalled).toBe(true);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('Multimodal payload serialization & vision error detection', () => {
+  const SAMPLE_DATA_URL = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+  const MULTIMODAL_MESSAGES: LlmMessage[] = [
+    { role: 'system', content: '你是视频助手' },
+    { role: 'user', content: '上一句纯文本问题' },
+    { role: 'assistant', content: '上一句回答' },
+    {
+      role: 'user',
+      content: '请解释当前画面里的架构图',
+      images: [{ dataUrl: SAMPLE_DATA_URL, timestampSec: 125 }],
+    },
+  ];
+
+  it('formats OpenAI / Magpie multimodal messages with text + image_url parts while keeping text-only turns as plain strings', () => {
+    const formatted = formatOpenAIMessages(MULTIMODAL_MESSAGES);
+    expect(formatted[0]).toEqual({ role: 'system', content: '你是视频助手' });
+    expect(formatted[1]).toEqual({ role: 'user', content: '上一句纯文本问题' });
+    expect(formatted[3]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'text', text: '请解释当前画面里的架构图' },
+        { type: 'image_url', image_url: { url: SAMPLE_DATA_URL } },
+      ],
+    });
+  });
+
+  it('formats Anthropic native multimodal messages with base64 image source blocks before text', () => {
+    const { system, messages } = formatAnthropicPayloadMessages(MULTIMODAL_MESSAGES);
+    expect(system).toBe('你是视频助手');
+    expect(messages[0]).toEqual({ role: 'user', content: '上一句纯文本问题' });
+    expect(messages[2]).toEqual({
+      role: 'user',
+      content: [
+        {
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: 'image/jpeg',
+            data: '/9j/4AAQSkZJRgABAQAAAQABAAD/',
+          },
+        },
+        { type: 'text', text: '请解释当前画面里的架构图' },
+      ],
+    });
+  });
+
+  it('formats Google Gemini native multimodal contents with inlineData + text parts', () => {
+    const { systemInstruction, contents } = formatGeminiContents(MULTIMODAL_MESSAGES);
+    expect(systemInstruction).toEqual({ parts: [{ text: '你是视频助手' }] });
+    expect(contents[2]).toEqual({
+      role: 'user',
+      parts: [
+        {
+          inlineData: {
+            mimeType: 'image/jpeg',
+            data: '/9j/4AAQSkZJRgABAQAAAQABAAD/',
+          },
+        },
+        { text: '请解释当前画面里的架构图' },
+      ],
+    });
+  });
+
+  it('detects text-only model vision errors across providers without false positives', () => {
+    // DeepSeek text-only error
+    expect(
+      isVisionUnsupportedError(
+        '请求失败 (400): Failed to deserialize the JSON body into the target type: messages[1]: unknown variant `image_url`, expected `text`'
+      )
+    ).toBe(true);
+    // OpenAI-compatible vision unsupported
+    expect(isVisionUnsupportedError('This model does not support image inputs.')).toBe(true);
+    expect(isVisionUnsupportedError('Vision is not supported for deepseek-chat')).toBe(true);
+    expect(isVisionUnsupportedError('messages.1.content: expected a string, got array')).toBe(true);
+    // Chinese error message
+    expect(isVisionUnsupportedError('该模型不支持多模态图片输入')).toBe(true);
+
+    // Non-vision errors MUST NOT trigger false positives
+    expect(isVisionUnsupportedError('请求失败 (401): Invalid API key')).toBe(false);
+    expect(isVisionUnsupportedError('请求失败 (429): Rate limit exceeded')).toBe(false);
+    expect(isVisionUnsupportedError('Failed to fetch')).toBe(false);
+    expect(isVisionUnsupportedError(null)).toBe(false);
   });
 });
