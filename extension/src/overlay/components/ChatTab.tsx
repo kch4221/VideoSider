@@ -279,6 +279,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             const isActive =
               p.status === 'submitting' ||
               p.status === 'queued' ||
+              p.status === 'resolving' ||
               p.status === 'downloading' ||
               p.status === 'converting' ||
               p.status === 'transcribing';

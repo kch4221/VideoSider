@@ -4,13 +4,14 @@ import asyncio
 import inspect
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .audio import download_and_extract_audio
+from .audio import JobCancelledError, download_and_extract_audio
 from .cache import TranscriptCache
 from .engines import transcribe_cloud_stt, transcribe_local_mlx
 from .models import (
@@ -20,6 +21,14 @@ from .models import (
     SttEngineType,
     TranscribeRequest,
     TranscriptionResult,
+)
+
+ACTIVE_JOB_STATUSES: tuple[JobStatusType, ...] = (
+    "queued",
+    "resolving",
+    "downloading",
+    "converting",
+    "transcribing",
 )
 
 
@@ -45,9 +54,15 @@ class JobRecord:
     chunk_current: int | None = None
     chunk_total: int | None = None
     engine: SttEngineType = "local"
+    platform: str = ""
+    video_id: str = ""
     started_at: float = field(default_factory=time.monotonic)
     finished_at: float | None = None
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def is_active(self) -> bool:
+        return self.status in ACTIVE_JOB_STATUSES and not self.cancel_event.is_set()
 
     def to_response(self) -> JobStateResponse:
         end_t = self.finished_at if self.finished_at is not None else time.monotonic()
@@ -85,10 +100,46 @@ class JobManager:
         rec = self._jobs.get(job_id)
         return rec.to_response() if rec else None
 
+    def _find_active_job(
+        self, platform: str, video_id: str, engine: SttEngineType | None = None
+    ) -> JobRecord | None:
+        for rec in self._jobs.values():
+            if not rec.is_active():
+                continue
+            if rec.platform != platform or rec.video_id != video_id:
+                continue
+            if engine is not None and rec.engine != engine:
+                continue
+            return rec
+        return None
+
+    def cancel_job(self, job_id: str) -> JobStateResponse | None:
+        rec = self._jobs.get(job_id)
+        if rec is None:
+            return None
+        rec.cancel_event.set()
+        if rec.status in ACTIVE_JOB_STATUSES:
+            rec.status = "cancelled"
+            rec.finished_at = time.monotonic()
+            rec.error = None
+            rec.message = "已取消语音转文字任务"
+        return rec.to_response()
+
     async def start_job(self, req: TranscribeRequest) -> JobStateResponse:
+        # 1. Deduplicate in-flight job for the exact same (platform, video_id, engine)
+        if not req.force:
+            existing = self._find_active_job(req.platform, req.video_id, req.engine)
+            if existing is not None:
+                return existing.to_response()
+        else:
+            # Forced re-run cancels any superseded active job for the same video
+            for rec in list(self._jobs.values()):
+                if rec.is_active() and rec.platform == req.platform and rec.video_id == req.video_id:
+                    self.cancel_job(rec.job_id)
+
         job_id = f"job_{uuid.uuid4().hex[:12]}"
 
-        # Return immediately on disk cache hit unless force=True
+        # 2. Return immediately on disk cache hit unless force=True
         if not req.force:
             cached = self.cache.get(req.platform, req.video_id)
             if cached is not None:
@@ -101,6 +152,8 @@ class JobManager:
                     cached=True,
                     result=cached,
                     engine=cached.engine,
+                    platform=req.platform,
+                    video_id=req.video_id,
                     started_at=now,
                     finished_at=now,
                 )
@@ -111,9 +164,11 @@ class JobManager:
             job_id=job_id,
             status="queued",
             progress=4,
-            message="已创建转写任务，准备下载音频…",
+            message="已创建转写任务，准备解析视频地址…",
             cached=False,
             engine=req.engine,
+            platform=req.platform,
+            video_id=req.video_id,
         )
         self._jobs[job_id] = rec
         rec.task = asyncio.create_task(self._run_job(rec, req))
@@ -122,12 +177,17 @@ class JobManager:
     async def _run_job(self, rec: JobRecord, req: TranscribeRequest) -> None:
         temp_dir = Path(tempfile.mkdtemp(prefix="videosider_stt_"))
         try:
-            rec.status = "downloading"
-            rec.progress = 6
-            rec.message = "正在通过 yt-dlp 与 ffmpeg 提取视频音频…"
+            if rec.cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+
+            rec.status = "resolving"
+            rec.progress = 5
+            rec.message = "正在解析视频地址…"
 
             def on_download_progress(stage: str, pct: int, msg: str) -> None:
-                if stage in ("downloading", "converting"):
+                if rec.cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
+                if stage in ("resolving", "downloading", "converting"):
                     rec.status = stage  # type: ignore[assignment]
                 rec.progress = max(rec.progress, min(35, int(pct)))
                 rec.message = msg
@@ -135,6 +195,8 @@ class JobManager:
             dl_kwargs: dict[str, object] = {}
             if _supports_kwarg(self.downloader, "progress_callback"):
                 dl_kwargs["progress_callback"] = on_download_progress
+            if _supports_kwarg(self.downloader, "cancel_event"):
+                dl_kwargs["cancel_event"] = rec.cancel_event
 
             audio_path, duration = await asyncio.to_thread(
                 self.downloader,
@@ -143,6 +205,9 @@ class JobManager:
                 req.cookies_browser,
                 **dl_kwargs,
             )
+
+            if rec.cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
 
             rec.status = "transcribing"
             rec.progress = max(rec.progress, 36)
@@ -153,6 +218,8 @@ class JobManager:
                 chunk_current: int | None = None,
                 chunk_total: int | None = None,
             ) -> None:
+                if rec.cancel_event.is_set():
+                    raise JobCancelledError("任务已取消")
                 rec.status = "transcribing"
                 rec.progress = max(rec.progress, min(98, int(pct)))
                 rec.message = msg
@@ -194,6 +261,9 @@ class JobManager:
                 )
                 source_label = f"云端 STT ({cloud_cfg.model})"
 
+            if rec.cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+
             result = TranscriptionResult(
                 segments=segments,
                 language=language,
@@ -208,11 +278,22 @@ class JobManager:
             rec.progress = 100
             rec.finished_at = time.monotonic()
             rec.message = f"转写完成，共识别 {len(segments)} 条字幕"
+        except (JobCancelledError, asyncio.CancelledError):
+            rec.status = "cancelled"
+            rec.finished_at = rec.finished_at or time.monotonic()
+            rec.error = None
+            rec.message = "已取消语音转文字任务"
         except Exception as exc:
-            rec.status = "failed"
-            rec.progress = 100
-            rec.finished_at = time.monotonic()
-            rec.error = str(exc)
-            rec.message = f"转写失败：{exc}"
+            if rec.cancel_event.is_set():
+                rec.status = "cancelled"
+                rec.finished_at = rec.finished_at or time.monotonic()
+                rec.error = None
+                rec.message = "已取消语音转文字任务"
+            else:
+                rec.status = "failed"
+                rec.progress = 100
+                rec.finished_at = time.monotonic()
+                rec.error = str(exc)
+                rec.message = f"转写失败：{exc}"
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)

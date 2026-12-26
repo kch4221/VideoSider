@@ -879,4 +879,345 @@ def test_job_manager_reports_downloading_converting_and_chunk_fields(tmp_path: P
         assert final["chunk_current"] == 2 and final["chunk_total"] == 3
 
 
+def test_speech_audio_format_selector_youtube_and_bilibili() -> None:
+    from videosider_companion.audio import (
+        _format_download_progress_message,
+        build_speech_audio_format,
+        build_ytdlp_common_opts,
+        should_force_ipv4,
+    )
+
+    yt_fmt = build_speech_audio_format("https://www.youtube.com/watch?v=aircAruvnKk")
+    assert "bestaudio[protocol^=http][abr<=55][abr>=32]" in yt_fmt
+    assert "bestaudio[protocol^=http][abr<=72][abr>=32]" in yt_fmt
+    assert yt_fmt.endswith("bestaudio/best")
+    assert "worstvideo" not in yt_fmt
+
+    bili_fmt = build_speech_audio_format("https://www.bilibili.com/video/BV1xx411c7mD")
+    assert "bestaudio[abr<=72][abr>=32]" in bili_fmt
+    assert bili_fmt.endswith("bestaudio/best")
+
+    assert should_force_ipv4({}) is True
+    assert should_force_ipv4({"HTTPS_PROXY": "http://127.0.0.1:7890"}) is True
+    assert should_force_ipv4({"HTTPS_PROXY": "http://[::1]:7890"}) is False
+
+    opts = build_ytdlp_common_opts("https://www.youtube.com/watch?v=aircAruvnKk", enable_js=False)
+    assert opts["noplaylist"] is True
+    assert opts["socket_timeout"] == 20
+    assert opts["retries"] >= 2
+
+    msg = _format_download_progress_message(
+        42,
+        downloaded=5.4 * 1024 * 1024,
+        total=12.8 * 1024 * 1024,
+        speed=8.2 * 1024 * 1024,
+    )
+    assert msg == "正在下载音频 (42% · 5.4/12.8 MB · 8.2 MB/s)…"
+
+
+def test_subtitles_parsing_json3_vtt_srv3_and_track_selection() -> None:
+    from videosider_companion.subtitles import (
+        parse_json3_subtitles,
+        parse_srv3_xml_subtitles,
+        parse_vtt_subtitles,
+        select_best_subtitle_track,
+    )
+
+    json3 = """{
+      "events": [
+        {"tStartMs": 1000, "dDurationMs": 2500, "segs": [{"utf8": "Hello "}, {"utf8": "&amp; world"}]},
+        {"tStartMs": 1400, "dDurationMs": 2600, "segs": [{"utf8": "Hello &amp; world"}]},
+        {"tStartMs": 5000, "dDurationMs": 2000, "segs": [{"utf8": "第二句"}]}
+      ]
+    }"""
+    j_segs = parse_json3_subtitles(json3)
+    assert [(s.start, s.end, s.text) for s in j_segs] == [
+        (1.0, 4.0, "Hello & world"),
+        (5.0, 7.0, "第二句"),
+    ]
+
+    vtt = """WEBVTT
+Kind: captions
+Language: en
+
+00:00:01.000 --> 00:00:03.000 align:start position:0%
+Welcome <00:00:01.500><c>to</c> VideoSider
+
+00:00:03.000 --> 00:00:05.500
+Welcome to VideoSider
+Today we optimize YouTube speed
+"""
+    v_segs = parse_vtt_subtitles(vtt)
+    assert [(s.start, s.end, s.text) for s in v_segs] == [
+        (1.0, 3.0, "Welcome to VideoSider"),
+        (3.0, 5.5, "Today we optimize YouTube speed"),
+    ]
+
+    srv3 = '<timedtext><body><p t="2500" d="1500"><s>Timed</s> <s>SRV3</s></p></body></timedtext>'
+    x_segs = parse_srv3_xml_subtitles(srv3)
+    assert [(s.start, s.end, s.text) for s in x_segs] == [(2.5, 4.0, "Timed SRV3")]
+
+    # Official zh-Hans beats auto-generated English
+    picked_official = select_best_subtitle_track(
+        {
+            "language": "en",
+            "subtitles": {
+                "en": [{"ext": "vtt", "url": "https://yt/sub-en.vtt"}],
+                "zh-Hans": [{"ext": "json3", "url": "https://yt/sub-zh.json3"}],
+            },
+            "automatic_captions": {
+                "en": [{"ext": "json3", "url": "https://yt/auto-en.json3"}],
+            },
+        }
+    )
+    assert picked_official is not None
+    assert picked_official[0] == "zh-Hans"
+    assert picked_official[1] is False
+
+    # Auto-generated: native non-translated ASR beats machine-translated tlang= track
+    picked_auto = select_best_subtitle_track(
+        {
+            "language": "en",
+            "subtitles": {},
+            "automatic_captions": {
+                "zh-Hans": [{"ext": "json3", "url": "https://yt/timedtext?lang=en&tlang=zh-Hans"}],
+                "en": [
+                    {"ext": "vtt", "url": "https://yt/timedtext?lang=en&fmt=vtt"},
+                    {"ext": "json3", "url": "https://yt/timedtext?lang=en&fmt=json3"},
+                ],
+            },
+        }
+    )
+    assert picked_auto is not None
+    assert picked_auto[0] == "en"
+    assert picked_auto[1] is True
+    assert picked_auto[2][0]["ext"] == "json3"
+
+
+def test_subtitles_endpoint_found_and_graceful_miss(tmp_path: Path) -> None:
+    from videosider_companion.models import SubtitlesResponse
+
+    def fake_extractor(url: str, platform: str, language: str | None, cookies_browser: str | None):
+        if "has_subs" in url:
+            return SubtitlesResponse(
+                found=True,
+                segments=[TranscriptSegment(start=0.5, end=3.2, text="Companion 提取字幕成功")],
+                language="zh-Hans",
+                is_auto=False,
+                source_label="YouTube 字幕 (Companion)",
+            )
+        if "boom" in url:
+            raise RuntimeError("transient yt-dlp failure")
+        return SubtitlesResponse(found=False, segments=[])
+
+    app = create_app(cache_dir=tmp_path / "cache", subtitle_extractor=fake_extractor)
+    with TestClient(app) as client:
+        ok = client.post(
+            "/api/subtitles",
+            json={"url": "https://www.youtube.com/watch?v=has_subs123", "platform": "youtube"},
+        )
+        assert ok.status_code == 200
+        data = ok.json()
+        assert data["found"] is True
+        assert data["source_label"] == "YouTube 字幕 (Companion)"
+        assert data["segments"][0]["text"] == "Companion 提取字幕成功"
+
+        miss = client.post(
+            "/api/subtitles",
+            json={"url": "https://www.youtube.com/watch?v=no_subs1234", "platform": "youtube"},
+        )
+        assert miss.status_code == 200
+        assert miss.json() == {
+            "found": False,
+            "segments": [],
+            "language": None,
+            "is_auto": False,
+            "source_label": "",
+        }
+
+        # Never fails loudly even on internal exception
+        err = client.post(
+            "/api/subtitles",
+            json={"url": "https://www.youtube.com/watch?v=boom1234567", "platform": "youtube"},
+        )
+        assert err.status_code == 200
+        assert err.json()["found"] is False
+        assert err.json()["segments"] == []
+
+
+def test_job_deduplication_and_cooperative_ytdlp_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from videosider_companion.audio import JobCancelledError, download_and_extract_audio
+
+    # 1. Direct unit test: cancel_event raises JobCancelledError inside yt-dlp progress hook
+    cancel_ev = threading.Event()
+    hook_calls = {"n": 0}
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url, download=True):
+            hooks = self.opts.get("progress_hooks", [])
+            for step in range(5):
+                hook_calls["n"] += 1
+                if step == 1:
+                    cancel_ev.set()
+                for h in hooks:
+                    h(
+                        {
+                            "status": "downloading",
+                            "downloaded_bytes": (step + 1) * 1024 * 1024,
+                            "total_bytes": 10 * 1024 * 1024,
+                            "speed": 5 * 1024 * 1024,
+                        }
+                    )
+            return {"duration": 60.0}
+
+    fake_yt_dlp = types.ModuleType("yt_dlp")
+    fake_yt_dlp.YoutubeDL = FakeYDL  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt_dlp)
+    monkeypatch.setattr("videosider_companion.audio.shutil.which", lambda _: "/usr/bin/ffmpeg")
+
+    observed_stages: list[tuple[str, int, str]] = []
+    with pytest.raises(JobCancelledError):
+        download_and_extract_audio(
+            "https://www.youtube.com/watch?v=cancelTest1",
+            tmp_path / "dl_cancel",
+            progress_callback=lambda stage, pct, msg: observed_stages.append((stage, pct, msg)),
+            cancel_event=cancel_ev,
+        )
+
+    assert hook_calls["n"] == 2
+    assert observed_stages[0][0] == "resolving"
+    assert "正在解析视频地址" in observed_stages[0][2]
+    assert observed_stages[1][0] == "downloading"
+    assert "10%" in observed_stages[1][2] and "MB/s" in observed_stages[1][2]
+
+    # 2. End-to-end JobManager deduplication + cancellation via FastAPI
+    cache = TranscriptCache(tmp_path / "cache")
+    dl_started = threading.Event()
+    dl_calls = {"n": 0}
+    observed_cancel_flag = {"cancelled": False}
+
+    def blocking_downloader(url, work_dir, cookies_browser=None, progress_callback=None, cancel_event=None):
+        dl_calls["n"] += 1
+        assert progress_callback is not None
+        assert cancel_event is not None
+        progress_callback("resolving", 6, "正在解析视频地址…")
+        dl_started.set()
+        for _ in range(100):
+            if cancel_event.is_set():
+                observed_cancel_flag["cancelled"] = True
+                raise JobCancelledError("任务已取消")
+            time.sleep(0.01)
+        p = work_dir / "audio.mp3"
+        p.write_bytes(b"mp3")
+        return p, 30.0
+
+    manager = JobManager(
+        cache=cache,
+        downloader=blocking_downloader,
+        local_transcriber=lambda *args, **kwargs: ([TranscriptSegment(start=0.0, end=2.0, text="hi")], "en"),
+    )
+    app = create_app(cache_dir=tmp_path / "cache", job_manager=manager)
+
+    with TestClient(app) as client:
+        payload = {
+            "url": "https://www.youtube.com/watch?v=dupTest1234",
+            "video_id": "dupTest1234",
+            "platform": "youtube",
+            "engine": "local",
+        }
+        r1 = client.post("/api/transcribe", json=payload)
+        assert r1.status_code == 200
+        job_id_1 = r1.json()["job_id"]
+        assert dl_started.wait(timeout=2.0)
+
+        # Second identical request reuses the in-flight job_id instead of spawning a duplicate!
+        r2 = client.post("/api/transcribe", json=payload)
+        assert r2.status_code == 200
+        assert r2.json()["job_id"] == job_id_1
+        assert dl_calls["n"] == 1
+
+        # Cancel via API cooperatively aborts the downloader thread
+        c = client.post(f"/api/jobs/{job_id_1}/cancel")
+        assert c.status_code == 200
+        assert c.json()["status"] == "cancelled"
+
+        for _ in range(50):
+            if observed_cancel_flag["cancelled"]:
+                break
+            time.sleep(0.02)
+        assert observed_cancel_flag["cancelled"] is True
+        assert cache.get("youtube", "dupTest1234") is None
+
+
+def test_resolving_to_downloading_progress_transitions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from videosider_companion.audio import download_and_extract_audio
+
+    class FakeYDLSuccess:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def extract_info(self, url, download=True):
+            out = Path(self.opts["outtmpl"].replace("%(ext)s", "webm"))
+            out.write_bytes(b"fake-opus")
+            for h in self.opts.get("progress_hooks", []):
+                h(
+                    {
+                        "status": "downloading",
+                        "downloaded_bytes": int(5.4 * 1024 * 1024),
+                        "total_bytes": int(12.8 * 1024 * 1024),
+                        "speed": int(8.2 * 1024 * 1024),
+                    }
+                )
+                h({"status": "finished"})
+            return {"duration": 420.0}
+
+    fake_yt_dlp = types.ModuleType("yt_dlp")
+    fake_yt_dlp.YoutubeDL = FakeYDLSuccess  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt_dlp)
+    monkeypatch.setattr("videosider_companion.audio.shutil.which", lambda _: "/usr/bin/ffmpeg")
+
+    def fake_ffmpeg(cmd, capture_output, text, check):
+        Path(cmd[-1]).write_bytes(b"mp3-16k")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("videosider_companion.audio.subprocess.run", fake_ffmpeg)
+    monkeypatch.setattr("videosider_companion.audio.get_audio_duration", lambda _: 420.0)
+
+    events: list[tuple[str, int, str]] = []
+    mp3, dur = download_and_extract_audio(
+        "https://www.youtube.com/watch?v=progTest123",
+        tmp_path / "dl_prog",
+        progress_callback=lambda stage, pct, msg: events.append((stage, pct, msg)),
+    )
+    assert mp3.exists()
+    assert dur == 420.0
+    stages = [e[0] for e in events]
+    assert stages[0] == "resolving"
+    assert "downloading" in stages
+    assert stages[-1] == "converting"
+    dl_msgs = [msg for st, _, msg in events if st == "downloading"]
+    assert any("42%" in m and "5.4/12.8 MB" in m and "8.2 MB/s" in m for m in dl_msgs)
+
+
+
 

@@ -8,11 +8,13 @@ PlatformType = Literal["youtube", "bilibili"]
 SttEngineType = Literal["local", "cloud"]
 JobStatusType = Literal[
     "queued",
+    "resolving",
     "downloading",
     "converting",
     "transcribing",
     "completed",
     "failed",
+    "cancelled",
 ]
 
 
@@ -20,6 +22,22 @@ class TranscriptSegment(BaseModel):
     start: float
     end: float
     text: str
+
+
+class SubtitlesRequest(BaseModel):
+    url: str
+    video_id: str | None = None
+    platform: PlatformType = "youtube"
+    language: str | None = None
+    cookies_browser: str | None = None
+
+
+class SubtitlesResponse(BaseModel):
+    found: bool
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+    language: str | None = None
+    is_auto: bool = False
+    source_label: str = ""
 
 
 class CloudSttConfig(BaseModel):

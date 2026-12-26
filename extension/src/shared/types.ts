@@ -165,11 +165,21 @@ export interface CompanionHealthResponse {
 
 export type CompanionJobStatus =
   | 'queued'
+  | 'resolving'
   | 'downloading'
   | 'converting'
   | 'transcribing'
   | 'completed'
-  | 'failed';
+  | 'failed'
+  | 'cancelled';
+
+export interface CompanionSubtitlesResponse {
+  found: boolean;
+  segments: TranscriptSegment[];
+  language?: string | null;
+  is_auto?: boolean;
+  source_label?: string;
+}
 
 export interface CompanionJobResponse {
   job_id: string;

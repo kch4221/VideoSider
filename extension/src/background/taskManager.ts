@@ -37,6 +37,7 @@ export interface TaskManagerDeps {
     jobId: string,
     signal?: AbortSignal
   ) => Promise<CompanionJobResponse>;
+  cancelCompanionJob?: (companionUrl: string, jobId: string) => Promise<void>;
   persistTranscript?: (video: VideoInfo, transcript: TranscriptData) => Promise<void>;
   persistAssistantMessage?: (video: VideoInfo, message: ChatMessage) => Promise<void>;
   persistSttProgressMessage?: (video: VideoInfo, message: ChatMessage) => Promise<void>;
@@ -57,6 +58,7 @@ interface InternalLlmJob {
 interface InternalSttJob {
   snapshot: SttJobSnapshot;
   video: VideoInfo;
+  companionUrl: string;
   controller: AbortController;
   autoFollowUp?: SttAutoFollowUp;
 }
@@ -73,6 +75,7 @@ function isSttStatusActive(status: SttJobSnapshot['status']): boolean {
   return (
     status === 'submitting' ||
     status === 'queued' ||
+    status === 'resolving' ||
     status === 'downloading' ||
     status === 'converting' ||
     status === 'transcribing'
@@ -418,6 +421,7 @@ export class BackgroundTaskManager {
     const prev = this.sttJobs.get(scope);
     if (prev && isSttStatusActive(prev.snapshot.status)) {
       prev.controller.abort();
+      this.notifyCompanionCancel(prev);
     }
 
     const controller = new AbortController();
@@ -445,6 +449,7 @@ export class BackgroundTaskManager {
     const internal: InternalSttJob = {
       snapshot,
       video: params.video,
+      companionUrl: params.stt.companionUrl,
       controller,
       autoFollowUp: params.autoFollowUp,
     };
@@ -507,7 +512,11 @@ export class BackgroundTaskManager {
 
       let polls = 0;
       const maxPolls = this.maxPollAttempts();
-      while (jobResp.status !== 'completed' && jobResp.status !== 'failed') {
+      while (
+        jobResp.status !== 'completed' &&
+        jobResp.status !== 'failed' &&
+        jobResp.status !== 'cancelled'
+      ) {
         if (polls >= maxPolls) {
           throw new Error('语音转文字任务等待超时，请检查 Companion 日志');
         }
@@ -527,6 +536,18 @@ export class BackgroundTaskManager {
           type: 'STT_JOB_UPDATE',
           job: cloneSttSnapshot(snapshot),
         });
+      }
+
+      if (jobResp.status === 'cancelled') {
+        snapshot.status = 'cancelled';
+        snapshot.message = jobResp.message || '已取消语音转文字';
+        snapshot.updatedAt = this.now();
+        this.notifyActiveCountIfChanged();
+        this.emitToScope(tabId, videoKey, {
+          type: 'STT_JOB_UPDATE',
+          job: cloneSttSnapshot(snapshot),
+        });
+        return;
       }
 
       if (jobResp.status === 'failed') {
@@ -624,6 +645,14 @@ export class BackgroundTaskManager {
     }
   }
 
+  private notifyCompanionCancel(job: InternalSttJob): void {
+    const jobId = job.snapshot.jobId;
+    if (!this.deps.cancelCompanionJob || !jobId || jobId.startsWith('stt_')) {
+      return;
+    }
+    void this.deps.cancelCompanionJob(job.companionUrl, jobId).catch(() => {});
+  }
+
   public cancelSttJob(tabId: number, videoKey: string): boolean {
     const scope = makeScopeKey(tabId, videoKey);
     const job = this.sttJobs.get(scope);
@@ -634,6 +663,7 @@ export class BackgroundTaskManager {
     job.snapshot.message = '已取消语音转文字';
     job.snapshot.updatedAt = this.now();
     job.controller.abort();
+    this.notifyCompanionCancel(job);
     this.notifyActiveCountIfChanged();
 
     this.emitToScope(tabId, videoKey, {
@@ -673,6 +703,7 @@ export class BackgroundTaskManager {
         job.snapshot.status = 'cancelled';
         job.snapshot.updatedAt = this.now();
         job.controller.abort();
+        this.notifyCompanionCancel(job);
         changed = true;
       }
       this.sttJobs.delete(scope);

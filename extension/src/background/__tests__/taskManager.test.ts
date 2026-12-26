@@ -338,4 +338,58 @@ describe('BackgroundTaskManager — Tab-Switch & Port-Disconnect Resilience', ()
     manager.clearSettledJobs(7, 'bilibili:BV1TestVideoA');
     expect(manager.getTabJobState(7, 'bilibili:BV1TestVideoA').llmJob).toBeNull();
   });
+
+  it('tracks resolving stage as active and propagates STT cancellation to Companion backend', async () => {
+    const pollGate = createDeferred<void>();
+    const cancelledJobs: Array<{ url: string; jobId: string }> = [];
+
+    const manager = new BackgroundTaskManager({
+      streamLlm: vi.fn(),
+      startCompanionTranscribe: async (): Promise<CompanionJobResponse> => ({
+        job_id: 'job_yt_resolve_1',
+        status: 'resolving',
+        progress: 6,
+        message: '正在解析视频地址…',
+        engine: 'cloud',
+        elapsed_sec: 1,
+      }),
+      pollCompanionJob: async () => {
+        await pollGate.promise;
+        return {
+          job_id: 'job_yt_resolve_1',
+          status: 'downloading',
+          progress: 20,
+          message: '正在下载音频 (42% · 5.4/12.8 MB · 8.2 MB/s)…',
+          engine: 'cloud',
+          elapsed_sec: 3,
+        };
+      },
+      cancelCompanionJob: async (url, jobId) => {
+        cancelledJobs.push({ url, jobId });
+      },
+      sleep: async () => {},
+    });
+
+    manager.startSttJob({
+      tabId: 88,
+      video: VIDEO_B,
+      stt: STT_SETTINGS,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    const active = manager.getTabJobState(88, 'youtube:dQw4w9WgXcQ');
+    expect(active.sttJob?.status).toBe('resolving');
+    expect(active.sttJob?.message).toBe('正在解析视频地址…');
+    expect(manager.getActiveJobCount()).toBe(1);
+
+    const cancelled = manager.cancelSttJob(88, 'youtube:dQw4w9WgXcQ');
+    expect(cancelled).toBe(true);
+    expect(manager.getTabJobState(88, 'youtube:dQw4w9WgXcQ').sttJob?.status).toBe('cancelled');
+    expect(manager.getActiveJobCount()).toBe(0);
+    expect(cancelledJobs).toEqual([
+      { url: STT_SETTINGS.companionUrl, jobId: 'job_yt_resolve_1' },
+    ]);
+
+    pollGate.resolve();
+  });
 });

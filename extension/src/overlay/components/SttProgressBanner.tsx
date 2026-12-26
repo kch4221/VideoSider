@@ -17,6 +17,7 @@ export interface SttProgressBannerProps {
 export const STT_STAGE_LABELS: Record<SttJobLifecycleStatus, string> = {
   submitting: '提交中',
   queued: '排队中',
+  resolving: '解析地址',
   downloading: '下载音频',
   converting: '格式转换',
   transcribing: '语音转写',

@@ -5,15 +5,12 @@ import type {
   TabChannelClientMessage,
   TabChannelServerEvent,
 } from '../shared/messages';
-import { loadVideoCache, saveVideoCache } from '../shared/storage';
+import { loadSettings, loadVideoCache, saveVideoCache } from '../shared/storage';
 import {
   extractWbiKeyFromUrl,
-  extractYouTubePlayerResponseFromHtml,
   parseBilibiliSubtitleBody,
   parseBilibiliTrackList,
   parseVideoUrl,
-  parseYouTubeJson3,
-  parseYouTubeXml,
   pickPreferredSubtitleTrack,
   signBilibiliWbiParams,
 } from '../shared/transcript';
@@ -23,6 +20,7 @@ import {
   type ChatMessage,
   type CompanionHealthResponse,
   type CompanionJobResponse,
+  type CompanionSubtitlesResponse,
   type SttSettings,
   type SubtitleTrack,
   type TranscriptData,
@@ -35,6 +33,10 @@ import {
   extractVerifiedYouTubePlayerResponse,
   resolveBilibiliVideoMetadata,
 } from '../shared/videoResolver';
+import {
+  fetchYouTubeSubtitlesWithFallback,
+  fetchYouTubeTrackSegmentsWithFallback,
+} from '../shared/youtubeSubtitles';
 import { BackgroundTaskManager, type PortEmitter } from './taskManager';
 
 // ---------------------------------------------------------------------------
@@ -167,6 +169,53 @@ async function pollCompanionJobRequest(
   );
 }
 
+async function cancelCompanionJobRequest(companionUrl: string, jobId: string): Promise<void> {
+  const base = normalizeBaseUrl(companionUrl || 'http://127.0.0.1:18425');
+  try {
+    await fetch(`${base}/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+      method: 'POST',
+    });
+  } catch {
+    // Ignore best-effort cancel errors if Companion is offline
+  }
+}
+
+async function fetchCompanionSubtitlesRequest(
+  video: VideoInfo
+): Promise<CompanionSubtitlesResponse | null> {
+  const settings = await loadSettings().catch(() => null);
+  const stt = settings?.stt;
+  const base = normalizeBaseUrl(stt?.companionUrl || 'http://127.0.0.1:18425');
+  const canonicalUrl = buildCanonicalVideoUrl({
+    platform: video.platform,
+    rawId: video.rawId,
+    bvid: video.bvid,
+    aid: video.aid,
+    page: video.page,
+  });
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 15_000);
+  try {
+    return await fetchCompanionJson<CompanionSubtitlesResponse>(`${base}/api/subtitles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: canonicalUrl,
+        video_id: video.videoId,
+        platform: video.platform,
+        language: stt?.language || null,
+        cookies_browser: stt?.cookiesBrowser || null,
+      }),
+      signal: controller.signal,
+    });
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Background Cache Helpers for Resilient Task Completion
 // ---------------------------------------------------------------------------
@@ -218,6 +267,7 @@ const taskManager = new BackgroundTaskManager({
   streamLlm: streamChatCompletion,
   startCompanionTranscribe: startCompanionTranscribeRequest,
   pollCompanionJob: pollCompanionJobRequest,
+  cancelCompanionJob: cancelCompanionJobRequest,
   persistTranscript: persistCachedTranscript,
   persistAssistantMessage: upsertCachedChatMessage,
   persistSttProgressMessage: upsertCachedChatMessage,
@@ -349,41 +399,56 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
       target: { tabId },
       world: 'MAIN',
       func: () => {
-        const w = window as unknown as {
-          ytInitialPlayerResponse?: {
-            videoDetails?: {
-              videoId?: string;
-              title?: string;
-              author?: string;
-              lengthSeconds?: string;
-            };
-            captions?: {
-              playerCaptionsTracklistRenderer?: {
-                captionTracks?: unknown[];
-              };
+        type RawResp = {
+          videoDetails?: {
+            videoId?: string;
+            title?: string;
+            author?: string;
+            lengthSeconds?: string;
+          };
+          captions?: {
+            playerCaptionsTracklistRenderer?: {
+              captionTracks?: unknown[];
             };
           };
+        };
+        const w = window as unknown as {
+          ytInitialPlayerResponse?: RawResp;
           ytplayer?: {
             config?: {
               args?: {
-                raw_player_response?: {
-                  videoDetails?: {
-                    videoId?: string;
-                    title?: string;
-                    author?: string;
-                    lengthSeconds?: string;
-                  };
-                  captions?: {
-                    playerCaptionsTracklistRenderer?: {
-                      captionTracks?: unknown[];
-                    };
-                  };
-                };
+                raw_player_response?: RawResp;
               };
             };
           };
         };
-        const raw = w.ytInitialPlayerResponse ?? w.ytplayer?.config?.args?.raw_player_response;
+        const playerEl = document.getElementById('movie_player') as
+          | { getPlayerResponse?: () => RawResp | null }
+          | null;
+        let liveResp: RawResp | null = null;
+        try {
+          if (playerEl && typeof playerEl.getPlayerResponse === 'function') {
+            liveResp = playerEl.getPlayerResponse();
+          }
+        } catch {
+          liveResp = null;
+        }
+
+        const initialResp = w.ytInitialPlayerResponse ?? w.ytplayer?.config?.args?.raw_player_response ?? null;
+        // Prefer live movie_player response (always up-to-date after YouTube SPA navigation);
+        // if it lacks captionTracks while initialResp matches the same videoId and has them, use initialResp.
+        let raw = liveResp ?? initialResp;
+        if (
+          liveResp &&
+          !liveResp.captions?.playerCaptionsTracklistRenderer?.captionTracks?.length &&
+          initialResp &&
+          initialResp.videoDetails?.videoId &&
+          initialResp.videoDetails.videoId === liveResp.videoDetails?.videoId &&
+          initialResp.captions?.playerCaptionsTracklistRenderer?.captionTracks?.length
+        ) {
+          raw = initialResp;
+        }
+
         if (!raw || typeof raw !== 'object') return null;
         return {
           videoDetails: raw.videoDetails
@@ -405,6 +470,38 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
       },
     });
     return results?.[0]?.result ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchYouTubeTrackBodyInTab(
+  tabId: number,
+  candidateUrls: string[]
+): Promise<string | null> {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      args: [candidateUrls],
+      func: async (urls: string[]) => {
+        for (const u of urls) {
+          try {
+            const resp = await fetch(u, { credentials: 'include' });
+            if (!resp.ok) continue;
+            const text = await resp.text();
+            if (text && text.trim().length > 0) {
+              return text;
+            }
+          } catch {
+            // Try next candidate URL
+          }
+        }
+        return null;
+      },
+    });
+    const body = results?.[0]?.result;
+    return typeof body === 'string' && body.trim().length > 0 ? body : null;
   } catch {
     return null;
   }
@@ -453,96 +550,36 @@ async function resolveVideoInfoForTab(
 // Tier 1 Platform Subtitle Extraction (YouTube & Bilibili)
 // ---------------------------------------------------------------------------
 
-async function fetchYouTubeTrackSegments(trackUrl: string): Promise<TranscriptSegment[]> {
-  const json3Url = trackUrl.includes('fmt=')
-    ? trackUrl.replace(/fmt=[^&]+/, 'fmt=json3')
-    : `${trackUrl}${trackUrl.includes('?') ? '&' : '?'}fmt=json3`;
-
-  const resp = await fetch(json3Url, { credentials: 'include' });
-  if (resp.ok) {
+async function fetchTextWithCredentials(url: string): Promise<string | null> {
+  try {
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) return null;
     const text = await resp.text();
-    if (text.trim().startsWith('{')) {
-      try {
-        const segments = parseYouTubeJson3(JSON.parse(text));
-        if (segments.length > 0) return segments;
-      } catch {
-        // Fallback to XML
-      }
-    } else if (text.includes('<text') || text.includes('<p ')) {
-      const segments = parseYouTubeXml(text);
-      if (segments.length > 0) return segments;
-    }
+    return text.trim().length > 0 ? text : null;
+  } catch {
+    return null;
   }
+}
 
-  const xmlResp = await fetch(trackUrl, { credentials: 'include' });
-  if (!xmlResp.ok) {
-    throw new Error(`拉取 YouTube 字幕轨道失败 (HTTP ${xmlResp.status})`);
-  }
-  const xmlText = await xmlResp.text();
-  if (xmlText.trim().startsWith('{')) {
-    return parseYouTubeJson3(JSON.parse(xmlText));
-  }
-  return parseYouTubeXml(xmlText);
+async function fetchYouTubeTrackSegments(
+  trackUrl: string,
+  tabId?: number
+): Promise<TranscriptSegment[]> {
+  return fetchYouTubeTrackSegmentsWithFallback(trackUrl, {
+    tabId,
+    fetchTrackBodyInTab: fetchYouTubeTrackBodyInTab,
+    fetchTrackBodyDirect: fetchTextWithCredentials,
+  });
 }
 
 async function fetchYouTubeSubtitles(video: VideoInfo): Promise<{ transcript?: TranscriptData; hint?: string }> {
-  let tracks: SubtitleTrack[] = [];
-
-  if (video.tabId) {
-    const pageResp = await readYouTubePlayerResponseFromTab(video.tabId);
-    if (pageResp) {
-      const verified = extractVerifiedYouTubePlayerResponse(pageResp, video.rawId);
-      if (verified && verified.tracks.length > 0) {
-        tracks = verified.tracks;
-      }
-    }
-  }
-
-  if (tracks.length === 0) {
-    const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(video.rawId)}`;
-    const htmlResp = await fetch(watchUrl, { credentials: 'include' });
-    if (htmlResp.ok) {
-      const html = await htmlResp.text();
-      const playerResp = extractYouTubePlayerResponseFromHtml(html);
-      if (playerResp) {
-        const verified = extractVerifiedYouTubePlayerResponse(playerResp, video.rawId);
-        if (verified) {
-          tracks = verified.tracks;
-        }
-      }
-    }
-  }
-
-  if (tracks.length === 0) {
-    return {
-      hint: '该 YouTube 视频未提供官方或自动字幕，可使用语音转文字 (STT) 提取字幕。',
-    };
-  }
-
-  const preferred = pickPreferredSubtitleTrack(tracks);
-  if (!preferred) {
-    return { hint: '未找到可用的 YouTube 字幕轨道。' };
-  }
-
-  const segments = await fetchYouTubeTrackSegments(preferred.url);
-  if (segments.length === 0) {
-    return {
-      hint: 'YouTube 字幕轨道内容为空，建议尝试切换其他语言轨道或使用语音转文字 (STT)。',
-    };
-  }
-
-  return {
-    transcript: {
-      videoKey: getVideoKey(video),
-      segments,
-      source: preferred.source,
-      sourceLabel: getTranscriptSourceLabel(preferred.source),
-      language: preferred.languageCode,
-      tracks,
-      activeTrackId: preferred.id,
-      fetchedAt: Date.now(),
-    },
-  };
+  return fetchYouTubeSubtitlesWithFallback(video, {
+    readPlayerResponseFromTab: readYouTubePlayerResponseFromTab,
+    fetchWatchHtml: fetchTextWithCredentials,
+    fetchTrackBodyInTab: fetchYouTubeTrackBodyInTab,
+    fetchTrackBodyDirect: fetchTextWithCredentials,
+    fetchCompanionSubtitles: fetchCompanionSubtitlesRequest,
+  });
 }
 
 async function resolveBilibiliCid(video: VideoInfo): Promise<{ cid: number; aid?: string; bvid?: string }> {
@@ -706,7 +743,11 @@ async function fetchBilibiliSubtitles(video: VideoInfo): Promise<{ transcript?: 
 
 async function fetchSpecificTrack(video: VideoInfo, track: SubtitleTrack): Promise<TranscriptSegment[]> {
   if (video.platform === 'youtube') {
-    return fetchYouTubeTrackSegments(track.url);
+    const segs = await fetchYouTubeTrackSegments(track.url, video.tabId);
+    if (segs.length === 0) {
+      throw new Error('所选 YouTube 字幕轨道内容为空');
+    }
+    return segs;
   }
   const resp = await fetch(track.url);
   if (!resp.ok) {
@@ -767,13 +808,17 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
   }
 
   if (rawMessage.type === 'FETCH_SUBTITLE_TRACK') {
+    const videoWithTab: VideoInfo = {
+      ...rawMessage.video,
+      tabId: rawMessage.video.tabId ?? senderTabId,
+    };
     (async () => {
       try {
-        const segments = await fetchSpecificTrack(rawMessage.video, rawMessage.track);
+        const segments = await fetchSpecificTrack(videoWithTab, rawMessage.track);
         sendResponse({
           ok: true,
           transcript: {
-            videoKey: getVideoKey(rawMessage.video),
+            videoKey: getVideoKey(videoWithTab),
             segments,
             source: rawMessage.track.source,
             sourceLabel: getTranscriptSourceLabel(rawMessage.track.source),

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { md5 } from '../md5';
 import {
   buildTranscriptPromptContext,
+  buildYouTubeTimedtextCandidates,
+  buildYouTubeTimedtextUrl,
   extractTracksFromYtPlayerResponse,
   extractWbiKeyFromUrl,
   extractYouTubePlayerResponseFromHtml,
@@ -9,7 +11,9 @@ import {
   parseBilibiliSubtitleBody,
   parseBilibiliTrackList,
   parseVideoUrl,
+  parseYouTubeCaptionPayload,
   parseYouTubeJson3,
+  parseYouTubeVtt,
   parseYouTubeXml,
   pickPreferredSubtitleTrack,
   signBilibiliWbiParams,
@@ -110,6 +114,38 @@ describe('YouTube caption extraction & parsing', () => {
     const best = pickPreferredSubtitleTrack(tracks);
     expect(best?.languageCode).toBe('zh-Hans');
     expect(best?.source).toBe('youtube-official');
+  });
+
+  it('parses WebVTT captions with inline tags and rolling ASR deduplication', () => {
+    const vtt = `WEBVTT
+Kind: captions
+Language: en
+
+00:00:01.000 --> 00:00:03.200 align:start position:0%
+Hello <00:00:01.500><c>world</c>
+
+00:00:03.200 --> 00:00:05.800
+Hello world
+Next spoken sentence &amp; more
+`;
+    expect(parseYouTubeVtt(vtt)).toEqual([
+      { start: 1, end: 3.2, text: 'Hello world' },
+      { start: 3.2, end: 5.8, text: 'Next spoken sentence & more' },
+    ]);
+    expect(parseYouTubeCaptionPayload(vtt)).toHaveLength(2);
+  });
+
+  it('preserves pot and all query params when building timedtext format candidate URLs', () => {
+    const base = 'https://www.youtube.com/api/timedtext?v=abc12345678&lang=en&pot=TOKEN_XYZ_99&expire=1900000000';
+    const json3Url = buildYouTubeTimedtextUrl(base, 'json3');
+    expect(json3Url).toContain('pot=TOKEN_XYZ_99');
+    expect(json3Url).toContain('expire=1900000000');
+    expect(json3Url).toContain('fmt=json3');
+
+    const candidates = buildYouTubeTimedtextCandidates(base);
+    expect(candidates.some((u) => u.includes('fmt=json3') && u.includes('pot=TOKEN_XYZ_99'))).toBe(true);
+    expect(candidates.some((u) => u.includes('fmt=vtt') && u.includes('pot=TOKEN_XYZ_99'))).toBe(true);
+    expect(candidates.some((u) => u.includes('fmt=srv3') && u.includes('pot=TOKEN_XYZ_99'))).toBe(true);
   });
 });
 

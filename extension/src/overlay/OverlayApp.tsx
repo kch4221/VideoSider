@@ -76,6 +76,7 @@ function isSttSnapshotActive(job: SttJobSnapshot | null): boolean {
   return (
     job.status === 'submitting' ||
     job.status === 'queued' ||
+    job.status === 'resolving' ||
     job.status === 'downloading' ||
     job.status === 'converting' ||
     job.status === 'transcribing'

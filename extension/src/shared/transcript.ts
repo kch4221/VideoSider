@@ -197,6 +197,121 @@ export function parseYouTubeXml(xml: string): TranscriptSegment[] {
   return normalizeSegments(segments);
 }
 
+function parseVttTimestampToSeconds(ts: string): number {
+  const parts = ts.replace(',', '.').split(':');
+  if (parts.length === 3) {
+    return Number.parseInt(parts[0], 10) * 3600 + Number.parseInt(parts[1], 10) * 60 + Number.parseFloat(parts[2]);
+  }
+  if (parts.length === 2) {
+    return Number.parseInt(parts[0], 10) * 60 + Number.parseFloat(parts[1]);
+  }
+  return Number.parseFloat(parts[0]);
+}
+
+export function parseYouTubeVtt(vtt: string): TranscriptSegment[] {
+  if (!vtt || typeof vtt !== 'string') return [];
+  const lines = vtt.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const tsRe = /((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})/;
+  const segments: TranscriptSegment[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const match = lines[i].trim().match(tsRe);
+    if (!match) {
+      i += 1;
+      continue;
+    }
+
+    const start = parseVttTimestampToSeconds(match[1]);
+    const end = parseVttTimestampToSeconds(match[2]);
+    i += 1;
+
+    const cueLines: string[] = [];
+    while (i < lines.length && lines[i].trim() !== '') {
+      const cleaned = cleanCaptionText(lines[i]);
+      if (cleaned) cueLines.push(cleaned);
+      i += 1;
+    }
+
+    if (cueLines.length === 0 || !Number.isFinite(start)) continue;
+
+    // Strip repeated rolling ASR header line when YouTube repeats previous cue on line 1
+    const prev = segments[segments.length - 1];
+    const text =
+      prev && cueLines.length >= 2 && cueLines[0] === prev.text
+        ? cueLines.slice(1).join(' ').trim()
+        : cueLines.join(' ').trim();
+
+    if (!text) continue;
+    if (prev && prev.text === text && start <= prev.end + 0.6) {
+      prev.end = Math.max(prev.end, Number.isFinite(end) ? end : start + 2);
+      continue;
+    }
+
+    segments.push({
+      start: Math.max(0, start),
+      end: Math.max(start, Number.isFinite(end) ? end : start + 2.5),
+      text,
+    });
+  }
+
+  return normalizeSegments(segments);
+}
+
+/**
+ * Build a YouTube timedtext URL while strictly preserving all query params
+ * (including `pot`, `signature`, `expire`, `caps`, `lang`, `kind`, etc.).
+ */
+export function buildYouTubeTimedtextUrl(
+  baseUrl: string,
+  fmt?: 'json3' | 'srv3' | 'vtt'
+): string {
+  try {
+    const u = new URL(baseUrl, 'https://www.youtube.com');
+    if (fmt) {
+      u.searchParams.set('fmt', fmt);
+    }
+    return u.toString();
+  } catch {
+    if (!fmt) return baseUrl;
+    return baseUrl.includes('fmt=')
+      ? baseUrl.replace(/fmt=[^&]+/, `fmt=${fmt}`)
+      : `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}fmt=${fmt}`;
+  }
+}
+
+export function buildYouTubeTimedtextCandidates(trackUrl: string): string[] {
+  const candidates = [
+    buildYouTubeTimedtextUrl(trackUrl, 'json3'),
+    buildYouTubeTimedtextUrl(trackUrl),
+    buildYouTubeTimedtextUrl(trackUrl, 'srv3'),
+    buildYouTubeTimedtextUrl(trackUrl, 'vtt'),
+  ];
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+export function parseYouTubeCaptionPayload(rawBody: string): TranscriptSegment[] {
+  if (!rawBody || !rawBody.trim()) return [];
+  const trimmed = rawBody.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const segs = parseYouTubeJson3(JSON.parse(trimmed));
+      if (segs.length > 0) return segs;
+    } catch {
+      // fall through to other parsers
+    }
+  }
+  if (trimmed.includes('<text') || trimmed.includes('<p ')) {
+    const segs = parseYouTubeXml(trimmed);
+    if (segs.length > 0) return segs;
+  }
+  if (trimmed.startsWith('WEBVTT') || trimmed.includes('-->')) {
+    const segs = parseYouTubeVtt(trimmed);
+    if (segs.length > 0) return segs;
+  }
+  return [];
+}
+
 interface RawYtCaptionTrack {
   baseUrl?: string;
   languageCode?: string;

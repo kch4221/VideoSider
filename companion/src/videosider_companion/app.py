@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import platform
 import sys
 from pathlib import Path
+from typing import Callable
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -16,8 +18,11 @@ from .models import (
     DependencyStatus,
     HealthResponse,
     JobStateResponse,
+    SubtitlesRequest,
+    SubtitlesResponse,
     TranscribeRequest,
 )
+from .subtitles import extract_subtitles
 
 
 def _check_yt_dlp() -> DependencyStatus:
@@ -46,6 +51,7 @@ def _check_mlx_whisper() -> DependencyStatus:
 def create_app(
     cache_dir: Path | None = None,
     job_manager: JobManager | None = None,
+    subtitle_extractor: Callable[..., SubtitlesResponse] = extract_subtitles,
 ) -> FastAPI:
     app = FastAPI(title="VideoSider Local STT Companion", version=__version__)
 
@@ -82,6 +88,22 @@ def create_app(
             cache=cache.stats(),
         )
 
+    @app.post("/api/subtitles", response_model=SubtitlesResponse)
+    async def get_subtitles(req: SubtitlesRequest) -> SubtitlesResponse:
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    subtitle_extractor,
+                    req.url,
+                    req.platform,
+                    req.language,
+                    req.cookies_browser,
+                ),
+                timeout=15.0,
+            )
+        except Exception:
+            return SubtitlesResponse(found=False, segments=[])
+
     @app.post("/api/transcribe", response_model=JobStateResponse)
     async def transcribe(req: TranscribeRequest) -> JobStateResponse:
         return await manager.start_job(req)
@@ -89,6 +111,20 @@ def create_app(
     @app.get("/api/jobs/{job_id}", response_model=JobStateResponse)
     async def get_job(job_id: str) -> JobStateResponse:
         job = manager.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return job
+
+    @app.post("/api/jobs/{job_id}/cancel", response_model=JobStateResponse)
+    async def cancel_job_post(job_id: str) -> JobStateResponse:
+        job = manager.cancel_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        return job
+
+    @app.delete("/api/jobs/{job_id}", response_model=JobStateResponse)
+    async def cancel_job_delete(job_id: str) -> JobStateResponse:
+        job = manager.cancel_job(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
         return job
