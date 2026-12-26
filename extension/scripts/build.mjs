@@ -66,12 +66,41 @@ async function run() {
     },
   });
 
-  console.log('[VideoSider] Copying manifest and icons...');
+  console.log('[VideoSider] Building Bilibili document_start Eye-Care Theme Script...');
+  await build({
+    root: rootDir,
+    configFile: false,
+    define: {
+      'process.env.NODE_ENV': JSON.stringify('production'),
+    },
+    build: {
+      outDir: 'dist',
+      emptyOutDir: false,
+      lib: {
+        entry: resolve(rootDir, 'src/content/bilibiliTheme.ts'),
+        formats: ['iife'],
+        name: 'VideoSiderBilibiliTheme',
+        fileName: () => 'bilibili-theme.js',
+      },
+      rollupOptions: {
+        output: {
+          inlineDynamicImports: true,
+        },
+      },
+    },
+  });
+
+  console.log('[VideoSider] Copying manifest, icons, and wallpapers...');
   copyFileSync(resolve(rootDir, 'manifest.json'), resolve(distDir, 'manifest.json'));
   const iconsSrc = resolve(rootDir, 'public/icons');
   const iconsDst = resolve(distDir, 'icons');
   if (existsSync(iconsSrc)) {
     cpSync(iconsSrc, iconsDst, { recursive: true });
+  }
+  const wallpapersSrc = resolve(rootDir, 'public/wallpapers');
+  const wallpapersDst = resolve(distDir, 'wallpapers');
+  if (existsSync(wallpapersSrc)) {
+    cpSync(wallpapersSrc, wallpapersDst, { recursive: true });
   }
 
   console.log('[VideoSider] Extension build complete -> extension/dist/');

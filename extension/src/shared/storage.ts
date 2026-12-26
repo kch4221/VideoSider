@@ -1,3 +1,8 @@
+import {
+  BILIBILI_THEME_STORAGE_KEY,
+  DEFAULT_BILIBILI_THEME,
+  normalizeBilibiliThemeSettings,
+} from './bilibiliTheme';
 import type {
   AppSettings,
   ChatMessage,
@@ -10,6 +15,7 @@ const SETTINGS_KEY = 'videosider_settings_v1';
 const VIDEO_CACHE_KEY = 'videosider_video_cache_v1';
 const CARD_GEOMETRY_KEY = 'videosider_card_geometry_v1';
 const CARD_OPEN_KEY = 'videosider_card_open_v1';
+const DOCK_LAUNCHER_TOP_KEY = 'videosider_dock_launcher_top_v1';
 const MAX_CACHED_VIDEOS = 25;
 // Stay well below Chrome's 10MB chrome.storage.local quota
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
@@ -71,13 +77,22 @@ export const DEFAULT_SETTINGS: AppSettings = {
     cloudApiKey: '',
     cloudModel: 'whisper-1',
   },
+  bilibiliTheme: { ...DEFAULT_BILIBILI_THEME },
 };
 
 export async function loadSettings(): Promise<AppSettings> {
-  const raw = await chrome.storage.local.get(SETTINGS_KEY);
+  const raw = await chrome.storage.local.get([SETTINGS_KEY, BILIBILI_THEME_STORAGE_KEY]);
   const saved = raw[SETTINGS_KEY] as Partial<AppSettings> | undefined;
+  const storedBiliTheme = raw[BILIBILI_THEME_STORAGE_KEY];
+  const bilibiliTheme = normalizeBilibiliThemeSettings(
+    storedBiliTheme ?? saved?.bilibiliTheme
+  );
+
   if (!saved) {
-    return structuredClone(DEFAULT_SETTINGS);
+    return {
+      ...structuredClone(DEFAULT_SETTINGS),
+      bilibiliTheme,
+    };
   }
   const providers =
     Array.isArray(saved.providers) && saved.providers.length > 0
@@ -96,11 +111,37 @@ export async function loadSettings(): Promise<AppSettings> {
       ...DEFAULT_SETTINGS.stt,
       ...(saved.stt ?? {}),
     },
+    bilibiliTheme,
   };
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
-  await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+  const normalizedBiliTheme = normalizeBilibiliThemeSettings(settings.bilibiliTheme);
+  await chrome.storage.local.set({
+    [SETTINGS_KEY]: {
+      ...settings,
+      bilibiliTheme: normalizedBiliTheme,
+    },
+    [BILIBILI_THEME_STORAGE_KEY]: normalizedBiliTheme,
+  });
+}
+
+export async function loadDockLauncherTop(): Promise<number | null> {
+  try {
+    const raw = await chrome.storage.local.get(DOCK_LAUNCHER_TOP_KEY);
+    const val = raw[DOCK_LAUNCHER_TOP_KEY];
+    return typeof val === 'number' && Number.isFinite(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDockLauncherTop(top: number): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [DOCK_LAUNCHER_TOP_KEY]: Math.round(top) });
+  } catch {
+    // ignore
+  }
 }
 
 export async function loadCardGeometry(): Promise<FloatingCardGeometry | null> {

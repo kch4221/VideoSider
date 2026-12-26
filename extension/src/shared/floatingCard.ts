@@ -2,12 +2,22 @@ import { parseVideoUrl } from './transcript';
 import type { FloatingCardGeometry } from './types';
 
 export const DEFAULT_CARD_WIDTH = 408;
-export const DEFAULT_CARD_HEIGHT = 640;
+export const DEFAULT_CARD_HEIGHT = 760;
 export const MIN_CARD_WIDTH = 340;
 export const MIN_CARD_HEIGHT = 420;
 export const MAX_CARD_WIDTH = 720;
-export const MAX_CARD_HEIGHT = 960;
+export const MAX_CARD_HEIGHT = 1200;
 export const VIEWPORT_EDGE_MARGIN = 12;
+
+// Sider-style right-edge docked overlay defaults (never squeezes host page)
+export const SIDER_DOCK_RIGHT_GAP = 16;
+export const SIDER_DOCK_TOP_GAP = 68;
+export const SIDER_DOCK_BOTTOM_GAP = 16;
+
+// Right-edge collapsed dock launcher tab bounds
+export const DEFAULT_DOCK_LAUNCHER_TOP_RATIO = 0.44;
+export const DOCK_LAUNCHER_HEIGHT = 52;
+export const DOCK_LAUNCHER_EDGE_PADDING = 72;
 
 export interface ViewportSize {
   width: number;
@@ -50,14 +60,70 @@ export function clampCardGeometry(
   return { x, y, width, height };
 }
 
-export function getDefaultCardGeometry(viewport: ViewportSize): FloatingCardGeometry {
+/**
+ * Computes the Sider-like right-edge docked floating card geometry:
+ * right: 16px, top: 68px, bottom: 16px (height = calc(100vh - 84px), clamped sensibly).
+ */
+export function getSiderDockedGeometry(
+  viewport: ViewportSize,
+  preferredWidth = DEFAULT_CARD_WIDTH
+): FloatingCardGeometry {
   const vw = Math.max(320, Math.floor(viewport.width || 1280));
   const vh = Math.max(320, Math.floor(viewport.height || 800));
-  const width = Math.min(DEFAULT_CARD_WIDTH, vw - VIEWPORT_EDGE_MARGIN * 2);
-  const height = Math.min(DEFAULT_CARD_HEIGHT, vh - VIEWPORT_EDGE_MARGIN * 2 - 48);
-  const x = vw - width - 20;
-  const y = Math.max(VIEWPORT_EDGE_MARGIN, Math.min(72, vh - height - VIEWPORT_EDGE_MARGIN));
+
+  const width = Math.min(
+    Math.max(MIN_CARD_WIDTH, Math.min(MAX_CARD_WIDTH, preferredWidth)),
+    vw - VIEWPORT_EDGE_MARGIN * 2
+  );
+  const targetHeight = Math.max(
+    MIN_CARD_HEIGHT,
+    Math.min(MAX_CARD_HEIGHT, vh - SIDER_DOCK_TOP_GAP - SIDER_DOCK_BOTTOM_GAP)
+  );
+  const height = Math.min(targetHeight, vh - VIEWPORT_EDGE_MARGIN * 2);
+  const x = vw - width - SIDER_DOCK_RIGHT_GAP;
+  const y = Math.min(SIDER_DOCK_TOP_GAP, Math.max(VIEWPORT_EDGE_MARGIN, vh - height - SIDER_DOCK_BOTTOM_GAP));
+
   return clampCardGeometry({ x, y, width, height }, viewport);
+}
+
+export function getDefaultCardGeometry(viewport: ViewportSize): FloatingCardGeometry {
+  return getSiderDockedGeometry(viewport, DEFAULT_CARD_WIDTH);
+}
+
+/**
+ * Returns true when the floating card is currently docked at the Sider right-edge position
+ * (within tolerance), allowing the UI to surface a one-click "归位右侧" snap-back button
+ * whenever the user has dragged or resized the card away.
+ */
+export function isCardDockedAtSiderPosition(
+  geometry: FloatingCardGeometry,
+  viewport: ViewportSize,
+  tolerancePx = 14
+): boolean {
+  const docked = getSiderDockedGeometry(viewport, geometry.width);
+  const currentRight = geometry.x + geometry.width;
+  const dockedRight = docked.x + docked.width;
+  return (
+    Math.abs(currentRight - dockedRight) <= tolerancePx &&
+    Math.abs(geometry.y - docked.y) <= tolerancePx &&
+    Math.abs(geometry.height - docked.height) <= Math.max(24, tolerancePx * 2)
+  );
+}
+
+export function clampDockLauncherTop(
+  top: number,
+  viewportHeight: number,
+  launcherHeight = DOCK_LAUNCHER_HEIGHT
+): number {
+  const vh = Math.max(320, Math.floor(viewportHeight || 800));
+  const minTop = Math.min(DOCK_LAUNCHER_EDGE_PADDING, Math.max(16, vh - launcherHeight - 16));
+  const maxTop = Math.max(minTop, vh - launcherHeight - DOCK_LAUNCHER_EDGE_PADDING);
+  return Math.round(Math.max(minTop, Math.min(maxTop, top)));
+}
+
+export function getDefaultDockLauncherTop(viewportHeight: number): number {
+  const vh = Math.max(320, Math.floor(viewportHeight || 800));
+  return clampDockLauncherTop(Math.round(vh * DEFAULT_DOCK_LAUNCHER_TOP_RATIO), vh);
 }
 
 export function computeDraggedPosition(

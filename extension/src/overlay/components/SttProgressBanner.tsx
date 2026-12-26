@@ -53,7 +53,7 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
     <div
       role="status"
       aria-live="polite"
-      className="shrink-0 border-b border-brand-200/80 bg-gradient-to-r from-brand-50/90 via-indigo-50/70 to-violet-50/80 px-3 py-2.5 dark:border-brand-500/30 dark:from-brand-950/50 dark:via-slate-900 dark:to-violet-950/40"
+      className="vs-liquid-strip shrink-0 px-3 py-2.5"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-1.5">

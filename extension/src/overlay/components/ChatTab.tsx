@@ -369,8 +369,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
   return (
     <div className="relative flex h-full flex-col overflow-hidden">
-      {/* Top context bar */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 bg-white/95 px-3 py-1.5 text-[11.5px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
+      {/* Top context bar (Liquid Glass) */}
+      <div className="vs-liquid-strip flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] text-slate-600 dark:text-slate-300">
         <span className="truncate">
           {transcript
             ? `已关联 ${transcript.segments.length} 条字幕 (${transcript.sourceLabel})`
@@ -383,7 +383,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             type="button"
             onClick={onClear}
             disabled={isStreaming || sttRunning}
-            className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-slate-500 transition hover:bg-slate-100 hover:text-rose-600 disabled:opacity-40 dark:hover:bg-slate-800"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-slate-500 transition hover:bg-white/60 hover:text-rose-600 disabled:opacity-40 dark:hover:bg-white/10"
             title="清空当前视频对话"
           >
             <Trash2 className="h-3 w-3" />
@@ -394,12 +394,12 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
       {/* Missing model warning banner */}
       {!hasActiveModel && (
-        <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+        <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-2xl border border-amber-300/60 bg-amber-50/80 px-3 py-2 text-[12px] text-amber-800 backdrop-blur-md dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
           <span>请先在设置中配置并选择 AI 模型</span>
           <button
             type="button"
             onClick={onOpenSettings}
-            className="shrink-0 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
+            className="shrink-0 rounded-full bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-700"
           >
             前往设置
           </button>
@@ -411,13 +411,13 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         {messages.length === 0 && !isStreaming && (
           <div className="space-y-3 py-2">
             <div className="text-center">
-              <div className="mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-2xl bg-brand-50 text-brand-600 dark:bg-brand-500/15 dark:text-brand-300">
+              <div className="vs-emblem-badge mx-auto mb-2 flex h-10 w-10 items-center justify-center rounded-2xl text-white">
                 <MessageSquare className="h-5 w-5" />
               </div>
               <p className="text-[13.5px] font-semibold text-slate-800 dark:text-slate-100">
                 AI 视频对话与总结助手
               </p>
-              <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+              <p className="mt-0.5 text-[11.5px] text-slate-600 dark:text-slate-400">
                 暂停视频自动截帧 · 实时感知观看进度 · 支持语音提问
               </p>
             </div>
@@ -430,17 +430,17 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   type="button"
                   disabled={sttRunning}
                   onClick={() => onTriggerAction(action.id)}
-                  className="group flex flex-col items-start gap-1 rounded-xl border border-brand-200/90 bg-gradient-to-br from-brand-50/80 to-white p-2.5 text-left transition hover:border-brand-400 hover:shadow-sm disabled:opacity-50 dark:border-brand-500/30 dark:from-brand-500/15 dark:to-slate-900 dark:hover:border-brand-400"
+                  className="vs-liquid-card group flex flex-col items-start gap-1 rounded-2xl p-2.5 text-left transition hover:-translate-y-0.5 disabled:opacity-50"
                 >
-                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-brand-700 dark:text-brand-200">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
                     {action.id === 'summarize_video' ? (
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-brand-600 dark:text-brand-300" />
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300" />
                     ) : (
                       <ListTree className="h-3.5 w-3.5 shrink-0 text-brand-600 dark:text-brand-300" />
                     )}
                     <span>{action.label}</span>
                   </div>
-                  <span className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                  <span className="text-[11px] leading-snug text-slate-600 dark:text-slate-400">
                     {action.description}
                   </span>
                 </button>
@@ -452,7 +452,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               type="button"
               disabled={sttRunning}
               onClick={() => onTriggerAction('explain_recent')}
-              className="flex w-full items-center justify-between gap-2 rounded-xl border border-emerald-200/90 bg-gradient-to-r from-emerald-50/90 via-white to-teal-50/70 px-3 py-2 text-left transition hover:border-emerald-400 hover:shadow-sm disabled:opacity-50 dark:border-emerald-500/30 dark:from-emerald-500/15 dark:via-slate-900 dark:to-teal-500/10"
+              className="vs-liquid-card flex w-full items-center justify-between gap-2 rounded-2xl px-3 py-2.5 text-left transition hover:-translate-y-0.5 disabled:opacity-50"
             >
               <div className="flex min-w-0 items-center gap-2">
                 <History className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
@@ -461,13 +461,13 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     解释刚才这段
                     {playbackState.currentTime > 0 ? ` (${formattedCurrentTime})` : ''}
                   </div>
-                  <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                  <div className="truncate text-[11px] text-slate-600 dark:text-slate-400">
                     结合当前播放位置附近字幕{stagedFrame ? '与已截取画面' : ''}讲解，不剧透后续内容
                   </div>
                 </div>
               </div>
               {stagedFrame && (
-                <span className="shrink-0 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-200">
+                <span className="shrink-0 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/25 dark:text-emerald-200">
                   含画面
                 </span>
               )}
@@ -481,9 +481,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   type="button"
                   disabled={sttRunning}
                   onClick={() => submitCustom(chip)}
-                  className="flex w-full items-center gap-2 rounded-xl border border-slate-200/90 bg-white px-3 py-2 text-left text-[12px] text-slate-700 transition hover:border-brand-300 hover:bg-brand-50/40 disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:border-brand-500/40 dark:hover:bg-brand-500/10"
+                  className="vs-liquid-card-soft flex w-full items-center gap-2 rounded-2xl px-3 py-2 text-left text-[12px] text-slate-700 transition hover:bg-white/80 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-white/10"
                 >
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-brand-500" />
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-300" />
                   <span>{chip}</span>
                 </button>
               ))}
@@ -666,7 +666,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
             return (
               <div key={msg.id} className="flex justify-start" role="status" aria-live="polite">
-                <div className="w-full rounded-2xl rounded-bl-sm border border-brand-200/90 bg-gradient-to-br from-brand-50/90 via-white to-violet-50/80 p-3 shadow-sm dark:border-brand-500/30 dark:from-brand-950/40 dark:via-slate-900 dark:to-violet-950/30">
+                <div className="vs-liquid-card w-full rounded-2xl rounded-bl-sm p-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-brand-600 dark:text-brand-400" />
@@ -737,10 +737,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
             >
               <div
-                className={`max-w-[92%] rounded-2xl px-3 py-2 text-[13px] ${
+                className={`max-w-[92%] rounded-2xl px-3.5 py-2 text-[13px] ${
                   msg.role === 'user'
-                    ? 'rounded-br-sm bg-brand-600 text-white shadow-sm'
-                    : 'rounded-bl-sm border border-slate-200/80 bg-white text-slate-800 shadow-sm dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100'
+                    ? 'vs-user-bubble rounded-br-md text-white'
+                    : 'vs-liquid-card rounded-bl-md text-slate-800 dark:text-slate-100'
                 }`}
               >
                 {msg.role === 'user' ? (
@@ -781,13 +781,13 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
         {isStreaming && (
           <div className="flex justify-start">
-            <div className="max-w-[92%] rounded-2xl rounded-bl-sm border border-slate-200/80 bg-white px-3 py-2 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div className="vs-liquid-card max-w-[92%] rounded-2xl rounded-bl-md px-3.5 py-2">
               {streamingText ? (
                 <MarkdownWithTimestamps content={streamingText} onSeek={onSeek} />
               ) : (
-                <span className="text-[12.5px] text-slate-400">正在生成回答...</span>
+                <span className="text-[12.5px] text-slate-500 dark:text-slate-400">正在生成回答...</span>
               )}
-              <span className="mt-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-brand-500 align-middle" />
+              <span className="mt-0.5 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-emerald-500 align-middle" />
             </div>
           </div>
         )}
@@ -841,8 +841,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
         <div ref={bottomRef} />
       </div>
 
-      {/* Compact Quick-Action Pill Bar + Context/Attachments + Composer */}
-      <div className="shrink-0 border-t border-slate-200/80 bg-white px-2.5 pb-2.5 pt-2 dark:border-slate-800 dark:bg-slate-900">
+      {/* Compact Quick-Action Pill Bar + Context/Attachments + Composer (Liquid Glass) */}
+      <div className="vs-liquid-footer shrink-0 px-2.5 pb-2.5 pt-2">
         {/* Quick-action pills including 「解释刚才这段」 */}
         <div className="mb-1.5 flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {CHAT_QUICK_ACTIONS.map((action) => (
@@ -851,12 +851,12 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               type="button"
               disabled={isStreaming || sttRunning}
               onClick={() => onTriggerAction(action.id)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-brand-200/90 bg-brand-50/70 px-2.5 py-1 text-[11.5px] font-medium text-brand-700 transition hover:bg-brand-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-brand-500/30 dark:bg-brand-500/15 dark:text-brand-200 dark:hover:bg-brand-500/25"
+              className="vs-liquid-pill inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-slate-700 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-200"
             >
               {action.id === 'summarize_video' ? (
-                <Sparkles className="h-3 w-3" />
+                <Sparkles className="h-3 w-3 text-emerald-600 dark:text-emerald-300" />
               ) : (
-                <ListTree className="h-3 w-3" />
+                <ListTree className="h-3 w-3 text-brand-600 dark:text-brand-300" />
               )}
               <span>{action.label}</span>
             </button>
@@ -865,10 +865,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             type="button"
             disabled={isStreaming || sttRunning}
             onClick={() => onTriggerAction('explain_recent')}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-200/90 bg-emerald-50/80 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-200 dark:hover:bg-emerald-500/25"
+            className="vs-liquid-pill inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-emerald-800 disabled:cursor-not-allowed disabled:opacity-45 dark:text-emerald-200"
             title="询问当前播放进度附近的视频内容（附带已截取画面）"
           >
-            <History className="h-3 w-3" />
+            <History className="h-3 w-3 text-emerald-600 dark:text-emerald-300" />
             <span>解释刚才这段</span>
           </button>
         </div>
@@ -880,10 +880,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               <button
                 type="button"
                 onClick={onTogglePlaybackContext}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition ${
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition ${
                   includePlaybackContext
-                    ? 'border-brand-200 bg-brand-50/80 text-brand-700 hover:bg-brand-100 dark:border-brand-500/30 dark:bg-brand-500/15 dark:text-brand-200'
-                    : 'border-slate-200 bg-slate-100/80 text-slate-400 line-through hover:text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-500'
+                    ? 'vs-liquid-pill text-emerald-800 dark:text-emerald-200'
+                    : 'border-slate-300/50 bg-black/5 text-slate-400 line-through hover:text-slate-600 dark:border-white/10 dark:bg-white/5 dark:text-slate-500'
                 }`}
                 title={
                   includePlaybackContext
@@ -897,11 +897,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             )}
 
             {stagedFrame && (
-              <div className="flex max-w-full items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/90 p-1 pr-2 dark:border-slate-700 dark:bg-slate-800/80">
+              <div className="vs-liquid-card-soft flex max-w-full items-center gap-2 rounded-2xl p-1 pr-2">
                 <button
                   type="button"
                   onClick={() => setLightboxImage(stagedFrame)}
-                  className="group relative h-9 w-16 shrink-0 overflow-hidden rounded-lg bg-slate-900"
+                  className="group relative h-9 w-16 shrink-0 overflow-hidden rounded-xl bg-slate-900"
                   title="点击放大预览当前画面"
                 >
                   <img
@@ -914,20 +914,20 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   </span>
                 </button>
                 <div className="min-w-0 leading-tight">
-                  <div className="truncate text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                  <div className="truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">
                     当前画面{' '}
                     <span className="font-mono">
                       {formatTimestamp(stagedFrame.timestampSec ?? playbackState.currentTime)}
                     </span>
                   </div>
-                  <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
                     {stagedFrame.source === 'manual' ? '手动截帧 · 已固定' : '暂停自动截帧'}
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={onDismissStagedFrame}
-                  className="ml-0.5 rounded-md p-0.5 text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-700 dark:hover:text-slate-200"
+                  className="ml-0.5 rounded-full p-0.5 text-slate-400 transition hover:bg-black/10 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-slate-200"
                   title="移除画面附件"
                   aria-label="移除画面附件"
                 >
@@ -1004,8 +1004,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           </div>
         )}
 
-        {/* Chat Input Composer + Frame Snap + Voice Mic + Send */}
-        <div className="flex items-end gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 focus-within:border-brand-500 focus-within:bg-white dark:border-slate-700 dark:bg-slate-800/80 dark:focus-within:border-brand-400 dark:focus-within:bg-slate-900">
+        {/* Chat Input Composer + Frame Snap + Voice Mic + Send (Liquid Glass) */}
+        <div className="vs-liquid-input flex items-end gap-1.5 rounded-2xl px-3 py-1.5">
           <textarea
             ref={textareaRef}
             value={input}
@@ -1018,7 +1018,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             }}
             rows={2}
             placeholder="就这个视频提问… (Enter 发送，Shift+Enter 换行)"
-            className="max-h-28 flex-1 resize-none bg-transparent text-[13px] leading-relaxed text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100"
+            className="max-h-28 flex-1 resize-none bg-transparent text-[13px] leading-relaxed text-slate-800 outline-none placeholder:text-slate-500/75 dark:text-slate-100 dark:placeholder:text-slate-400"
           />
 
           <div className="mb-0.5 flex shrink-0 items-center gap-1">
@@ -1027,10 +1027,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               type="button"
               disabled={capturingFrame || !playbackState.hasVideo}
               onClick={onManualCaptureFrame}
-              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`flex h-8 w-8 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 stagedFrame?.source === 'manual'
-                  ? 'border-brand-300 bg-brand-50 text-brand-600 dark:border-brand-500/40 dark:bg-brand-500/20 dark:text-brand-300'
-                  : 'border-transparent text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100'
+                  ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-500/20 dark:text-emerald-200'
+                  : 'border-transparent text-slate-500 hover:bg-black/5 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100'
               }`}
               title="截取当前视频画面（附带给多模态模型）"
               aria-label="截取当前视频画面"
@@ -1053,10 +1053,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   void startVoiceRecording();
                 }
               }}
-              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              className={`flex h-8 w-8 items-center justify-center rounded-full border transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 isVoiceRecording
                   ? 'border-rose-400 bg-rose-500 text-white shadow-sm hover:bg-rose-600'
-                  : 'border-transparent text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100'
+                  : 'border-transparent text-slate-500 hover:bg-black/5 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100'
               }`}
               title={
                 isVoiceRecording
@@ -1077,7 +1077,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               <button
                 type="button"
                 onClick={onStopLlm}
-                className="flex h-8 w-8 items-center justify-center rounded-lg bg-rose-500 text-white transition hover:bg-rose-600"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-rose-500 text-white shadow-sm transition hover:bg-rose-600"
                 title="停止生成"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
@@ -1087,7 +1087,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 type="button"
                 onClick={() => submitCustom()}
                 disabled={!input.trim() || sttRunning}
-                className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-600 text-white transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-40"
+                className="vs-user-bubble flex h-8 w-8 items-center justify-center rounded-full text-white transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-40"
                 title="发送"
               >
                 <Send className="h-3.5 w-3.5" />

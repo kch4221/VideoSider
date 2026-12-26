@@ -119,8 +119,8 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
         />
       )}
 
-      {/* Toolbar */}
-      <div className="shrink-0 space-y-2 border-b border-slate-200/80 bg-white px-3 py-2.5 dark:border-slate-800 dark:bg-slate-900/70">
+      {/* Toolbar (Liquid Glass) */}
+      <div className="vs-liquid-strip shrink-0 space-y-2 px-3 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex items-center gap-1.5">
             {transcript ? (
@@ -195,21 +195,21 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
 
         {/* Search & STT action */}
         <div className="flex items-center gap-1.5">
-          <div className="relative flex-1">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+          <div className="vs-liquid-input relative flex-1 rounded-full">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索字幕关键词或时间..."
-              className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-2.5 text-[12px] text-slate-800 outline-none placeholder:text-slate-400 focus:border-brand-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+              className="w-full rounded-full bg-transparent py-1.5 pl-8 pr-3 text-[12px] text-slate-800 outline-none placeholder:text-slate-500/70 dark:text-slate-100"
             />
           </div>
           <button
             type="button"
             onClick={() => onRunStt(Boolean(transcript))}
             disabled={sttRunning}
-            className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-brand-600 dark:hover:bg-brand-500"
+            className="vs-user-bubble inline-flex shrink-0 items-center gap-1 rounded-full px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:brightness-105 disabled:cursor-not-allowed disabled:opacity-50"
             title="调用本地 mlx-whisper 或云端 STT 重新识别音频"
           >
             {sttRunning ? (
@@ -270,10 +270,10 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
                   ref={isActive ? activeItemRef : undefined}
                   type="button"
                   onClick={() => onSeek(seg.start)}
-                  className={`group flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition ${
+                  className={`group flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition ${
                     isActive
-                      ? 'bg-brand-50 ring-1 ring-inset ring-brand-200 dark:bg-brand-500/15 dark:ring-brand-500/30'
-                      : 'hover:bg-white dark:hover:bg-slate-900'
+                      ? 'vs-liquid-card'
+                      : 'hover:bg-white/60 dark:hover:bg-white/10'
                   }`}
                 >
                   <span

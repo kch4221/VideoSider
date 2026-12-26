@@ -1,17 +1,35 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   FileText,
   GripHorizontal,
   MessageSquare,
   Minus,
   Moon,
+  Palette,
+  PanelRight,
   RefreshCw,
   Settings,
   Sparkles,
   Sun,
 } from 'lucide-react';
-import { clampCardGeometry, getDefaultCardGeometry } from '../shared/floatingCard';
+import {
+  BILIBILI_THEME_PRESETS,
+  BILIBILI_THEME_STORAGE_KEY,
+  getBilibiliPresetMeta,
+  GLASS_STRENGTH_OPTIONS,
+  normalizeBilibiliThemeSettings,
+  type BilibiliThemeSettings,
+} from '../shared/bilibiliTheme';
+import {
+  clampCardGeometry,
+  clampDockLauncherTop,
+  getDefaultCardGeometry,
+  getDefaultDockLauncherTop,
+  getSiderDockedGeometry,
+  isCardDockedAtSiderPosition,
+} from '../shared/floatingCard';
 import {
   buildUnifiedChatMessages,
   createPendingChatAction,
@@ -22,9 +40,11 @@ import {
   clearCardGeometry,
   DEFAULT_SETTINGS,
   loadCardGeometry,
+  loadDockLauncherTop,
   loadSettings,
   loadVideoCache,
   saveCardGeometry,
+  saveDockLauncherTop,
   saveSettings,
   saveVideoCache,
 } from '../shared/storage';
@@ -67,7 +87,7 @@ import {
 } from './api';
 import { ChatTab } from './components/ChatTab';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { FloatingCardShell } from './components/FloatingCardShell';
+import { FloatingCardShell, type OverlaySurfaceTone } from './components/FloatingCardShell';
 import { SettingsView } from './components/SettingsView';
 import { TranscriptTab } from './components/TranscriptTab';
 import {
@@ -150,14 +170,22 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const [isDark, setIsDark] = useState(false);
 
   const [cardOpen, setCardOpen] = useState(false);
+  const [viewport, setViewport] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
   const [geometry, setGeometry] = useState<FloatingCardGeometry>(() =>
     getDefaultCardGeometry({ width: window.innerWidth, height: window.innerHeight })
+  );
+  const [dockLauncherTop, setDockLauncherTop] = useState<number>(() =>
+    getDefaultDockLauncherTop(window.innerHeight)
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [showSettings, setShowSettings] = useState(false);
   const [showModelMenu, setShowModelMenu] = useState(false);
+  const [showThemeMenu, setShowThemeMenu] = useState(false);
   const [activeTab, setActiveTab] = useState<MainTab>('chat');
 
   const [video, setVideo] = useState<VideoInfo | null>(() => extractVideoInfoFromDom());
@@ -261,12 +289,22 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     return () => mq.removeEventListener('change', compute);
   }, [settings.theme]);
 
-  // Load settings, card geometry, and quiet Magpie model auto-discovery
+  // Track live viewport size for Sider right-edge dock detection
+  useEffect(() => {
+    const onResize = () => {
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Load settings, card geometry, dock launcher top, and quiet Magpie model auto-discovery
   useEffect(() => {
     void (async () => {
-      const [loadedSettings, savedGeom] = await Promise.all([
+      const [loadedSettings, savedGeom, savedDockTop] = await Promise.all([
         loadSettings(),
         loadCardGeometry(),
+        loadDockLauncherTop(),
       ]);
       if (!mountedRef.current) return;
 
@@ -280,6 +318,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             height: window.innerHeight,
           })
         );
+      }
+      if (savedDockTop !== null) {
+        setDockLauncherTop(clampDockLauncherTop(savedDockTop, window.innerHeight));
       }
 
       const active = loadedSettings.providers.find(
@@ -315,6 +356,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         void loadSettings().then((next) => {
           if (mountedRef.current) setSettings(next);
         });
+      } else if (changes[BILIBILI_THEME_STORAGE_KEY]?.newValue) {
+        const nextTheme = normalizeBilibiliThemeSettings(
+          changes[BILIBILI_THEME_STORAGE_KEY].newValue
+        );
+        setSettings((prev) => ({ ...prev, bilibiliTheme: nextTheme }));
       }
     };
     chrome.storage.onChanged.addListener(onStorageChange);
@@ -1246,6 +1292,22 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     await saveSettings(next);
   };
 
+  const handleUpdateBilibiliTheme = useCallback(
+    async (patch: Partial<BilibiliThemeSettings>) => {
+      const nextTheme: BilibiliThemeSettings = normalizeBilibiliThemeSettings({
+        ...settings.bilibiliTheme,
+        ...patch,
+      });
+      const nextSettings: AppSettings = {
+        ...settings,
+        bilibiliTheme: nextTheme,
+      };
+      setSettings(nextSettings);
+      await saveSettings(nextSettings);
+    },
+    [settings]
+  );
+
   const handleSwitchSttEngine = async (engine: SttEngine) => {
     const next: AppSettings = {
       ...settings,
@@ -1282,6 +1344,23 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     []
   );
 
+  const handleDockLauncherTopChange = useCallback((top: number, persist: boolean) => {
+    setDockLauncherTop(top);
+    if (persist) {
+      void saveDockLauncherTop(top);
+    }
+  }, []);
+
+  const handleSnapBackToSider = useCallback(async () => {
+    const docked = getSiderDockedGeometry({
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    setGeometry(docked);
+    await saveCardGeometry(docked);
+    showToast('已归位右侧 Sider 停靠位置');
+  }, [showToast]);
+
   const handleResetCardGeometry = useCallback(async () => {
     await clearCardGeometry();
     const def = getDefaultCardGeometry({
@@ -1289,8 +1368,26 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       height: window.innerHeight,
     });
     setGeometry(def);
-    showToast('已重置悬浮卡片位置与大小');
+    showToast('已恢复右侧默认位置与大小');
   }, [showToast]);
+
+  const isBilibiliPage =
+    video?.platform === 'bilibili' ||
+    (typeof window !== 'undefined' && window.location.hostname.endsWith('bilibili.com'));
+
+  const activeBiliPresetMeta = getBilibiliPresetMeta(settings.bilibiliTheme.preset);
+
+  const surfaceTone: OverlaySurfaceTone = useMemo(() => {
+    if (!isBilibiliPage || !settings.bilibiliTheme.enabled) {
+      return 'neutral';
+    }
+    return activeBiliPresetMeta.tone === 'cream' ? 'eyecare-cream' : 'eyecare-green';
+  }, [isBilibiliPage, settings.bilibiliTheme.enabled, activeBiliPresetMeta.tone]);
+
+  const isDockedAtSider = useMemo(
+    () => isCardDockedAtSiderPosition(geometry, viewport),
+    [geometry, viewport]
+  );
 
   const handleRefreshVideoMetadata = useCallback(async () => {
     const domFallback = extractVideoInfoFromDom();
@@ -1319,37 +1416,81 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   }, [sttRunning, sttJob, llmRunning]);
 
   const headerBar = (
-    <header className="relative flex items-center justify-between border-b border-slate-200/80 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+    <header className="vs-liquid-header relative flex items-center justify-between px-3 py-2.5">
       <div className="flex min-w-0 items-center gap-1.5">
-        <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-brand-600 to-violet-600 text-white shadow-sm">
+        <div className="vs-emblem-badge flex h-6 w-6 shrink-0 items-center justify-center rounded-xl text-white">
           <Sparkles className="h-3.5 w-3.5" />
         </div>
         <span className="truncate text-[13.5px] font-bold tracking-tight text-slate-900 dark:text-white">
           VideoSider
         </span>
         <GripHorizontal
-          className="ml-0.5 h-3.5 w-3.5 shrink-0 text-slate-300 dark:text-slate-600"
+          className="ml-0.5 h-3.5 w-3.5 shrink-0 text-slate-400/70 dark:text-slate-500"
           aria-hidden="true"
         />
       </div>
 
       <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
-        {/* Quick Model Switcher */}
+        {/* One-click Snap Back to Sider Right-Edge Position whenever dragged/resized away */}
+        {!isDockedAtSider && (
+          <button
+            type="button"
+            onClick={() => void handleSnapBackToSider()}
+            className="vs-liquid-pill inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+            title="一键归位右侧 Sider 停靠位置"
+          >
+            <PanelRight className="h-3 w-3 shrink-0" />
+            <span>归位右侧</span>
+          </button>
+        )}
+
+        {/* Quick Model Switcher Pill */}
         <button
           type="button"
-          onClick={() => setShowModelMenu((v) => !v)}
-          className="inline-flex max-w-[136px] items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          onClick={() => {
+            setShowThemeMenu(false);
+            setShowModelMenu((v) => !v);
+          }}
+          className="vs-liquid-pill inline-flex max-w-[118px] items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200"
           title={`${activeProvider.name}: ${activeProvider.model || '未选择模型'}`}
         >
           <span className="truncate">{activeProvider.model || activeProvider.name}</span>
           <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
         </button>
 
+        {/* Bilibili Quick Eye-Care & Liquid Glass Swatch Button */}
+        {isBilibiliPage && (
+          <button
+            type="button"
+            onClick={() => {
+              setShowModelMenu(false);
+              setShowThemeMenu((v) => !v);
+            }}
+            className={`relative flex h-7 w-7 items-center justify-center rounded-full border transition ${
+              showThemeMenu || settings.bilibiliTheme.enabled
+                ? 'vs-liquid-pill text-emerald-700 dark:text-emerald-300'
+                : 'border-transparent text-slate-500 hover:bg-white/50 dark:text-slate-400 dark:hover:bg-white/10'
+            }`}
+            title={`B站护眼液态玻璃主题：${
+              settings.bilibiliTheme.enabled ? activeBiliPresetMeta.label : '已关闭'
+            }`}
+            aria-label="B站护眼与液态玻璃主题快捷切换"
+          >
+            <Palette className="h-3.5 w-3.5" />
+            {settings.bilibiliTheme.enabled && (
+              <span
+                className="absolute bottom-1 right-1 h-1.5 w-1.5 rounded-full ring-1 ring-white dark:ring-slate-900"
+                style={{ backgroundColor: activeBiliPresetMeta.swatchColors[2] }}
+              />
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => void toggleTheme()}
-          className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-          title="切换浅色/深色主题"
+          className="rounded-full p-1.5 text-slate-600 transition hover:bg-white/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
+          title="切换浅色/深色玻璃外观"
         >
           {isDark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
         </button>
@@ -1358,14 +1499,15 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           type="button"
           onClick={() => {
             setShowModelMenu(false);
+            setShowThemeMenu(false);
             setShowSettings((v) => !v);
           }}
-          className={`rounded-lg p-1.5 transition ${
+          className={`rounded-full p-1.5 transition ${
             showSettings
-              ? 'bg-brand-50 text-brand-600 dark:bg-brand-500/20 dark:text-brand-300'
-              : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              ? 'vs-liquid-pill text-brand-700 dark:text-brand-300'
+              : 'text-slate-600 hover:bg-white/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white'
           }`}
-          title="设置 (大模型 / STT)"
+          title="设置 (大模型 / STT / B站护眼主题)"
         >
           <Settings className="h-3.5 w-3.5" />
         </button>
@@ -1374,23 +1516,24 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           type="button"
           onClick={() => {
             setShowModelMenu(false);
+            setShowThemeMenu(false);
             setCardOpen(false);
           }}
-          className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-          title="收起为悬浮按钮（后台任务不会中断）"
+          className="rounded-full p-1.5 text-slate-600 transition hover:bg-white/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
+          title="收起至右侧停靠栏（后台任务不会中断）"
           aria-label="收起悬浮卡片"
         >
           <Minus className="h-3.5 w-3.5" />
         </button>
       </div>
 
-      {/* Quick Model Switcher Popover */}
+      {/* Quick Model Switcher Popover (Liquid Glass) */}
       {showModelMenu && (
         <div
           data-no-drag="true"
-          className="absolute right-3 top-11 z-30 w-64 rounded-xl border border-slate-200 bg-white p-2 shadow-xl dark:border-slate-700 dark:bg-slate-900"
+          className="vs-liquid-popover absolute right-3 top-12 z-30 w-64 rounded-2xl p-2"
         >
-          <div className="mb-1.5 px-1.5 text-[11px] font-semibold text-slate-400">
+          <div className="mb-1.5 px-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
             切换模型提供商
           </div>
           <div className="vs-scroll max-h-60 space-y-1 overflow-y-auto">
@@ -1401,10 +1544,10 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   key={p.id}
                   type="button"
                   onClick={() => void handleQuickSwitchProvider(p.id)}
-                  className={`flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition ${
+                  className={`flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[12px] transition ${
                     isSelected
-                      ? 'bg-brand-50 font-medium text-brand-700 dark:bg-brand-500/20 dark:text-brand-200'
-                      : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800'
+                      ? 'bg-brand-500/15 font-semibold text-brand-700 dark:bg-brand-400/20 dark:text-brand-200'
+                      : 'text-slate-700 hover:bg-black/5 dark:text-slate-200 dark:hover:bg-white/10'
                   }`}
                 >
                   <span className="truncate">{p.name}</span>
@@ -1421,10 +1564,111 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
               setShowModelMenu(false);
               setShowSettings(true);
             }}
-            className="mt-1.5 w-full rounded-lg border-t border-slate-100 pt-1.5 text-center text-[11.5px] font-medium text-brand-600 hover:underline dark:border-slate-800 dark:text-brand-400"
+            className="mt-1.5 w-full border-t border-slate-200/60 pt-1.5 text-center text-[11.5px] font-medium text-brand-600 hover:underline dark:border-white/10 dark:text-brand-300"
           >
             管理所有模型与 Magpie 网关 →
           </button>
+        </div>
+      )}
+
+      {/* Bilibili Quick Eye-Care & Liquid Glass Theme Popover */}
+      {showThemeMenu && isBilibiliPage && (
+        <div
+          data-no-drag="true"
+          className="vs-liquid-popover absolute right-3 top-12 z-30 w-72 rounded-2xl p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <div className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                B站护眼与液态玻璃
+              </div>
+              <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                实时生效，无需刷新页面
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.bilibiliTheme.enabled}
+              onClick={() =>
+                void handleUpdateBilibiliTheme({
+                  enabled: !settings.bilibiliTheme.enabled,
+                })
+              }
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                settings.bilibiliTheme.enabled
+                  ? 'bg-emerald-600'
+                  : 'bg-slate-300 dark:bg-slate-600'
+              }`}
+              title={settings.bilibiliTheme.enabled ? '关闭B站护眼主题' : '开启B站护眼主题'}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                  settings.bilibiliTheme.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+            {BILIBILI_THEME_PRESETS.map((preset) => {
+              const selected = settings.bilibiliTheme.preset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() =>
+                    void handleUpdateBilibiliTheme({ enabled: true, preset: preset.id })
+                  }
+                  className={`flex items-center gap-2 rounded-xl border p-2 text-left transition ${
+                    selected && settings.bilibiliTheme.enabled
+                      ? 'border-emerald-500/70 bg-emerald-500/10 text-slate-900 dark:text-white'
+                      : 'border-slate-200/70 bg-white/55 text-slate-700 hover:bg-white/85 dark:border-white/10 dark:bg-white/5 dark:text-slate-200 dark:hover:bg-white/10'
+                  }`}
+                >
+                  <span
+                    className="h-6 w-6 shrink-0 rounded-lg border border-white/80 shadow-inner"
+                    style={{
+                      background: `linear-gradient(135deg, ${preset.swatchColors[0]} 0%, ${preset.swatchColors[1]} 55%, ${preset.swatchColors[2]} 100%)`,
+                    }}
+                  />
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium">
+                    {preset.shortLabel}
+                  </span>
+                  {selected && settings.bilibiliTheme.enabled && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-2.5">
+            <div className="mb-1 text-[10.5px] font-medium text-slate-500 dark:text-slate-400">
+              液态玻璃通透度
+            </div>
+            <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-xl p-0.5">
+              {GLASS_STRENGTH_OPTIONS.map((opt) => {
+                const active = settings.bilibiliTheme.glassStrength === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      void handleUpdateBilibiliTheme({ enabled: true, glassStrength: opt.id })
+                    }
+                    className={`rounded-lg py-1 text-[11px] font-medium transition ${
+                      active
+                        ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
     </header>
@@ -1435,17 +1679,21 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       <FloatingCardShell
         open={cardOpen}
         isDark={isDark}
+        surfaceTone={surfaceTone}
         geometry={geometry}
+        dockLauncherTop={dockLauncherTop}
         toastMessage={toastMessage}
         backgroundActivityLabel={backgroundActivityLabel}
         onOpen={() => setCardOpen(true)}
         onGeometryChange={handleGeometryChange}
+        onDockLauncherTopChange={handleDockLauncherTopChange}
         header={headerBar}
       >
         {showSettings ? (
           <SettingsView
             settings={settings}
             onSave={handleSaveSettings}
+            onUpdateBilibiliTheme={handleUpdateBilibiliTheme}
             onClearExtensionCache={async () => {
               await clearAllVideoCache();
               setChatHistory([]);
@@ -1458,28 +1706,28 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           />
         ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {/* Compact Video Context Strip */}
+            {/* Compact Video Context Strip (Liquid Glass) */}
             {video && (
-              <div className="shrink-0 border-b border-slate-200/80 bg-white/90 px-3 py-1.5 dark:border-slate-800 dark:bg-slate-900/50">
+              <div className="vs-liquid-strip shrink-0 px-3 py-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide ${
+                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wide ${
                           video.platform === 'youtube'
-                            ? 'bg-red-100 text-red-700 dark:bg-red-500/20 dark:text-red-300'
-                            : 'bg-pink-100 text-pink-700 dark:bg-pink-500/20 dark:text-pink-300'
+                            ? 'bg-red-500/15 text-red-700 dark:bg-red-500/25 dark:text-red-300'
+                            : 'bg-pink-500/15 text-pink-700 dark:bg-pink-500/25 dark:text-pink-300'
                         }`}
                       >
                         {video.platform === 'youtube' ? 'YouTube' : 'Bilibili'}
                       </span>
                       {video.page && video.page > 1 && (
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                        <span className="rounded-full bg-black/5 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
                           P{video.page}
                         </span>
                       )}
                       {video.author && (
-                        <span className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        <span className="truncate text-[11px] text-slate-600 dark:text-slate-400">
                           {video.author}
                         </span>
                       )}
@@ -1494,7 +1742,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleRefreshVideoMetadata()}
-                    className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                    className="shrink-0 rounded-full p-1 text-slate-500 transition hover:bg-white/60 hover:text-slate-800 dark:hover:bg-white/10 dark:hover:text-slate-100"
                     title="刷新当前视频信息"
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
@@ -1503,36 +1751,38 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
               </div>
             )}
 
-            {/* Ultra-clean 2-Tab Navigation: AI 对话 (Default) | 字幕 */}
-            <nav className="grid shrink-0 grid-cols-2 border-b border-slate-200/80 bg-white px-2 dark:border-slate-800 dark:bg-slate-900">
-              {(
-                [
-                  ['chat', 'AI 对话', MessageSquare],
-                  ['transcript', '字幕', FileText],
-                ] as const
-              ).map(([id, label, Icon]) => {
-                const active = activeTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setActiveTab(id)}
-                    className={`flex items-center justify-center gap-1.5 border-b-2 py-2 text-[12.5px] font-medium transition ${
-                      active
-                        ? 'border-brand-600 text-brand-600 dark:border-brand-400 dark:text-brand-300'
-                        : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    <span>{label}</span>
-                    {id === 'transcript' && transcript && transcript.segments.length > 0 && (
-                      <span className="rounded-full bg-slate-100 px-1.5 py-0.2 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                        {transcript.segments.length}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+            {/* Apple Liquid Glass Segmented Tab Navigation: AI 对话 (Default) | 字幕 */}
+            <nav className="vs-liquid-strip shrink-0 px-3 py-1.5">
+              <div className="vs-liquid-segmented grid grid-cols-2 gap-1 rounded-full p-0.5">
+                {(
+                  [
+                    ['chat', 'AI 对话', MessageSquare],
+                    ['transcript', '字幕', FileText],
+                  ] as const
+                ).map(([id, label, Icon]) => {
+                  const active = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setActiveTab(id)}
+                      className={`flex items-center justify-center gap-1.5 rounded-full py-1.5 text-[12px] font-semibold transition ${
+                        active
+                          ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{label}</span>
+                      {id === 'transcript' && transcript && transcript.segments.length > 0 && (
+                        <span className="rounded-full bg-black/5 px-1.5 py-0.2 text-[10px] font-medium text-slate-600 dark:bg-white/10 dark:text-slate-300">
+                          {transcript.segments.length}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </nav>
 
             {/* Main View */}

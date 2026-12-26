@@ -1,10 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
   clampCardGeometry,
+  clampDockLauncherTop,
   computeDraggedPosition,
   computeResizedGeometry,
+  DEFAULT_CARD_WIDTH,
+  DOCK_LAUNCHER_EDGE_PADDING,
+  DOCK_LAUNCHER_HEIGHT,
   getDefaultCardGeometry,
+  getSiderDockedGeometry,
+  isCardDockedAtSiderPosition,
   isSupportedVideoUrl,
+  SIDER_DOCK_BOTTOM_GAP,
+  SIDER_DOCK_RIGHT_GAP,
+  SIDER_DOCK_TOP_GAP,
   VIEWPORT_EDGE_MARGIN,
 } from '../floatingCard';
 
@@ -32,15 +41,44 @@ describe('Video-only Route Gating (never mounts on non-video pages)', () => {
   });
 });
 
-describe('Floating Card Geometry Clamping & Dragging', () => {
-  it('places default card cleanly inside viewport bounds', () => {
+describe('Sider-Style Right-Edge Docked Geometry, Clamping & Dragging', () => {
+  it('places default card cleanly in Sider right-edge docked position (right:16, top:68, bottom:16)', () => {
     const viewport = { width: 1440, height: 900 };
     const def = getDefaultCardGeometry(viewport);
 
+    expect(def.width).toBe(DEFAULT_CARD_WIDTH);
+    expect(def.x).toBe(viewport.width - DEFAULT_CARD_WIDTH - SIDER_DOCK_RIGHT_GAP);
+    expect(def.y).toBe(SIDER_DOCK_TOP_GAP);
+    expect(def.height).toBe(viewport.height - SIDER_DOCK_TOP_GAP - SIDER_DOCK_BOTTOM_GAP);
     expect(def.x).toBeGreaterThanOrEqual(VIEWPORT_EDGE_MARGIN);
-    expect(def.y).toBeGreaterThanOrEqual(VIEWPORT_EDGE_MARGIN);
-    expect(def.x + def.width).toBeLessThanOrEqual(viewport.width - VIEWPORT_EDGE_MARGIN);
-    expect(def.y + def.height).toBeLessThanOrEqual(viewport.height - VIEWPORT_EDGE_MARGIN);
+    expect(def.x + def.width).toBe(viewport.width - SIDER_DOCK_RIGHT_GAP);
+    expect(def.y + def.height).toBe(viewport.height - SIDER_DOCK_BOTTOM_GAP);
+    expect(isCardDockedAtSiderPosition(def, viewport)).toBe(true);
+  });
+
+  it('detects when card is dragged away from Sider dock and snaps cleanly back', () => {
+    const viewport = { width: 1440, height: 900 };
+    const docked = getDefaultCardGeometry(viewport);
+    expect(isCardDockedAtSiderPosition(docked, viewport)).toBe(true);
+
+    // Dragged left into center of viewport -> no longer docked
+    const moved = computeDraggedPosition(docked, -260, 10, docked, viewport);
+    expect(isCardDockedAtSiderPosition(moved, viewport)).toBe(false);
+
+    // Snap back via getSiderDockedGeometry -> docked again
+    const snapped = getSiderDockedGeometry(viewport);
+    expect(isCardDockedAtSiderPosition(snapped, viewport)).toBe(true);
+    expect(snapped.x + snapped.width).toBe(viewport.width - SIDER_DOCK_RIGHT_GAP);
+    expect(snapped.y).toBe(SIDER_DOCK_TOP_GAP);
+  });
+
+  it('clamps right-edge dock launcher vertical drag cleanly inside viewport bounds', () => {
+    const vh = 900;
+    expect(clampDockLauncherTop(-500, vh)).toBe(DOCK_LAUNCHER_EDGE_PADDING);
+    expect(clampDockLauncherTop(5000, vh)).toBe(
+      vh - DOCK_LAUNCHER_HEIGHT - DOCK_LAUNCHER_EDGE_PADDING
+    );
+    expect(clampDockLauncherTop(360, vh)).toBe(360);
   });
 
   it('clamps dragged card positions so it can never be lost off-screen', () => {

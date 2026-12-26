@@ -1,18 +1,26 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
   Cpu,
   Eye,
   EyeOff,
   Loader2,
+  Palette,
   Plus,
   RefreshCw,
   RotateCcw,
   Server,
+  Sparkles,
   Trash2,
   XCircle,
 } from 'lucide-react';
+import {
+  BILIBILI_THEME_PRESETS,
+  GLASS_STRENGTH_OPTIONS,
+  type BilibiliThemeSettings,
+} from '../../shared/bilibiliTheme';
 import type {
   AppSettings,
   CompanionHealthResponse,
@@ -25,6 +33,7 @@ import { checkCompanionHealth, clearCompanionCache, testLlmProvider } from '../a
 interface SettingsViewProps {
   settings: AppSettings;
   onSave: (next: AppSettings) => Promise<void>;
+  onUpdateBilibiliTheme: (patch: Partial<BilibiliThemeSettings>) => Promise<void>;
   onClearExtensionCache: () => Promise<void>;
   onResetCardGeometry: () => Promise<void>;
   onBack: () => void;
@@ -73,6 +82,7 @@ const CLOUD_STT_PRESETS = [
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onSave,
+  onUpdateBilibiliTheme,
   onClearExtensionCache,
   onResetCardGeometry,
   onBack,
@@ -207,46 +217,59 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     m.toLowerCase().includes(modelFilter.trim().toLowerCase())
   );
 
+  const handleBiliThemePatch = (patch: Partial<BilibiliThemeSettings>) => {
+    const nextBili: BilibiliThemeSettings = {
+      ...draft.bilibiliTheme,
+      ...patch,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      bilibiliTheme: nextBili,
+    }));
+    // Apply immediately to live Bilibili page & VideoSider card without requiring page refresh
+    void onUpdateBilibiliTheme(patch);
+  };
+
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-slate-50 dark:bg-slate-950">
-      {/* Settings Header */}
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+    <div className="flex h-full flex-col overflow-hidden bg-transparent">
+      {/* Settings Header (Liquid Glass) */}
+      <div className="vs-liquid-strip flex shrink-0 items-center justify-between px-3 py-2">
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] font-medium text-slate-700 transition hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          className="vs-liquid-pill inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium text-slate-700 dark:text-slate-200"
         >
-          <ArrowLeft className="h-4 w-4" />
+          <ArrowLeft className="h-3.5 w-3.5" />
           <span>返回对话</span>
         </button>
 
         <button
           type="button"
           onClick={() => void handleSave()}
-          className="rounded-lg bg-brand-600 px-3 py-1.5 text-[12px] font-medium text-white shadow-sm transition hover:bg-brand-700"
+          className="vs-user-bubble rounded-full px-3.5 py-1.5 text-[12px] font-semibold text-white transition hover:brightness-105"
         >
           {savedFlash ? '已保存 ✓' : '保存设置'}
         </button>
       </div>
 
-      {/* Section Tabs */}
-      <div className="shrink-0 border-b border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
-        <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+      {/* Section Tabs (Apple Segmented Glass) */}
+      <div className="vs-liquid-strip shrink-0 px-3 py-2">
+        <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-full p-0.5">
           {(
             [
               ['llm', '大模型配置'],
               ['stt', '语音转文字'],
-              ['general', '通用设置'],
+              ['general', '主题与通用'],
             ] as Array<[Section, string]>
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setSection(id)}
-              className={`rounded-md py-1.5 text-[12px] font-medium transition ${
+              className={`rounded-full py-1.5 text-[12px] font-medium transition ${
                 section === id
-                  ? 'bg-white text-brand-700 shadow-sm dark:bg-slate-700 dark:text-white'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                  ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
               }`}
             >
               {label}
@@ -259,7 +282,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="vs-scroll flex-1 space-y-3 overflow-y-auto p-3">
         {section === 'llm' && (
           <>
-            <div className="rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+            <div className="vs-liquid-card rounded-2xl p-3">
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-[12px] font-semibold text-slate-700 dark:text-slate-200">
                   服务提供商配置
@@ -300,7 +323,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
               <div className="flex items-center justify-between">
                 <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] font-medium text-slate-700 dark:text-slate-200">
                   <input
@@ -490,7 +513,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         {section === 'stt' && (
           <>
-            <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+            <div className="vs-liquid-card space-y-2.5 rounded-2xl p-3">
               <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
                 <Server className="h-4 w-4 text-brand-500" />
                 <span>本地 STT Companion 服务</span>
@@ -559,7 +582,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               )}
             </div>
 
-            <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
               <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
                 <Cpu className="h-4 w-4 text-brand-500" />
                 <span>语音识别引擎</span>
@@ -781,44 +804,170 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         {section === 'general' && (
-          <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
-            <div>
-              <label className="mb-1 block text-[12px] font-medium text-slate-700 dark:text-slate-200">
-                外观主题
-              </label>
-              <select
-                value={draft.theme}
-                onChange={(e) =>
-                  updateDraft((prev) => ({ ...prev, theme: e.target.value as ThemeMode }))
-                }
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[12.5px] outline-none dark:border-slate-700 dark:bg-slate-800"
-              >
-                <option value="system">跟随系统</option>
-                <option value="light">浅色模式</option>
-                <option value="dark">深色模式</option>
-              </select>
+          <div className="space-y-3">
+            {/* Bilibili Eye-Care & Apple Liquid Glass Theme Controls */}
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <div className="vs-emblem-badge mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-white">
+                    <Palette className="h-3.5 w-3.5" />
+                  </div>
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                      B站护眼与液态玻璃主题
+                    </div>
+                    <div className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                      水彩卡通护眼壁纸 + Apple 液态玻璃卡片，播放器画面保持 100% 原始清晰
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draft.bilibiliTheme.enabled}
+                  onClick={() =>
+                    handleBiliThemePatch({ enabled: !draft.bilibiliTheme.enabled })
+                  }
+                  className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                    draft.bilibiliTheme.enabled
+                      ? 'bg-emerald-600'
+                      : 'bg-slate-300 dark:bg-slate-600'
+                  }`}
+                  title={draft.bilibiliTheme.enabled ? '关闭B站护眼主题' : '开启B站护眼主题'}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      draft.bilibiliTheme.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Preset Cards */}
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  壁纸与护眼配色预设（点击即刻生效）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {BILIBILI_THEME_PRESETS.map((preset) => {
+                    const selected =
+                      draft.bilibiliTheme.enabled &&
+                      draft.bilibiliTheme.preset === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() =>
+                          handleBiliThemePatch({ enabled: true, preset: preset.id })
+                        }
+                        className={`flex flex-col gap-1.5 rounded-xl border p-2 text-left transition ${
+                          selected
+                            ? 'border-emerald-500/80 bg-emerald-500/10 shadow-sm dark:border-emerald-400/70'
+                            : 'border-slate-200/70 bg-white/55 hover:bg-white/85 dark:border-white/10 dark:bg-white/5 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span
+                            className="h-5 w-10 rounded-lg border border-white/80 shadow-inner"
+                            style={{
+                              background: `linear-gradient(135deg, ${preset.swatchColors[0]} 0%, ${preset.swatchColors[1]} 55%, ${preset.swatchColors[2]} 100%)`,
+                            }}
+                          />
+                          {selected ? (
+                            <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-emerald-600 text-white">
+                              <Check className="h-2.5 w-2.5" />
+                            </span>
+                          ) : preset.isCartoon ? (
+                            <span className="inline-flex items-center gap-0.5 rounded-full bg-black/5 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-500 dark:bg-white/10 dark:text-slate-300">
+                              <Sparkles className="h-2.5 w-2.5" />
+                              插画
+                            </span>
+                          ) : null}
+                        </div>
+                        <div>
+                          <div className="text-[12px] font-semibold text-slate-800 dark:text-slate-100">
+                            {preset.label}
+                          </div>
+                          <div className="mt-0.5 text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                            {preset.description}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Glass Intensity Selector */}
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  液态玻璃强度
+                </div>
+                <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-xl p-0.5">
+                  {GLASS_STRENGTH_OPTIONS.map((opt) => {
+                    const active = draft.bilibiliTheme.glassStrength === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() =>
+                          handleBiliThemePatch({ enabled: true, glassStrength: opt.id })
+                        }
+                        className={`rounded-lg py-1.5 text-[11.5px] font-medium transition ${
+                          active
+                            ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                        }`}
+                        title={opt.description}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
-            <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => void onResetCardGeometry()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[12px] font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                <span>重置悬浮卡片默认位置与大小</span>
-              </button>
-            </div>
+            {/* General Card Appearance, Geometry & Cache */}
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
+              <div>
+                <label className="mb-1 block text-[12px] font-medium text-slate-700 dark:text-slate-200">
+                  VideoSider 卡片浅色 / 深色模式
+                </label>
+                <select
+                  value={draft.theme}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({ ...prev, theme: e.target.value as ThemeMode }))
+                  }
+                  className="vs-liquid-input w-full rounded-xl px-2.5 py-1.5 text-[12.5px] outline-none"
+                >
+                  <option value="system">跟随系统</option>
+                  <option value="light">浅色液态玻璃</option>
+                  <option value="dark">深色烟熏玻璃</option>
+                </select>
+              </div>
 
-            <div className="border-t border-slate-100 pt-3 dark:border-slate-800">
-              <button
-                type="button"
-                onClick={() => void onClearExtensionCache()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[12px] font-medium text-rose-700 transition hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>清空本地已缓存的视频字幕与对话记录</span>
-              </button>
+              <div className="border-t border-slate-200/60 pt-3 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={() => void onResetCardGeometry()}
+                  className="vs-liquid-pill inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-medium text-slate-700 dark:text-slate-200"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>归位右侧默认位置与大小</span>
+                </button>
+              </div>
+
+              <div className="border-t border-slate-200/60 pt-3 dark:border-white/10">
+                <button
+                  type="button"
+                  onClick={() => void onClearExtensionCache()}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-rose-300/60 bg-rose-500/10 px-3 py-1.5 text-[12px] font-medium text-rose-700 transition hover:bg-rose-500/20 dark:border-rose-500/30 dark:text-rose-200"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>清空本地已缓存的视频字幕与对话记录</span>
+                </button>
+              </div>
             </div>
           </div>
         )}

@@ -150,6 +150,8 @@ export interface SttSettings {
   cloudModel: string;
 }
 
+import type { BilibiliThemeSettings } from './bilibiliTheme';
+
 export type ThemeMode = 'system' | 'light' | 'dark';
 
 export interface AppSettings {
@@ -157,6 +159,7 @@ export interface AppSettings {
   activeProviderId: string;
   providers: ProviderProfile[];
   stt: SttSettings;
+  bilibiliTheme: BilibiliThemeSettings;
 }
 
 export interface FloatingCardGeometry {

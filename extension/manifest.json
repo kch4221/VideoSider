@@ -40,12 +40,25 @@
   "content_scripts": [
     {
       "matches": [
+        "https://*.bilibili.com/*"
+      ],
+      "js": ["bilibili-theme.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
         "https://*.youtube.com/*",
         "https://youtu.be/*",
         "https://*.bilibili.com/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["wallpapers/*"],
+      "matches": ["https://*.bilibili.com/*"]
     }
   ]
 }

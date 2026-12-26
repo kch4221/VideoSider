@@ -4,24 +4,357 @@
 
 :host {
   all: initial;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   color-scheme: light dark;
 }
 
+/* ============================================================================
+   Apple Liquid Glass Design Tokens — Adaptive to YouTube & Bilibili Eye-Care
+   ============================================================================ */
 .vs-app-root {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
-    "Microsoft YaHei", sans-serif;
+  --vs-shell-bg: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(246, 248, 254, 0.68) 52%,
+    rgba(240, 244, 252, 0.74) 100%
+  );
+  --vs-header-bg: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.76) 0%,
+    rgba(250, 251, 255, 0.52) 100%
+  );
+  --vs-strip-bg: rgba(255, 255, 255, 0.46);
+  --vs-card-bg: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(248, 250, 255, 0.58) 100%
+  );
+  --vs-card-soft-bg: rgba(255, 255, 255, 0.52);
+  --vs-popover-bg: rgba(252, 253, 255, 0.92);
+  --vs-input-bg: rgba(255, 255, 255, 0.68);
+  --vs-input-focus-bg: rgba(255, 255, 255, 0.9);
+  --vs-segmented-bg: rgba(148, 163, 184, 0.16);
+  --vs-segmented-active-bg: rgba(255, 255, 255, 0.88);
+  --vs-border: rgba(255, 255, 255, 0.76);
+  --vs-border-subtle: rgba(148, 163, 184, 0.24);
+  --vs-specular-top: rgba(255, 255, 255, 0.94);
+  --vs-specular-bottom: rgba(148, 163, 184, 0.22);
+  --vs-shell-shadow:
+    0 24px 64px -18px rgba(15, 23, 42, 0.28),
+    0 8px 22px -10px rgba(15, 23, 42, 0.12),
+    0 0 0 1px rgba(15, 23, 42, 0.06);
+  --vs-card-shadow:
+    0 8px 24px -14px rgba(15, 23, 42, 0.14),
+    0 1px 3px rgba(15, 23, 42, 0.05);
+  --vs-dock-bg: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(242, 246, 255, 0.7) 100%
+  );
+  --vs-dock-shadow:
+    -8px 12px 32px -10px rgba(15, 23, 42, 0.26),
+    inset 1px 1px 0 rgba(255, 255, 255, 0.94),
+    inset 0 -1px 0 rgba(148, 163, 184, 0.2);
+  --vs-emblem-bg: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+  --vs-user-bubble-bg: linear-gradient(135deg, #4f46e5 0%, #6366f1 100%);
+  --vs-scroll-thumb: rgba(100, 116, 139, 0.34);
+
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   font-size: 14px;
   line-height: 1.5;
   text-align: left;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  color: #0f172a;
+  color: #18202c;
 }
 
+/* Eye-Care Sage Green Liquid Glass Tint (Bilibili green presets) */
+.vs-app-root[data-vs-surface="eyecare-green"] {
+  --vs-shell-bg: linear-gradient(
+    155deg,
+    rgba(250, 254, 250, 0.78) 0%,
+    rgba(239, 248, 241, 0.68) 54%,
+    rgba(232, 244, 235, 0.74) 100%
+  );
+  --vs-header-bg: linear-gradient(
+    180deg,
+    rgba(252, 255, 252, 0.76) 0%,
+    rgba(241, 249, 243, 0.5) 100%
+  );
+  --vs-strip-bg: rgba(246, 252, 247, 0.5);
+  --vs-card-bg: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(243, 250, 245, 0.6) 100%
+  );
+  --vs-card-soft-bg: rgba(245, 251, 246, 0.54);
+  --vs-popover-bg: rgba(249, 253, 250, 0.93);
+  --vs-input-bg: rgba(255, 255, 255, 0.68);
+  --vs-input-focus-bg: rgba(255, 255, 255, 0.92);
+  --vs-segmented-bg: rgba(62, 108, 78, 0.11);
+  --vs-segmented-active-bg: rgba(255, 255, 255, 0.9);
+  --vs-border: rgba(255, 255, 255, 0.78);
+  --vs-border-subtle: rgba(74, 118, 90, 0.2);
+  --vs-specular-bottom: rgba(82, 128, 98, 0.22);
+  --vs-shell-shadow:
+    0 24px 64px -18px rgba(24, 52, 36, 0.24),
+    0 8px 22px -10px rgba(24, 52, 36, 0.11),
+    0 0 0 1px rgba(48, 86, 62, 0.09);
+  --vs-dock-bg: linear-gradient(
+    145deg,
+    rgba(252, 255, 252, 0.86) 0%,
+    rgba(235, 246, 238, 0.72) 100%
+  );
+  --vs-dock-shadow:
+    -8px 12px 32px -10px rgba(24, 52, 36, 0.24),
+    inset 1px 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(82, 128, 98, 0.22);
+  --vs-emblem-bg: linear-gradient(135deg, #2f7d57 0%, #4b9c74 100%);
+  --vs-user-bubble-bg: linear-gradient(135deg, #2d7a55 0%, #3d9168 100%);
+  --vs-scroll-thumb: rgba(72, 114, 86, 0.34);
+  color: #1d2a22;
+}
+
+/* Eye-Care Warm Cream Liquid Glass Tint (Bilibili cream presets) */
+.vs-app-root[data-vs-surface="eyecare-cream"] {
+  --vs-shell-bg: linear-gradient(
+    155deg,
+    rgba(255, 253, 247, 0.8) 0%,
+    rgba(250, 245, 231, 0.7) 54%,
+    rgba(246, 239, 220, 0.76) 100%
+  );
+  --vs-header-bg: linear-gradient(
+    180deg,
+    rgba(255, 254, 249, 0.78) 0%,
+    rgba(250, 245, 232, 0.52) 100%
+  );
+  --vs-strip-bg: rgba(253, 250, 241, 0.52);
+  --vs-card-bg: linear-gradient(
+    145deg,
+    rgba(255, 254, 249, 0.8) 0%,
+    rgba(251, 246, 233, 0.62) 100%
+  );
+  --vs-card-soft-bg: rgba(252, 248, 237, 0.56);
+  --vs-popover-bg: rgba(254, 251, 243, 0.94);
+  --vs-input-bg: rgba(255, 254, 249, 0.7);
+  --vs-input-focus-bg: rgba(255, 254, 250, 0.94);
+  --vs-segmented-bg: rgba(132, 110, 70, 0.12);
+  --vs-segmented-active-bg: rgba(255, 254, 249, 0.92);
+  --vs-border: rgba(255, 252, 244, 0.82);
+  --vs-border-subtle: rgba(142, 122, 84, 0.22);
+  --vs-specular-bottom: rgba(154, 134, 94, 0.24);
+  --vs-shell-shadow:
+    0 24px 64px -18px rgba(72, 56, 28, 0.22),
+    0 8px 22px -10px rgba(72, 56, 28, 0.1),
+    0 0 0 1px rgba(120, 100, 62, 0.1);
+  --vs-dock-bg: linear-gradient(
+    145deg,
+    rgba(255, 254, 249, 0.88) 0%,
+    rgba(248, 241, 222, 0.74) 100%
+  );
+  --vs-dock-shadow:
+    -8px 12px 32px -10px rgba(72, 56, 28, 0.22),
+    inset 1px 1px 0 rgba(255, 255, 255, 0.95),
+    inset 0 -1px 0 rgba(154, 134, 94, 0.24);
+  --vs-emblem-bg: linear-gradient(135deg, #8c6d32 0%, #b38c42 100%);
+  --vs-user-bubble-bg: linear-gradient(135deg, #7f632c 0%, #9d7c3a 100%);
+  --vs-scroll-thumb: rgba(132, 114, 78, 0.36);
+  color: #2a261e;
+}
+
+/* Dark Mode Smoked Apple Liquid Glass */
 .vs-app-root.dark {
+  --vs-shell-bg: linear-gradient(
+    155deg,
+    rgba(20, 26, 38, 0.82) 0%,
+    rgba(13, 18, 28, 0.76) 55%,
+    rgba(16, 22, 34, 0.82) 100%
+  );
+  --vs-header-bg: linear-gradient(
+    180deg,
+    rgba(30, 38, 54, 0.62) 0%,
+    rgba(18, 24, 36, 0.42) 100%
+  );
+  --vs-strip-bg: rgba(24, 31, 46, 0.44);
+  --vs-card-bg: linear-gradient(
+    145deg,
+    rgba(32, 41, 58, 0.64) 0%,
+    rgba(20, 27, 40, 0.54) 100%
+  );
+  --vs-card-soft-bg: rgba(28, 36, 52, 0.48);
+  --vs-popover-bg: rgba(18, 24, 36, 0.94);
+  --vs-input-bg: rgba(15, 22, 34, 0.62);
+  --vs-input-focus-bg: rgba(18, 26, 40, 0.84);
+  --vs-segmented-bg: rgba(255, 255, 255, 0.07);
+  --vs-segmented-active-bg: rgba(255, 255, 255, 0.16);
+  --vs-border: rgba(255, 255, 255, 0.16);
+  --vs-border-subtle: rgba(255, 255, 255, 0.1);
+  --vs-specular-top: rgba(255, 255, 255, 0.22);
+  --vs-specular-bottom: rgba(0, 0, 0, 0.4);
+  --vs-shell-shadow:
+    0 28px 72px -18px rgba(0, 0, 0, 0.62),
+    0 10px 24px -10px rgba(0, 0, 0, 0.42),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+  --vs-card-shadow: 0 10px 26px -14px rgba(0, 0, 0, 0.45);
+  --vs-dock-bg: linear-gradient(
+    145deg,
+    rgba(28, 36, 52, 0.86) 0%,
+    rgba(16, 22, 34, 0.8) 100%
+  );
+  --vs-dock-shadow:
+    -10px 14px 34px -10px rgba(0, 0, 0, 0.56),
+    inset 1px 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
+  --vs-scroll-thumb: rgba(148, 163, 184, 0.32);
   color: #f1f5f9;
+}
+
+.vs-app-root.dark[data-vs-surface="eyecare-green"] {
+  --vs-shell-bg: linear-gradient(
+    155deg,
+    rgba(20, 32, 26, 0.84) 0%,
+    rgba(14, 24, 19, 0.78) 55%,
+    rgba(18, 29, 23, 0.84) 100%
+  );
+  --vs-dock-bg: linear-gradient(
+    145deg,
+    rgba(24, 38, 30, 0.88) 0%,
+    rgba(15, 26, 20, 0.82) 100%
+  );
+}
+
+.vs-app-root.dark[data-vs-surface="eyecare-cream"] {
+  --vs-shell-bg: linear-gradient(
+    155deg,
+    rgba(32, 28, 21, 0.84) 0%,
+    rgba(23, 20, 15, 0.78) 55%,
+    rgba(28, 24, 18, 0.84) 100%
+  );
+  --vs-dock-bg: linear-gradient(
+    145deg,
+    rgba(38, 33, 25, 0.88) 0%,
+    rgba(24, 21, 16, 0.82) 100%
+  );
+}
+
+/* ============================================================================
+   Reusable Apple Liquid Glass Component Primitives
+   ============================================================================ */
+.vs-liquid-shell {
+  background: var(--vs-shell-bg);
+  backdrop-filter: blur(28px) saturate(185%);
+  -webkit-backdrop-filter: blur(28px) saturate(185%);
+  border: 1px solid var(--vs-border);
+  border-radius: 22px;
+  box-shadow:
+    inset 0 1px 0 var(--vs-specular-top),
+    inset 0 -1px 0 var(--vs-specular-bottom),
+    var(--vs-shell-shadow);
+}
+
+.vs-liquid-dock {
+  background: var(--vs-dock-bg);
+  backdrop-filter: blur(26px) saturate(185%);
+  -webkit-backdrop-filter: blur(26px) saturate(185%);
+  border: 1px solid var(--vs-border);
+  border-right: none;
+  border-radius: 18px 0 0 18px;
+  box-shadow: var(--vs-dock-shadow);
+}
+
+.vs-liquid-header {
+  background: var(--vs-header-bg);
+  border-bottom: 1px solid var(--vs-border-subtle);
+  box-shadow: inset 0 1px 0 var(--vs-specular-top);
+}
+
+.vs-liquid-strip {
+  background: var(--vs-strip-bg);
+  border-bottom: 1px solid var(--vs-border-subtle);
+}
+
+.vs-liquid-footer {
+  background: var(--vs-header-bg);
+  border-top: 1px solid var(--vs-border-subtle);
+}
+
+.vs-liquid-card {
+  background: var(--vs-card-bg);
+  border: 1px solid var(--vs-border);
+  box-shadow:
+    inset 0 1px 0 var(--vs-specular-top),
+    var(--vs-card-shadow);
+}
+
+.vs-liquid-card-soft {
+  background: var(--vs-card-soft-bg);
+  border: 1px solid var(--vs-border-subtle);
+  box-shadow: inset 0 1px 0 var(--vs-specular-top);
+}
+
+.vs-liquid-popover {
+  background: var(--vs-popover-bg);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid var(--vs-border);
+  box-shadow:
+    inset 0 1px 0 var(--vs-specular-top),
+    0 20px 48px -16px rgba(15, 23, 42, 0.32);
+}
+
+.vs-liquid-input {
+  background: var(--vs-input-bg);
+  border: 1px solid var(--vs-border-subtle);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+  transition: background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.vs-liquid-input:focus-within {
+  background: var(--vs-input-focus-bg);
+  border-color: rgba(99, 102, 241, 0.55);
+  box-shadow:
+    0 0 0 3px rgba(99, 102, 241, 0.12),
+    inset 0 1px 0 var(--vs-specular-top);
+}
+
+.vs-liquid-segmented {
+  background: var(--vs-segmented-bg);
+  border: 1px solid var(--vs-border-subtle);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
+}
+
+.vs-liquid-segmented-active {
+  background: var(--vs-segmented-active-bg);
+  box-shadow:
+    inset 0 1px 0 var(--vs-specular-top),
+    0 2px 8px -3px rgba(15, 23, 42, 0.16);
+}
+
+.vs-liquid-pill {
+  background: var(--vs-card-soft-bg);
+  border: 1px solid var(--vs-border-subtle);
+  box-shadow: inset 0 1px 0 var(--vs-specular-top);
+  transition: transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.vs-liquid-pill:hover {
+  background: var(--vs-card-bg);
+}
+
+.vs-emblem-badge {
+  background: var(--vs-emblem-bg);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.42),
+    0 4px 12px -3px rgba(15, 23, 42, 0.25);
+}
+
+.vs-user-bubble {
+  background: var(--vs-user-bubble-bg);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 8px 20px -10px rgba(15, 23, 42, 0.32);
 }
 
 .vs-scroll {
@@ -38,12 +371,12 @@
 }
 
 .vs-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.38);
+  background: var(--vs-scroll-thumb);
   border-radius: 999px;
 }
 
 .vs-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.65);
+  background: rgba(100, 116, 139, 0.58);
 }
 
 @keyframes vs-progress-shimmer {

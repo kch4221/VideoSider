@@ -2,20 +2,26 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Loader2, Sparkles, X } from 'lucide-react';
 import {
   clampCardGeometry,
+  clampDockLauncherTop,
   computeDraggedPosition,
   computeResizedGeometry,
   type ResizeEdge,
 } from '../../shared/floatingCard';
 import type { FloatingCardGeometry } from '../../shared/types';
 
+export type OverlaySurfaceTone = 'neutral' | 'eyecare-green' | 'eyecare-cream';
+
 interface FloatingCardShellProps {
   open: boolean;
   isDark: boolean;
+  surfaceTone: OverlaySurfaceTone;
   geometry: FloatingCardGeometry;
+  dockLauncherTop: number;
   toastMessage: string | null;
   backgroundActivityLabel: string | null;
   onOpen: () => void;
   onGeometryChange: (next: FloatingCardGeometry, persist: boolean) => void;
+  onDockLauncherTopChange: (top: number, persist: boolean) => void;
   header: React.ReactNode;
   children: React.ReactNode;
 }
@@ -23,17 +29,21 @@ interface FloatingCardShellProps {
 export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
   open,
   isDark,
+  surfaceTone,
   geometry,
+  dockLauncherTop,
   toastMessage,
   backgroundActivityLabel,
   onOpen,
   onGeometryChange,
+  onDockLauncherTopChange,
   header,
   children,
 }) => {
   const [launcherHidden, setLauncherHidden] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [resizing, setResizing] = useState(false);
+  const [dockDragging, setDockDragging] = useState(false);
 
   const dragStateRef = useRef<{
     pointerId: number;
@@ -52,7 +62,15 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
     latestGeom: FloatingCardGeometry;
   } | null>(null);
 
-  // Re-clamp geometry smoothly on browser window resize so card never goes off-screen
+  const dockDragRef = useRef<{
+    pointerId: number;
+    startY: number;
+    origTop: number;
+    latestTop: number;
+    moved: boolean;
+  } | null>(null);
+
+  // Re-clamp card & dock launcher smoothly on browser window resize so neither goes off-screen
   useEffect(() => {
     const onResize = () => {
       const clamped = clampCardGeometry(geometry, {
@@ -67,10 +85,15 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
       ) {
         onGeometryChange(clamped, false);
       }
+
+      const clampedDockTop = clampDockLauncherTop(dockLauncherTop, window.innerHeight);
+      if (clampedDockTop !== dockLauncherTop) {
+        onDockLauncherTopChange(clampedDockTop, false);
+      }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [geometry, onGeometryChange]);
+  }, [geometry, dockLauncherTop, onGeometryChange, onDockLauncherTopChange]);
 
   // If user opens via toolbar icon after hiding launcher, make launcher visible again when later minimized
   useEffect(() => {
@@ -169,69 +192,141 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
     onGeometryChange(st.latestGeom, true);
   };
 
+  // Sider-style right-edge dock pill: click to open, drag vertically to reposition along right edge
+  const handleDockPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dockDragRef.current = {
+      pointerId: e.pointerId,
+      startY: e.clientY,
+      origTop: dockLauncherTop,
+      latestTop: dockLauncherTop,
+      moved: false,
+    };
+  };
+
+  const handleDockPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const st = dockDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    const dy = e.clientY - st.startY;
+    if (!st.moved && Math.abs(dy) >= 5) {
+      st.moved = true;
+      setDockDragging(true);
+    }
+    if (st.moved) {
+      const nextTop = clampDockLauncherTop(st.origTop + dy, window.innerHeight);
+      st.latestTop = nextTop;
+      onDockLauncherTopChange(nextTop, false);
+    }
+  };
+
+  const handleDockPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const st = dockDragRef.current;
+    if (!st || st.pointerId !== e.pointerId) return;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const wasDrag = st.moved;
+    const finalTop = st.latestTop;
+    dockDragRef.current = null;
+    setDockDragging(false);
+
+    if (wasDrag) {
+      onDockLauncherTopChange(finalTop, true);
+    } else {
+      onOpen();
+    }
+  };
+
   const stopWheelLeak = (e: React.WheelEvent<HTMLDivElement>) => {
     e.stopPropagation();
   };
 
   return (
-    <div className={`vs-app-root ${isDark ? 'dark' : ''}`}>
-      {/* Non-intrusive toast (e.g., seek feedback) */}
+    <div
+      className={`vs-app-root ${isDark ? 'dark' : ''}`}
+      data-vs-surface={surfaceTone}
+    >
+      {/* Non-intrusive Liquid Glass toast (e.g., seek or snap-back feedback) */}
       {toastMessage && (
         <div
           role="status"
           style={{
             position: 'fixed',
-            right: '20px',
-            bottom: open ? '20px' : '142px',
+            right: open ? '24px' : '20px',
+            bottom: '22px',
             zIndex: 2147483645,
           }}
-          className="pointer-events-none max-w-[280px] rounded-xl border border-slate-700/60 bg-slate-900/95 px-3 py-2 text-[12px] font-medium text-slate-50 shadow-xl backdrop-blur"
+          className="vs-liquid-popover pointer-events-none max-w-[290px] rounded-2xl px-3.5 py-2 text-[12px] font-medium text-slate-800 dark:text-slate-100"
         >
           {toastMessage}
         </div>
       )}
 
-      {/* Collapsed floating launcher pill */}
+      {/* Sider-Style Right-Edge Liquid Glass Dock Launcher Pill (Collapsed State) */}
       {!open && !launcherHidden && (
         <div
           style={{
             position: 'fixed',
-            right: '18px',
-            bottom: '90px',
+            right: '0px',
+            top: `${dockLauncherTop}px`,
             zIndex: 2147483640,
           }}
-          className="group flex items-center gap-1.5"
+          className={`group flex items-center ${dockDragging ? 'select-none' : ''}`}
         >
+          {/* Hover-reveal subtle dismiss button */}
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               setLauncherHidden(true);
             }}
-            className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-900/70 text-slate-200 opacity-0 shadow transition hover:bg-slate-900 group-hover:opacity-100"
-            title="本次浏览隐藏快捷按钮（点击浏览器右上角插件图标可随时打开）"
+            className="vs-liquid-popover mr-1.5 flex h-6 w-6 items-center justify-center rounded-full text-slate-500 opacity-0 transition duration-200 hover:scale-105 hover:text-slate-800 group-hover:opacity-100 dark:text-slate-300 dark:hover:text-white"
+            title="本次浏览隐藏右侧停靠按钮（点击浏览器插件图标可随时重新打开）"
             aria-label="隐藏快捷按钮"
           >
             <X className="h-3.5 w-3.5" />
           </button>
 
+          {/* Right-edge docked Apple Liquid Glass tab */}
           <button
             type="button"
-            onClick={onOpen}
-            className="inline-flex h-10 items-center gap-2 rounded-full border border-white/25 bg-gradient-to-r from-brand-600 to-violet-600 px-3.5 text-[13px] font-semibold text-white shadow-lg shadow-brand-600/35 transition hover:-translate-y-0.5 hover:shadow-xl hover:brightness-105 active:translate-y-0"
-            title="展开 VideoSider AI 悬浮助手"
+            onPointerDown={handleDockPointerDown}
+            onPointerMove={handleDockPointerMove}
+            onPointerUp={handleDockPointerUp}
+            onPointerCancel={handleDockPointerUp}
+            className={`vs-liquid-dock flex items-center gap-2 py-2.5 pl-2.5 pr-3 text-[12.5px] font-semibold text-slate-800 transition-all duration-200 ease-out dark:text-slate-100 ${
+              dockDragging
+                ? 'cursor-grabbing'
+                : 'cursor-pointer hover:pr-4'
+            }`}
+            title="点击展开 VideoSider 液态玻璃助手（可上下拖动调整停靠高度）"
+            aria-label="展开 VideoSider AI 视频助手"
           >
-            {backgroundActivityLabel ? (
-              <Loader2 className="h-4 w-4 animate-spin text-amber-200" />
-            ) : (
-              <Sparkles className="h-4 w-4 text-amber-200" />
-            )}
-            <span>{backgroundActivityLabel || 'VideoSider'}</span>
+            <span className="vs-emblem-badge flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-white">
+              {backgroundActivityLabel ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+            </span>
+
+            <span
+              className={`overflow-hidden whitespace-nowrap transition-all duration-200 ease-out ${
+                backgroundActivityLabel
+                  ? 'max-w-[110px] opacity-100'
+                  : 'max-w-0 opacity-0 group-hover:max-w-[92px] group-hover:opacity-100'
+              }`}
+            >
+              {backgroundActivityLabel || 'VideoSider'}
+            </span>
           </button>
         </div>
       )}
 
-      {/* Expanded draggable & resizable floating card */}
+      {/* Expanded Draggable & Resizable Apple Liquid Glass Floating Card (Sider-Positioned) */}
       {open && (
         <div
           role="dialog"
@@ -245,7 +340,7 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
             height: `${geometry.height}px`,
             zIndex: 2147483640,
           }}
-          className={`flex flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-slate-50 text-slate-900 shadow-[0_20px_60px_-15px_rgba(15,23,42,0.38)] ring-1 ring-black/5 dark:border-slate-700/80 dark:bg-slate-950 dark:text-slate-100 dark:ring-white/10 ${
+          className={`vs-liquid-shell flex flex-col overflow-hidden text-slate-900 dark:text-slate-100 ${
             dragging || resizing ? 'select-none' : ''
           }`}
         >
@@ -263,14 +358,34 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
           {/* Card Content */}
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</div>
 
-          {/* Subtle corner resize handles (bottom-left and bottom-right) */}
+          {/* Left-edge resize handle (natural Sider-like width dragging from left border) */}
+          <div
+            onPointerDown={startResize('left')}
+            onPointerMove={handleResizeMove}
+            onPointerUp={handleResizeUp}
+            onPointerCancel={handleResizeUp}
+            title="拖拽左边缘调整宽度"
+            className="absolute bottom-4 left-0 top-12 w-1.5 cursor-ew-resize"
+          />
+
+          {/* Bottom-edge resize handle */}
+          <div
+            onPointerDown={startResize('bottom')}
+            onPointerMove={handleResizeMove}
+            onPointerUp={handleResizeUp}
+            onPointerCancel={handleResizeUp}
+            title="拖拽底边缘调整高度"
+            className="absolute bottom-0 left-4 right-4 h-1.5 cursor-ns-resize"
+          />
+
+          {/* Corner resize handles (bottom-left and bottom-right) */}
           <div
             onPointerDown={startResize('bottom-left')}
             onPointerMove={handleResizeMove}
             onPointerUp={handleResizeUp}
             onPointerCancel={handleResizeUp}
             title="拖拽调整卡片大小"
-            className="absolute bottom-0 left-0 h-3.5 w-3.5 cursor-nesw-resize"
+            className="absolute bottom-0 left-0 h-4 w-4 cursor-nesw-resize"
           />
           <div
             onPointerDown={startResize('bottom-right')}
@@ -278,7 +393,7 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
             onPointerUp={handleResizeUp}
             onPointerCancel={handleResizeUp}
             title="拖拽调整卡片大小"
-            className="absolute bottom-0 right-0 h-3.5 w-3.5 cursor-nwse-resize"
+            className="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize"
           />
         </div>
       )}
