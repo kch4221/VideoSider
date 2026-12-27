@@ -15,6 +15,58 @@ import {
 
 export { isNekoExpression, NEKO_EXPRESSIONS, type NekoExpression };
 
+export interface SpeakingHeadMotion {
+  angleX: number;
+  angleY: number;
+  angleZ: number;
+  bodyX: number;
+  bodyZ: number;
+  earImpulse: number;
+  ahogeImpulse: number;
+}
+
+export interface IdleAttentionPose {
+  tiltZ: number;
+  lookX: number;
+  lookY: number;
+}
+
+/**
+ * Pure helper coupling speech RMS / cadence energy (0..1) into lively, natural
+ * head nodding, slight tilt, gentle upper-body sway, and ear/ahoge bounce impulses.
+ */
+export function computeSpeakingHeadMotion(
+  timeSec: number,
+  energy: number,
+  prevEnergy = 0
+): SpeakingHeadMotion {
+  const clamped = Number.isFinite(energy) ? Math.max(0, Math.min(1, energy)) : 0;
+  if (clamped <= 0.03) {
+    return {
+      angleX: 0,
+      angleY: 0,
+      angleZ: 0,
+      bodyX: 0,
+      bodyZ: 0,
+      earImpulse: 0,
+      ahogeImpulse: 0,
+    };
+  }
+
+  const prev = Number.isFinite(prevEnergy) ? Math.max(0, Math.min(1, prevEnergy)) : 0;
+  const rising = Math.max(0, clamped - prev);
+
+  return {
+    angleX: Math.sin(timeSec * 2.8) * 5.2 * clamped,
+    angleY: Math.sin(timeSec * 5.6) * 4.8 * clamped + 1.6 * clamped,
+    angleZ: Math.cos(timeSec * 3.4 + 0.6) * 5.8 * clamped,
+    bodyX: Math.sin(timeSec * 2.4) * 1.8 * clamped,
+    bodyZ: Math.cos(timeSec * 2.9 + 0.4) * 1.6 * clamped,
+    earImpulse: rising > 0.04 ? Math.min(2.6, rising * 7.5) : 0,
+    ahogeImpulse: rising > 0.04 ? Math.min(3.2, rising * 9.0) : 0,
+  };
+}
+
 interface ExpressionValues {
   eyeROpen: number;
   eyeLOpen: number;
@@ -372,9 +424,14 @@ export class NekoEngine {
   private currentExpr: ExpressionValues = { ...EXPRESSION_PRESETS.default };
   private lipSyncTarget = 0;
   private lipSyncSmooth = 0;
+  private prevLipSyncSmooth = 0;
   private lipFormTarget = 0.15;
   private lipFormSmooth = 0.15;
   private simulatedSpeaking = false;
+
+  // Idle curious watching-along pose target & smoothed state
+  private idlePoseTarget: IdleAttentionPose = { tiltZ: 0, lookX: 0, lookY: 0 };
+  private idlePoseCurrent: IdleAttentionPose = { tiltZ: 0, lookX: 0, lookY: 0 };
 
   // Pointer gaze tracking
   private mouseNX = 0;
@@ -653,15 +710,40 @@ export class NekoEngine {
     const safeName: NekoExpression = isNekoExpression(name) ? name : 'default';
     this.activeExprName = safeName;
     this.targetExpr = { ...EXPRESSION_PRESETS[safeName] };
-    // Subtle spring nudge when switching to lively expressions
-    if (safeName === 'surprised' || safeName === 'happy' || safeName === 'winkR') {
-      this.springs.ahoge.v += 2.2;
+    // Lively spring nudges tuned per expression so every transition feels alive
+    if (safeName === 'surprised') {
+      this.springs.ahoge.v += 3.0;
+      this.springs.earL.v += 2.1;
+      this.springs.earR.v -= 2.1;
+      this.springs.tail.v += 1.8;
+    } else if (safeName === 'happy' || safeName === 'winkR') {
+      this.springs.ahoge.v += 2.3;
+      this.springs.earL.v += 1.6;
+      this.springs.earR.v -= 1.6;
+      this.springs.tail.v += 2.2;
+    } else if (safeName === 'cat') {
       this.springs.earL.v += 1.4;
       this.springs.earR.v -= 1.4;
+      this.springs.tail.v += 1.6;
     } else if (safeName === 'puff' || safeName === 'shy') {
-      this.springs.earL.v -= 1.2;
-      this.springs.earR.v += 1.2;
+      this.springs.earL.v -= 1.5;
+      this.springs.earR.v += 1.5;
+      this.springs.bangsC.v += 0.9;
+    } else if (safeName === 'sleepy') {
+      this.springs.ahoge.v -= 0.8;
     }
+  }
+
+  public setIdlePose(pose: IdleAttentionPose | null): void {
+    if (!pose) {
+      this.idlePoseTarget = { tiltZ: 0, lookX: 0, lookY: 0 };
+      return;
+    }
+    this.idlePoseTarget = {
+      tiltZ: Math.max(-12, Math.min(12, Number.isFinite(pose.tiltZ) ? pose.tiltZ : 0)),
+      lookX: Math.max(-1, Math.min(1, Number.isFinite(pose.lookX) ? pose.lookX : 0)),
+      lookY: Math.max(-1, Math.min(1, Number.isFinite(pose.lookY) ? pose.lookY : 0)),
+    };
   }
 
   public getExpression(): NekoExpression {
@@ -1234,32 +1316,46 @@ export class NekoEngine {
     }
 
     const lipRate = 1.0 - Math.exp(-24.0 * dt);
+    this.prevLipSyncSmooth = this.lipSyncSmooth;
     this.lipSyncSmooth += (desiredLipOpen - this.lipSyncSmooth) * lipRate;
     this.lipFormSmooth += (desiredLipForm - this.lipFormSmooth) * (1.0 - Math.exp(-14.0 * dt));
 
-    // Idle & subtle speaking head bob
-    const speakBob = this.lipSyncSmooth > 0.08 ? Math.sin(t * 5.2) * 2.2 : 0;
+    const poseRate = 1.0 - Math.exp(-4.5 * dt);
+    this.idlePoseCurrent.tiltZ += (this.idlePoseTarget.tiltZ - this.idlePoseCurrent.tiltZ) * poseRate;
+    this.idlePoseCurrent.lookX += (this.idlePoseTarget.lookX - this.idlePoseCurrent.lookX) * poseRate;
+    this.idlePoseCurrent.lookY += (this.idlePoseTarget.lookY - this.idlePoseCurrent.lookY) * poseRate;
+
+    // Idle sway + lively RMS-coupled speaking head nod / tilt / ear-bounce motion
+    const speakMotion = computeSpeakingHeadMotion(t, this.lipSyncSmooth, this.prevLipSyncSmooth);
+    if (speakMotion.earImpulse > 0) {
+      this.springs.earL.v += speakMotion.earImpulse * 0.45;
+      this.springs.earR.v -= speakMotion.earImpulse * 0.45;
+    }
+    if (speakMotion.ahogeImpulse > 0) {
+      this.springs.ahoge.v += speakMotion.ahogeImpulse * 0.45;
+    }
+
     P.ParamBreath = 0.5 + 0.5 * Math.sin(t * 1.95);
-    const idleX = Math.sin(t * 0.85) * 3.8;
-    const idleY = Math.sin(t * 0.62 + 1.1) * 2.6 + speakBob;
-    const idleZ = Math.sin(t * 0.72 + 0.4) * 3.2;
+    const idleX = Math.sin(t * 0.85) * 3.8 + this.idlePoseCurrent.lookX * 9.5;
+    const idleY = Math.sin(t * 0.62 + 1.1) * 2.6 + this.idlePoseCurrent.lookY * 6.5;
+    const idleZ = Math.sin(t * 0.72 + 0.4) * 3.2 + this.idlePoseCurrent.tiltZ;
     const patTilt = this.headpatTimer > 0 ? Math.sin(t * 5.2) * 7.5 : 0;
 
-    P.ParamAngleX = Math.max(-30, Math.min(30, this.smoothMouseX * 20.0 + idleX));
-    P.ParamAngleY = Math.max(-30, Math.min(30, -this.smoothMouseY * 16.0 + idleY));
-    P.ParamAngleZ = Math.max(-30, Math.min(30, this.smoothMouseX * 7.5 + idleZ + patTilt));
+    P.ParamAngleX = Math.max(-30, Math.min(30, this.smoothMouseX * 20.0 + idleX + speakMotion.angleX));
+    P.ParamAngleY = Math.max(-30, Math.min(30, -this.smoothMouseY * 16.0 + idleY + speakMotion.angleY));
+    P.ParamAngleZ = Math.max(-30, Math.min(30, this.smoothMouseX * 7.5 + idleZ + speakMotion.angleZ + patTilt));
 
     P.ParamBodyAngleX = Math.max(
       -10,
-      Math.min(10, this.smoothMouseX * 4.5 + Math.sin(t * 0.72) * 1.4)
+      Math.min(10, this.smoothMouseX * 4.5 + Math.sin(t * 0.72) * 1.4 + speakMotion.bodyX)
     );
     P.ParamBodyAngleZ = Math.max(
       -10,
-      Math.min(10, this.smoothMouseX * 3.0 + Math.sin(t * 0.65) * 1.2)
+      Math.min(10, this.smoothMouseX * 3.0 + Math.sin(t * 0.65) * 1.2 + speakMotion.bodyZ)
     );
 
-    P.ParamEyeBallX = Math.max(-1, Math.min(1, this.smoothMouseX * 0.85));
-    P.ParamEyeBallY = Math.max(-1, Math.min(1, -this.smoothMouseY * 0.75));
+    P.ParamEyeBallX = Math.max(-1, Math.min(1, this.smoothMouseX * 0.85 + this.idlePoseCurrent.lookX * 0.45));
+    P.ParamEyeBallY = Math.max(-1, Math.min(1, -this.smoothMouseY * 0.75 + this.idlePoseCurrent.lookY * 0.35));
 
     const ce = this.currentExpr;
     P.ParamEyeROpen = ce.eyeROpen * blinkMult;

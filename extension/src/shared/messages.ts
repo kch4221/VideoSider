@@ -9,6 +9,7 @@ import type {
 } from './danmaku';
 import type { CompanionPersona, TtsProvider } from './live2dSettings';
 import type {
+  ChatActionKind,
   CompanionHealthResponse,
   LlmJobSnapshot,
   LlmMessage,
@@ -51,6 +52,7 @@ export type BackgroundRequest =
       messages: LlmMessage[];
       userMessageId?: string;
       assistantMessageId: string;
+      actionKind?: ChatActionKind;
     }
   | {
       type: 'CANCEL_LLM_JOB';

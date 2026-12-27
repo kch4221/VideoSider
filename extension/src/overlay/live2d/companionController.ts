@@ -1,5 +1,15 @@
-import type { CompanionCue } from '../../shared/companionPlanner';
+import {
+  getComplementaryExpression,
+  type CompanionCue,
+} from '../../shared/companionPlanner';
 import type { CompanionAudioBehavior, NekoExpression } from '../../shared/live2dSettings';
+import type { IdleAttentionPose } from './nekoEngine';
+import {
+  buildSystemVoiceCue,
+  PRELOAD_SYSTEM_CUE_IDS,
+  SystemVoicePreloader,
+  type SystemVoiceCueId,
+} from './systemVoiceCues';
 
 export interface ControllableVideoElement {
   currentTime: number;
@@ -37,27 +47,60 @@ export interface CompanionControllerOptions {
   getMuted: () => boolean;
   onStateChange?: (state: CompanionSpeechState) => void;
   onExpression?: (expr: NekoExpression) => void;
+  onIdlePose?: (pose: IdleAttentionPose | null) => void;
   onLipSync?: (level: number) => void;
   onSimulatedSpeaking?: (active: boolean) => void;
   onTtsError?: (message: string) => void;
   playAudio?: (
     payload: TtsAudioPayload,
     volume: number,
-    onLipSync: (level: number) => void
+    onLipSync: (level: number) => void,
+    onDurationKnown?: (durationMs: number) => void
   ) => AudioPlaybackHandle;
   pollIntervalMs?: number;
   duckRatio?: number;
   duckRampMs?: number;
   prefetchAheadCount?: number;
   maxPrefetchConcurrency?: number;
+  /** Min/max interval for idle watching-along micro-expressions (ms) */
+  idleExprMinMs?: number;
+  idleExprMaxMs?: number;
+  idleExprHoldMs?: number;
+  /** Threshold of quiet playback before occasionally showing a cute `sleepy` micro-expression */
+  sleepyAfterQuietMs?: number;
+  /** Mid-speech expression transition ratio (default 0.48) */
+  secondaryBeatRatio?: number;
+  /** Proactively preload reusable system notification voices when enabled (default true) */
+  autoPreloadSystemCues?: boolean;
+  isPageHidden?: () => boolean;
+  random?: () => number;
   eventTarget?: Pick<Window, 'addEventListener' | 'removeEventListener'> | null;
+  documentTarget?: Pick<Document, 'addEventListener' | 'removeEventListener'> | null;
 }
+
+export const IDLE_WATCH_EXPRESSIONS: readonly NekoExpression[] = [
+  'cat',
+  'happy',
+  'winkR',
+  'surprised',
+  'shy',
+] as const;
 
 const DEFAULT_POLL_MS = 500;
 const DEFAULT_DUCK_RATIO = 0.25;
 const DEFAULT_DUCK_RAMP_MS = 180;
 const DEFAULT_PREFETCH_AHEAD = 3;
 const DEFAULT_PREFETCH_CONCURRENCY = 2;
+const DEFAULT_IDLE_EXPR_MIN_MS = 10_000;
+const DEFAULT_IDLE_EXPR_MAX_MS = 18_000;
+const DEFAULT_IDLE_EXPR_HOLD_MS = 3_200;
+const DEFAULT_SLEEPY_AFTER_QUIET_MS = 40_000;
+const DEFAULT_SECONDARY_BEAT_RATIO = 0.48;
+const SYSTEM_QUEUE_GAP_MS = 280;
+
+export function estimateSpeechDurationMs(text: string): number {
+  return Math.max(2000, Math.min(6000, text.length * 185));
+}
 
 function clamp01(val: number): number {
   if (!Number.isFinite(val)) return 1;
@@ -76,7 +119,7 @@ function decodeBase64ToArrayBuffer(b64: string): ArrayBuffer {
 function createWebAudioPlayer(
   sharedCtxRef: { ctx: AudioContext | null }
 ): NonNullable<CompanionControllerOptions['playAudio']> {
-  return (payload, volume, onLipSync) => {
+  return (payload, volume, onLipSync, onDurationKnown) => {
     let stopped = false;
     let rafId: number | null = null;
     let source: AudioBufferSourceNode | null = null;
@@ -130,6 +173,10 @@ function createWebAudioPlayer(
         if (stopped) {
           resolveFinished();
           return;
+        }
+
+        if (Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0) {
+          onDurationKnown?.(audioBuffer.duration * 1000);
         }
 
         const src = ctx.createBufferSource();
@@ -200,6 +247,7 @@ export class CompanionController {
   private opts: CompanionControllerOptions;
   private sharedCtxRef: { ctx: AudioContext | null } = { ctx: null };
   private audioPlayer: NonNullable<CompanionControllerOptions['playAudio']>;
+  private systemPreloader: SystemVoicePreloader;
 
   private enabled = false;
   private destroyed = false;
@@ -216,27 +264,72 @@ export class CompanionController {
 
   private currentPlayback: AudioPlaybackHandle | null = null;
   private simulatedTimer: ReturnType<typeof setTimeout> | null = null;
+  private secondaryExprTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private rampTimer: ReturnType<typeof setInterval> | null = null;
   private duckState: DuckState | null = null;
+
+  // Idle watching-along micro-expressions
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastIdleExpr: NekoExpression | null = null;
+  private lastSpeechEndedAt = Date.now();
+
+  // Queued system notification cues (never violently interrupt an ongoing cue)
+  private pendingSystemQueue: SystemVoiceCueId[] = [];
+  private queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  private systemCueSeq = 0;
+
   private eventTarget: Pick<Window, 'addEventListener' | 'removeEventListener'> | null;
+  private documentTarget: Pick<Document, 'addEventListener' | 'removeEventListener'> | null;
 
   private readonly handleWindowUnload = () => {
     this.restoreVideoAudio(true);
   };
 
+  private readonly handleVisibilityChange = () => {
+    if (this.destroyed) return;
+    if (this.isPageHidden()) {
+      this.clearIdleTimers(true);
+    } else if (this.enabled && !this.isSpeaking) {
+      this.scheduleNextIdleReaction();
+    }
+  };
+
   constructor(options: CompanionControllerOptions) {
     this.opts = options;
     this.audioPlayer = options.playAudio ?? createWebAudioPlayer(this.sharedCtxRef);
+    this.systemPreloader = new SystemVoicePreloader({
+      synthesizeTts: options.synthesizeTts,
+      canUseTts: options.canUseTts,
+      getMuted: options.getMuted,
+    });
+
     this.eventTarget =
       options.eventTarget !== undefined
         ? options.eventTarget
         : typeof window !== 'undefined'
           ? window
           : null;
+    this.documentTarget =
+      options.documentTarget !== undefined
+        ? options.documentTarget
+        : typeof document !== 'undefined'
+          ? document
+          : null;
 
     this.eventTarget?.addEventListener('pagehide', this.handleWindowUnload);
     this.eventTarget?.addEventListener('beforeunload', this.handleWindowUnload);
+    this.documentTarget?.addEventListener('visibilitychange', this.handleVisibilityChange);
+  }
+
+  private isPageHidden(): boolean {
+    if (this.opts.isPageHidden) return this.opts.isPageHidden();
+    return typeof document !== 'undefined' && document.hidden;
+  }
+
+  private random(): number {
+    return this.opts.random ? this.opts.random() : Math.random();
   }
 
   public getState(): CompanionSpeechState {
@@ -249,6 +342,10 @@ export class CompanionController {
     };
   }
 
+  public getPreloadedSystemCueIds(): SystemVoiceCueId[] {
+    return this.systemPreloader.getPreloadedIds();
+  }
+
   private emitState(): void {
     this.opts.onStateChange?.(this.getState());
   }
@@ -258,9 +355,15 @@ export class CompanionController {
     if (this.enabled === enabled) return;
     this.enabled = enabled;
     if (enabled) {
+      this.lastSpeechEndedAt = Date.now();
       this.startPolling();
       this.prefetchUpcoming();
+      this.preloadSystemCues();
+      this.scheduleNextIdleReaction();
     } else {
+      this.pendingSystemQueue = [];
+      this.clearQueueDrainTimer();
+      this.clearIdleTimers(true);
       this.stopPolling();
       this.stopSpeaking();
       this.restoreVideoAudio(true);
@@ -278,7 +381,7 @@ export class CompanionController {
         this.restoreVideoAudio(true);
         this.opts.onLipSync?.(0);
         if (this.activeCue) {
-          void this.runSimulatedSpeech(this.activeCue.text, this.speechToken);
+          void this.runSimulatedSpeech(this.activeCue, this.speechToken);
         } else {
           this.opts.onSimulatedSpeaking?.(false);
           this.emitState();
@@ -288,6 +391,7 @@ export class CompanionController {
       }
     } else if (this.enabled) {
       this.prefetchUpcoming();
+      this.preloadSystemCues();
     }
   }
 
@@ -306,15 +410,38 @@ export class CompanionController {
     }
   }
 
+  public setTtsVoiceSignature(signature: string): void {
+    if (this.destroyed) return;
+    const prev = this.systemPreloader.getVoiceSignature();
+    if (!prev) {
+      this.systemPreloader.setInitialVoiceSignatureIfUnset(signature);
+      if (this.enabled && !this.opts.getMuted()) {
+        this.preloadSystemCues();
+      }
+      return;
+    }
+    if (prev !== signature) {
+      this.systemPreloader.invalidate(signature);
+      this.invalidateAudioCache();
+    }
+  }
+
   public invalidateAudioCache(): void {
     if (this.destroyed) return;
     this.cacheEpoch += 1;
     this.audioCache.clear();
     this.prefetchInFlight.clear();
+    this.systemPreloader.invalidate();
     this.emitState();
     if (this.enabled && !this.opts.getMuted()) {
       this.prefetchUpcoming();
+      this.preloadSystemCues();
     }
+  }
+
+  public preloadSystemCues(ids: readonly SystemVoiceCueId[] = PRELOAD_SYSTEM_CUE_IDS): void {
+    if (this.destroyed || !this.enabled || this.opts.autoPreloadSystemCues === false) return;
+    this.systemPreloader.preload(ids);
   }
 
   public getCueCount(): number {
@@ -430,10 +557,90 @@ export class CompanionController {
     return true;
   }
 
+  /**
+   * Play a preloaded system notification voice (`stt_done`, `summary_done`,
+   * `companion_ready`, `stt_failed`). Never violently interrupts an ongoing cue:
+   * if currently speaking, queues cleanly to play right after the active cue finishes.
+   */
+  public async notifySystemEvent(id: SystemVoiceCueId): Promise<void> {
+    if (this.destroyed || !this.enabled) return;
+
+    if (this.isSpeaking) {
+      if (!this.pendingSystemQueue.includes(id)) {
+        if (this.pendingSystemQueue.length >= 2) {
+          this.pendingSystemQueue.shift();
+        }
+        this.pendingSystemQueue.push(id);
+      }
+      return;
+    }
+
+    await this.deliverSystemCueNow(id);
+  }
+
+  private async deliverSystemCueNow(id: SystemVoiceCueId): Promise<void> {
+    if (this.destroyed || !this.enabled) return;
+    const cue = buildSystemVoiceCue(id, ++this.systemCueSeq);
+
+    await this.deliverCueInternal(cue, {
+      isSystemCue: true,
+      resolveAudio: async () => this.systemPreloader.getOrSynthesize(id),
+    });
+  }
+
   public async deliverCue(cue: CompanionCue): Promise<void> {
+    await this.deliverCueInternal(cue, { isSystemCue: false });
+  }
+
+  private clearSecondaryExprTimer(): void {
+    if (this.secondaryExprTimer !== null) {
+      clearTimeout(this.secondaryExprTimer);
+      this.secondaryExprTimer = null;
+    }
+  }
+
+  private scheduleSecondaryExpression(
+    cue: CompanionCue,
+    token: number,
+    totalDurationMs: number
+  ): void {
+    this.clearSecondaryExprTimer();
+    const secondary =
+      cue.secondaryExpression &&
+      cue.secondaryExpression !== 'default' &&
+      cue.secondaryExpression !== cue.expression
+        ? cue.secondaryExpression
+        : getComplementaryExpression(cue.expression);
+
+    if (secondary === cue.expression) return;
+    const ratio = this.opts.secondaryBeatRatio ?? DEFAULT_SECONDARY_BEAT_RATIO;
+    const clampedRatio = Math.max(0.35, Math.min(0.7, ratio));
+    const delayMs = Math.max(350, Math.round(totalDurationMs * clampedRatio));
+
+    this.secondaryExprTimer = setTimeout(() => {
+      this.secondaryExprTimer = null;
+      if (token === this.speechToken && !this.destroyed && this.isSpeaking) {
+        this.opts.onExpression?.(secondary);
+      }
+    }, delayMs);
+  }
+
+  private async deliverCueInternal(
+    cue: CompanionCue,
+    meta: {
+      isSystemCue: boolean;
+      resolveAudio?: () => Promise<TtsAudioPayload | null>;
+    }
+  ): Promise<void> {
     if (this.destroyed) return;
     const token = ++this.speechToken;
-    this.playedIds.add(cue.id);
+    if (!meta.isSystemCue) {
+      this.playedIds.add(cue.id);
+    }
+
+    // Pause idle watching reactions while speaking
+    this.clearIdleTimers(true);
+    this.clearSecondaryExprTimer();
 
     this.activeCue = cue;
     this.isSpeaking = true;
@@ -441,24 +648,36 @@ export class CompanionController {
     this.opts.onExpression?.(cue.expression);
     this.emitState();
 
-    // Rolling pre-load next cues ahead of this trigger point
-    this.prefetchUpcoming(cue.triggerSec + 1);
+    // Rolling pre-load next script cues ahead of this trigger point
+    if (!meta.isSystemCue) {
+      this.prefetchUpcoming(cue.triggerSec + 1);
+    }
 
     const canPlayAudio = !this.opts.getMuted() && this.opts.canUseTts();
     let audioPayload: TtsAudioPayload | null = null;
 
     if (canPlayAudio) {
-      audioPayload = this.audioCache.get(cue.id) ?? null;
-      if (!audioPayload) {
+      if (meta.resolveAudio) {
         try {
-          audioPayload = await this.opts.synthesizeTts(cue.text);
-          if (audioPayload && audioPayload.audioBase64) {
-            this.audioCache.set(cue.id, audioPayload);
-          }
+          audioPayload = await meta.resolveAudio();
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.opts.onTtsError?.(msg);
           audioPayload = null;
+        }
+      } else {
+        audioPayload = this.audioCache.get(cue.id) ?? null;
+        if (!audioPayload) {
+          try {
+            audioPayload = await this.opts.synthesizeTts(cue.text);
+            if (audioPayload && audioPayload.audioBase64) {
+              this.audioCache.set(cue.id, audioPayload);
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.opts.onTtsError?.(msg);
+            audioPayload = null;
+          }
         }
       }
     }
@@ -470,19 +689,40 @@ export class CompanionController {
     // Re-check mute after async TTS synthesis
     if (audioPayload && audioPayload.audioBase64 && !this.opts.getMuted()) {
       const video = this.opts.getVideo();
-      if (video) {
+      if (video && !video.paused) {
+        this.applyVideoAudioDucking(video);
+      } else if (video && !meta.isSystemCue) {
+        // Preserve existing behavior for script cues triggered manually when video may be paused
         this.applyVideoAudioDucking(video);
       }
       this.usingAudio = true;
       this.opts.onSimulatedSpeaking?.(false);
       this.emitState();
 
+      // Schedule mid-speech complementary expression beat (refined if exact audio duration is reported)
+      this.scheduleSecondaryExpression(cue, token, estimateSpeechDurationMs(cue.text));
+
       try {
-        const handle = this.audioPlayer(audioPayload, this.opts.getVolume(), (lvl) => {
-          if (token === this.speechToken && !this.destroyed) {
-            this.opts.onLipSync?.(lvl);
+        const handle = this.audioPlayer(
+          audioPayload,
+          this.opts.getVolume(),
+          (lvl) => {
+            if (token === this.speechToken && !this.destroyed) {
+              this.opts.onLipSync?.(lvl);
+            }
+          },
+          (durationMs) => {
+            if (
+              token === this.speechToken &&
+              !this.destroyed &&
+              this.isSpeaking &&
+              Number.isFinite(durationMs) &&
+              durationMs > 500
+            ) {
+              this.scheduleSecondaryExpression(cue, token, durationMs);
+            }
           }
-        });
+        );
         this.currentPlayback = handle;
         await handle.finished;
         if (token === this.speechToken && !this.destroyed) {
@@ -496,7 +736,7 @@ export class CompanionController {
           this.usingAudio = false;
           this.restoreVideoAudio(false);
           this.opts.onLipSync?.(0);
-          await this.runSimulatedSpeech(cue.text, token);
+          await this.runSimulatedSpeech(cue, token);
         }
       } finally {
         if (token === this.speechToken) {
@@ -508,11 +748,11 @@ export class CompanionController {
       return;
     }
 
-    // Fallback: bubble + expression + simulated mouth cadence (no ducking when muted/no audio)
-    await this.runSimulatedSpeech(cue.text, token);
+    // Fallback: bubble + multi-beat expression + simulated mouth cadence (no ducking when muted/no audio)
+    await this.runSimulatedSpeech(cue, token);
   }
 
-  private runSimulatedSpeech(text: string, token: number): Promise<void> {
+  private runSimulatedSpeech(cue: CompanionCue, token: number): Promise<void> {
     if (this.destroyed || token !== this.speechToken) {
       return Promise.resolve();
     }
@@ -520,7 +760,9 @@ export class CompanionController {
     this.opts.onSimulatedSpeaking?.(true);
     this.emitState();
 
-    const durationMs = Math.max(2200, Math.min(6200, text.length * 185));
+    const durationMs = estimateSpeechDurationMs(cue.text);
+    this.scheduleSecondaryExpression(cue, token, durationMs);
+
     return new Promise((resolve) => {
       if (this.simulatedTimer !== null) {
         clearTimeout(this.simulatedTimer);
@@ -535,9 +777,17 @@ export class CompanionController {
     });
   }
 
+  private clearQueueDrainTimer(): void {
+    if (this.queueDrainTimer !== null) {
+      clearTimeout(this.queueDrainTimer);
+      this.queueDrainTimer = null;
+    }
+  }
+
   private finishSpeech(token: number): void {
     if (token !== this.speechToken) return;
     this.currentPlayback = null;
+    this.clearSecondaryExprTimer();
     if (this.simulatedTimer !== null) {
       clearTimeout(this.simulatedTimer);
       this.simulatedTimer = null;
@@ -545,15 +795,35 @@ export class CompanionController {
     this.isSpeaking = false;
     this.usingAudio = false;
     this.activeCue = null;
+    this.lastSpeechEndedAt = Date.now();
     this.opts.onSimulatedSpeaking?.(false);
     this.opts.onLipSync?.(0);
     this.opts.onExpression?.('default');
     this.restoreVideoAudio(false);
     this.emitState();
+
+    // Drain any queued system notification cleanly after a brief breathing pause
+    if (this.pendingSystemQueue.length > 0 && this.enabled && !this.destroyed) {
+      const nextId = this.pendingSystemQueue.shift()!;
+      this.clearQueueDrainTimer();
+      this.queueDrainTimer = setTimeout(() => {
+        this.queueDrainTimer = null;
+        if (!this.destroyed && this.enabled && !this.isSpeaking) {
+          void this.deliverSystemCueNow(nextId);
+        }
+      }, SYSTEM_QUEUE_GAP_MS);
+      return;
+    }
+
+    if (this.enabled && !this.destroyed) {
+      this.scheduleNextIdleReaction();
+    }
   }
 
   public stopSpeaking(): void {
     this.speechToken += 1;
+    this.clearSecondaryExprTimer();
+    this.clearQueueDrainTimer();
     if (this.currentPlayback) {
       const pb = this.currentPlayback;
       this.currentPlayback = null;
@@ -571,7 +841,98 @@ export class CompanionController {
     this.opts.onExpression?.('default');
     this.restoreVideoAudio(true);
     this.emitState();
+
+    if (this.enabled && !this.destroyed) {
+      this.scheduleNextIdleReaction();
+    }
   }
+
+  // -------------------------------------------------------------------------
+  // Idle Watching-Along Micro-Expression Scheduler
+  // -------------------------------------------------------------------------
+
+  private clearIdleTimers(resetPose = false): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    if (this.idleHoldTimer !== null) {
+      clearTimeout(this.idleHoldTimer);
+      this.idleHoldTimer = null;
+    }
+    if (resetPose) {
+      this.opts.onIdlePose?.(null);
+    }
+  }
+
+  private scheduleNextIdleReaction(): void {
+    this.clearIdleTimers(false);
+    if (this.destroyed || !this.enabled || this.isSpeaking || this.isPageHidden()) {
+      return;
+    }
+    const minMs = Math.max(500, this.opts.idleExprMinMs ?? DEFAULT_IDLE_EXPR_MIN_MS);
+    const maxMs = Math.max(minMs, this.opts.idleExprMaxMs ?? DEFAULT_IDLE_EXPR_MAX_MS);
+    const delayMs = Math.round(minMs + this.random() * (maxMs - minMs));
+
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      this.triggerIdleReaction();
+    }, delayMs);
+  }
+
+  private triggerIdleReaction(): void {
+    if (this.destroyed || !this.enabled || this.isPageHidden()) return;
+    if (this.isSpeaking) {
+      this.scheduleNextIdleReaction();
+      return;
+    }
+
+    const video = this.opts.getVideo();
+    if (!video || video.paused) {
+      // Video is paused or absent: stay calm and check again on next idle window
+      this.scheduleNextIdleReaction();
+      return;
+    }
+
+    const quietMs = Date.now() - this.lastSpeechEndedAt;
+    const sleepyThreshold = this.opts.sleepyAfterQuietMs ?? DEFAULT_SLEEPY_AFTER_QUIET_MS;
+    let chosen: NekoExpression;
+    if (quietMs >= sleepyThreshold && this.lastIdleExpr !== 'sleepy' && this.random() < 0.35) {
+      chosen = 'sleepy';
+    } else {
+      const pool = IDLE_WATCH_EXPRESSIONS.filter((e) => e !== this.lastIdleExpr);
+      const idx = Math.floor(this.random() * pool.length);
+      chosen = pool[idx] ?? 'cat';
+    }
+
+    this.lastIdleExpr = chosen;
+    this.opts.onExpression?.(chosen);
+
+    // Subtle curious head tilt looking toward the video
+    const tiltDir = this.random() < 0.5 ? -1 : 1;
+    const pose: IdleAttentionPose =
+      chosen === 'sleepy'
+        ? { tiltZ: tiltDir * 6.5, lookX: -0.25, lookY: -0.25 }
+        : {
+            tiltZ: tiltDir * (4.2 + this.random() * 3.0),
+            lookX: -0.35 - this.random() * 0.25,
+            lookY: (this.random() - 0.4) * 0.25,
+          };
+    this.opts.onIdlePose?.(pose);
+
+    const holdMs = Math.max(400, this.opts.idleExprHoldMs ?? DEFAULT_IDLE_EXPR_HOLD_MS);
+    this.idleHoldTimer = setTimeout(() => {
+      this.idleHoldTimer = null;
+      if (this.destroyed || !this.enabled || this.isSpeaking) return;
+      this.opts.onExpression?.('default');
+      this.opts.onIdlePose?.(null);
+      this.scheduleNextIdleReaction();
+    }, holdMs);
+  }
+
+  // -------------------------------------------------------------------------
+  // Smart Video Audio Ducking & Volume Restoration
+  // -------------------------------------------------------------------------
 
   private clearRampTimer(): void {
     if (this.rampTimer !== null) {
@@ -693,11 +1054,17 @@ export class CompanionController {
   public destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.pendingSystemQueue = [];
+    this.clearQueueDrainTimer();
+    this.clearIdleTimers(true);
+    this.clearSecondaryExprTimer();
     this.stopPolling();
     this.stopSpeaking();
     this.restoreVideoAudio(true);
+    this.systemPreloader.destroy();
     this.eventTarget?.removeEventListener('pagehide', this.handleWindowUnload);
     this.eventTarget?.removeEventListener('beforeunload', this.handleWindowUnload);
+    this.documentTarget?.removeEventListener('visibilitychange', this.handleVisibilityChange);
     if (this.sharedCtxRef.ctx) {
       try {
         void this.sharedCtxRef.ctx.close();

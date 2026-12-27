@@ -23,7 +23,7 @@ import type {
 
 const SETTINGS_KEY = 'videosider_settings_v1';
 const VIDEO_CACHE_KEY = 'videosider_video_cache_v1';
-const COMPANION_CUES_CACHE_KEY = 'videosider_companion_cues_v1';
+const COMPANION_CUES_CACHE_KEY = 'videosider_companion_cues_v2';
 const CARD_GEOMETRY_KEY = 'videosider_card_geometry_v1';
 const CARD_OPEN_KEY = 'videosider_card_open_v1';
 const DOCK_LAUNCHER_TOP_KEY = 'videosider_dock_launcher_top_v1';

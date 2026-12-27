@@ -14,6 +14,8 @@ export interface DanmakuHighlight {
   score: number;
   topPhrases: Array<{ text: string; count: number }>;
   samples: string[];
+  /** Clean verbatim original danmaku lines prioritized for direct quoting */
+  topLines?: string[];
 }
 
 export interface HotCommentItem {
@@ -82,12 +84,25 @@ export function normalizeDanmakuForClustering(text: string): string {
     .replace(/？{2,}/g, '？')
     .replace(/!{2,}/g, '!')
     .replace(/！{2,}/g, '！')
-    .replace(/[~～·•.,。，、：:;；'"“”‘’()（）[\]【】]+/g, '')
+    .replace(/[~～·•.,。，、：:;；!！?？'"“”‘’()（）[\]【】]+/g, '')
     .trim();
 }
 
+export function sanitizeDanmakuQuote(rawText: string): string {
+  return (rawText || '')
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\ufeff]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isGenericFillerDanmaku(rawText: string): boolean {
+  const compact = sanitizeDanmakuQuote(rawText).replace(/\s+/g, '');
+  if (!compact) return true;
+  return CLASSIC_NUMERIC_MEME_RE.test(compact) || LAUGH_REPEAT_RE.test(compact);
+}
+
 export function isNoiseDanmaku(rawText: string): boolean {
-  const text = (rawText || '').trim();
+  const text = sanitizeDanmakuQuote(rawText);
   if (text.length <= 1) return true;
   if (URL_RE.test(text)) return true;
   if (text.length > 60) return true;
@@ -143,7 +158,8 @@ export function selectDanmakuHighlights(
     ) {
       continue;
     }
-    if (isNoiseDanmaku(item.text)) continue;
+    const cleanText = sanitizeDanmakuQuote(item.text);
+    if (isNoiseDanmaku(cleanText)) continue;
 
     const idx = Math.floor(item.timeSec / bucketSize);
     let bucket = buckets.get(idx);
@@ -151,18 +167,18 @@ export function selectDanmakuHighlights(
       bucket = { idx, items: [], clusters: new Map() };
       buckets.set(idx, bucket);
     }
-    bucket.items.push(item);
+    bucket.items.push({ ...item, text: cleanText });
 
-    const norm = normalizeDanmakuForClustering(item.text);
-    const key = norm || item.text.toLowerCase();
+    const norm = normalizeDanmakuForClustering(cleanText);
+    const key = norm || cleanText.toLowerCase();
     const existing = bucket.clusters.get(key);
     if (existing) {
       existing.count += 1;
-      if (item.text.length < existing.rep.length && item.text.length >= 2) {
-        existing.rep = item.text;
+      if (cleanText.length < existing.rep.length && cleanText.length >= 2) {
+        existing.rep = cleanText;
       }
     } else {
-      bucket.clusters.set(key, { count: 1, rep: item.text });
+      bucket.clusters.set(key, { count: 1, rep: cleanText });
     }
   }
 
@@ -189,6 +205,36 @@ export function selectDanmakuHighlights(
       sampleSet.add(it.text);
     }
 
+    // Build punchy verbatim original danmaku lines:
+    // prioritize repeated substantive quotes -> punchy single-occurrence lines -> repeated generic laughs/memes
+    const rankedClusters = Array.from(bucket.clusters.entries())
+      .map(([normKey, c]) => {
+        const generic = isGenericFillerDanmaku(c.rep);
+        const len = c.rep.length;
+        const idealLenBonus = len >= 3 && len <= 22 ? 2 : len <= 28 ? 1 : 0;
+        const expressiveBonus = EXPRESSIVE_TEXT_RE.test(c.rep) ? 1.5 : 0;
+        const repeatBonus = c.count >= 2 ? 4 + Math.min(8, c.count * 1.2) : 0;
+        const punchScore = repeatBonus + idealLenBonus + expressiveBonus;
+        return { normKey, text: c.rep, count: c.count, generic, punchScore };
+      })
+      .sort(
+        (a, b) =>
+          Number(a.generic) - Number(b.generic) ||
+          b.punchScore - a.punchScore ||
+          b.count - a.count ||
+          a.text.length - b.text.length
+      );
+
+    const topLines: string[] = [];
+    const seenLineKeys = new Set<string>();
+    for (const rc of rankedClusters) {
+      if (topLines.length >= 5) break;
+      if (seenLineKeys.has(rc.normKey)) continue;
+      if (rc.text.length > 30) continue;
+      seenLineKeys.add(rc.normKey);
+      topLines.push(rc.text);
+    }
+
     candidates.push({
       timeSec: clampHighlightTime(medianTime, options.durationSec),
       bucketStartSec: bucket.idx * bucketSize,
@@ -197,6 +243,7 @@ export function selectDanmakuHighlights(
       score,
       topPhrases,
       samples: Array.from(sampleSet),
+      topLines,
     });
   }
 

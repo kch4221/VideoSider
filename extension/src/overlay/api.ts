@@ -21,6 +21,7 @@ import type {
 } from '../shared/danmaku';
 import type { CompanionPersona, TtsProvider } from '../shared/live2dSettings';
 import type {
+  ChatActionKind,
   LlmMessage,
   ProviderProfile,
   SttAutoFollowUp,
@@ -113,6 +114,7 @@ export async function startBackgroundLlmJob(params: {
   messages: LlmMessage[];
   assistantMessageId: string;
   userMessageId?: string;
+  actionKind?: ChatActionKind;
 }): Promise<StartLlmJobResponse> {
   return sendBg<StartLlmJobResponse>({
     type: 'START_LLM_JOB',

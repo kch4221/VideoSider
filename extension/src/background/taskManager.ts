@@ -3,6 +3,7 @@ import type { TabChannelServerEvent } from '../shared/messages';
 import {
   getTranscriptSourceLabel,
   getVideoKey,
+  type ChatActionKind,
   type ChatMessage,
   type CompanionJobResponse,
   type LlmJobSnapshot,
@@ -261,6 +262,7 @@ export class BackgroundTaskManager {
     messages: LlmMessage[];
     assistantMessageId: string;
     userMessageId?: string;
+    actionKind?: ChatActionKind;
   }): LlmJobSnapshot {
     const videoKey = getVideoKey(params.video);
     const scope = makeScopeKey(params.tabId, videoKey);
@@ -288,6 +290,7 @@ export class BackgroundTaskManager {
       userMessageId: params.userMessageId,
       model: params.provider.model,
       hadImages,
+      actionKind: params.actionKind,
     };
 
     const internal: InternalLlmJob = {
@@ -632,6 +635,7 @@ export class BackgroundTaskManager {
           messages: llmMessages,
           assistantMessageId: followUp.assistantMessageId,
           userMessageId: followUp.userMessageId,
+          actionKind: followUp.pendingAction.action,
         });
       }
     } catch (err) {

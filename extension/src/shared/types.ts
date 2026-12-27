@@ -248,6 +248,7 @@ export interface LlmJobSnapshot {
   userMessageId?: string;
   model: string;
   hadImages?: boolean;
+  actionKind?: ChatActionKind;
 }
 
 export interface SttAutoFollowUp {

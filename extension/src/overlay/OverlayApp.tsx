@@ -284,7 +284,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const companionCtrlRef = useRef<CompanionController | null>(null);
   const companionGenRef = useRef(0);
   const companionLoadedKeyRef = useRef<string | null>(null);
-  const companionTtsSignatureRef = useRef<string>('');
+  const companionPendingReadyGreetingRef = useRef(false);
+  const seenActiveSttJobIdsRef = useRef<Set<string>>(new Set());
+  const notifiedSttJobIdsRef = useRef<Set<string>>(new Set());
+  const seenRunningLlmIdsRef = useRef<Set<string>>(new Set());
+  const notifiedLlmIdsRef = useRef<Set<string>>(new Set());
   const companionMaterialsRef = useRef<{
     videoKey: string;
     danmaku: ReturnType<typeof selectDanmakuHighlights>;
@@ -492,6 +496,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     if (!job) return;
 
     if (job.status === 'running') {
+      seenRunningLlmIdsRef.current.add(job.requestId);
       setChatError(null);
       return;
     }
@@ -517,6 +522,15 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           }
           return [...prev, assistantMsg];
         });
+      }
+      if (
+        settingsRef.current.live2dCompanion.enabled &&
+        (job.actionKind === 'summarize_video' || job.actionKind === 'chapter_outline') &&
+        seenRunningLlmIdsRef.current.has(job.requestId) &&
+        !notifiedLlmIdsRef.current.has(job.requestId)
+      ) {
+        notifiedLlmIdsRef.current.add(job.requestId);
+        void companionCtrlRef.current?.notifySystemEvent('summary_done');
       }
       return;
     }
@@ -545,6 +559,13 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       return [...prev, progressMsg];
     });
 
+    const sttTrackKey = job.progressMessageId || `${job.videoKey}:${job.startedAt}` || job.jobId;
+    if (isSttSnapshotActive(job)) {
+      if (sttTrackKey) {
+        seenActiveSttJobIdsRef.current.add(sttTrackKey);
+      }
+    }
+
     if (job.status === 'completed' && job.transcript && job.transcript.segments.length > 0) {
       transcriptCheckedRef.current = true;
       setTranscript((prev) => ({
@@ -555,8 +576,28 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       }));
       setTranscriptHint(null);
       setTranscriptError(null);
+
+      if (
+        settingsRef.current.live2dCompanion.enabled &&
+        sttTrackKey &&
+        seenActiveSttJobIdsRef.current.has(sttTrackKey) &&
+        !notifiedSttJobIdsRef.current.has(sttTrackKey)
+      ) {
+        notifiedSttJobIdsRef.current.add(sttTrackKey);
+        void companionCtrlRef.current?.notifySystemEvent('stt_done');
+      }
     } else if (job.status === 'failed' && job.error) {
       setTranscriptError(job.error);
+
+      if (
+        settingsRef.current.live2dCompanion.enabled &&
+        sttTrackKey &&
+        seenActiveSttJobIdsRef.current.has(sttTrackKey) &&
+        !notifiedSttJobIdsRef.current.has(sttTrackKey)
+      ) {
+        notifiedSttJobIdsRef.current.add(sttTrackKey);
+        void companionCtrlRef.current?.notifySystemEvent('stt_failed');
+      }
     }
   }, []);
 
@@ -1007,6 +1048,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         messages: llmMessages,
         assistantMessageId,
         userMessageId,
+        actionKind: pendingAction.action,
       });
 
       if (res.ok && res.job) {
@@ -1602,6 +1644,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         setCompanionSpeaking(st.isSpeaking);
       },
       onExpression: (expr) => live2dRef.current?.setExpression(expr),
+      onIdlePose: (pose) => live2dRef.current?.setIdlePose(pose),
       onLipSync: (level) => live2dRef.current?.setLipSyncLevel(level),
       onSimulatedSpeaking: (active) => live2dRef.current?.setSimulatedSpeaking(active),
       onTtsError: (msg) => showCompanionNote(`语音合成降级为文字气泡：${msg.slice(0, 38)}`, 4000),
@@ -1617,19 +1660,21 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     };
   }, [showCompanionNote]);
 
-  // Sync enabled / muted / TTS config changes into CompanionController
+  // Sync enabled / muted / TTS config changes into CompanionController & proactively preload system voices
   useEffect(() => {
     const ctrl = companionCtrlRef.current;
     if (!ctrl || !settingsLoaded) return;
-    ctrl.setEnabled(settings.live2dCompanion.enabled);
-    ctrl.setMuted(settings.live2dCompanion.muted);
 
     const eff = resolveEffectiveTtsConfig(settings.live2dCompanion, settings.stt);
     const sig = `${eff.provider}|${eff.baseUrl ?? ''}|${eff.model}|${eff.voice}|${eff.speed}|${Boolean(eff.apiKey)}`;
-    if (companionTtsSignatureRef.current && companionTtsSignatureRef.current !== sig) {
-      ctrl.invalidateAudioCache();
+    ctrl.setTtsVoiceSignature(sig);
+    ctrl.setEnabled(settings.live2dCompanion.enabled);
+    ctrl.setMuted(settings.live2dCompanion.muted);
+
+    if (settings.live2dCompanion.enabled && companionPendingReadyGreetingRef.current) {
+      companionPendingReadyGreetingRef.current = false;
+      void ctrl.notifySystemEvent('companion_ready');
     }
-    companionTtsSignatureRef.current = sig;
   }, [settingsLoaded, settings.live2dCompanion, settings.stt]);
 
   // Load/generate companion cues once per (platform, videoKey, persona) when enabled
@@ -1775,6 +1820,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
   const handleToggleCompanion = useCallback(() => {
     const nextEnabled = !settingsRef.current.live2dCompanion.enabled;
+    companionPendingReadyGreetingRef.current = nextEnabled;
     void handleUpdateCompanion({ enabled: nextEnabled });
     showToast(nextEnabled ? '已召唤 Live2D 陪看伴侣' : '已隐藏 Live2D 陪看伴侣');
   }, [handleUpdateCompanion, showToast]);

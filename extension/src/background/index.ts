@@ -1267,6 +1267,7 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
       messages: rawMessage.messages,
       assistantMessageId: rawMessage.assistantMessageId,
       userMessageId: rawMessage.userMessageId,
+      actionKind: rawMessage.actionKind,
     });
     sendResponse({ ok: true, job });
     return false;

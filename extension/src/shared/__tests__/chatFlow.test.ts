@@ -71,6 +71,30 @@ describe('Unified AI Chat Prompts & Removal of 精简 / 金句 Presets', () => {
     );
     expect(outlineMsgs[outlineMsgs.length - 1].content).toContain('### [MM:SS] 章节名称');
   });
+
+  it('enforces concise, direct AI chat replies without verbose filler openings by default', () => {
+    const customAction = createPendingChatAction('custom', '什么是条件类型？');
+    const withTranscript = buildUnifiedChatMessages(
+      SAMPLE_VIDEO,
+      SAMPLE_TRANSCRIPT.segments,
+      [],
+      customAction
+    );
+    expect(withTranscript[0].content).toContain('1～3 句短话');
+    expect(withTranscript[0].content).toContain('60～180 字');
+    expect(withTranscript[0].content).toContain('严禁冗余废话');
+    expect(withTranscript[0].content).toContain('好的，这是一个很好的问题');
+
+    const withoutTranscript = buildUnifiedChatMessages(SAMPLE_VIDEO, [], [], customAction);
+    expect(withoutTranscript[0].content).toContain('60～180 字');
+    expect(withoutTranscript[0].content).toContain('严禁客套开场白');
+
+    const explainAction = createPendingChatAction('explain_recent', undefined, {
+      playbackContext: { currentTime: 70, duration: 200, paused: false },
+    });
+    expect(explainAction.promptText).toContain('简短直白');
+    expect(explainAction.promptText).toContain('2-4 句短话');
+  });
 });
 
 describe('No-Subtitle Interception & In-Chat STT Prompt Flow', () => {

@@ -83,6 +83,10 @@ describe('selectDanmakuHighlights', () => {
     expect(highlights[0].topPhrases[0].count).toBeGreaterThanOrEqual(2);
     expect(highlights[0].count).toBe(5); // noise filtered out
     expect(highlights[1].topPhrases[0].text).toContain('反转');
+    // Verbatim topLines preserves punchy original danmaku ahead of generic laugh filler
+    expect(highlights[0].topLines).toBeDefined();
+    expect(highlights[0].topLines?.[0]).toBe('笑死我了');
+    expect(highlights[1].topLines?.[0]).toBe('卧槽反转了');
   });
 });
 

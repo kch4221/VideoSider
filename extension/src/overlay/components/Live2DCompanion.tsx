@@ -18,10 +18,11 @@ import {
   type Live2DCompanionSettings,
   type NekoExpression,
 } from '../../shared/live2dSettings';
-import { NekoEngine } from '../live2d/nekoEngine';
+import { NekoEngine, type IdleAttentionPose } from '../live2d/nekoEngine';
 
 export interface Live2DCompanionHandle {
   setExpression: (expr: NekoExpression) => void;
+  setIdlePose: (pose: IdleAttentionPose | null) => void;
   setLipSyncLevel: (level: number) => void;
   setSimulatedSpeaking: (active: boolean) => void;
   triggerHeadpat: () => void;
@@ -101,6 +102,7 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
       ref,
       () => ({
         setExpression: (expr) => engineRef.current?.setExpression(expr),
+        setIdlePose: (pose) => engineRef.current?.setIdlePose(pose),
         setLipSyncLevel: (level) => engineRef.current?.setLipSyncLevel(level),
         setSimulatedSpeaking: (active) => engineRef.current?.setSimulatedSpeaking(active),
         triggerHeadpat: () => engineRef.current?.triggerHeadpat(),
