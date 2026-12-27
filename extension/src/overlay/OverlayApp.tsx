@@ -1621,7 +1621,6 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         const eff = resolveEffectiveTtsConfig(s.live2dCompanion, s.stt);
         if (!eff.apiKey) return null;
         const res = await synthesizeCompanionTts({
-          companionUrl: s.stt.companionUrl,
           text,
           provider: eff.provider,
           baseUrl: eff.baseUrl,

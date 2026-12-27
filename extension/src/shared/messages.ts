@@ -105,7 +105,7 @@ export type BackgroundRequest =
     }
   | {
       type: 'SYNTHESIZE_COMPANION_TTS';
-      companionUrl: string;
+      companionUrl?: string;
       text: string;
       provider: TtsProvider;
       baseUrl?: string;

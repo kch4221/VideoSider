@@ -314,7 +314,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           : eff.voice;
       const sampleText = `哈喽呀，我是${voiceLabel}，以后我就蹲在屏幕旁边陪你一起看视频吐槽啦喵！`;
       const res = await synthesizeCompanionTts({
-        companionUrl: draft.stt.companionUrl,
         text: sampleText,
         provider: eff.provider,
         baseUrl: eff.baseUrl,
@@ -348,7 +347,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       await audio.play();
       setTtsTestResult({
         ok: true,
-        msg: `正在试听「${voiceLabel}」（${res.cacheStatus === 'hit' ? '缓存命中' : '实时合成'}）`,
+        msg: `正在试听「${voiceLabel}」（${res.cacheStatus === 'hit' ? '本地缓存命中' : '插件后台直连合成'}）`,
       });
     } catch (err) {
       setTtsTestResult({ ok: false, msg: err instanceof Error ? err.message : String(err) });
@@ -1088,9 +1087,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {/* Doubao / OpenAI TTS Configuration */}
             <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
-              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
-                <Volume2 className="h-4 w-4 text-pink-500" />
-                <span>豆包 TTS 语音合成</span>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                    <Volume2 className="h-4 w-4 text-pink-500" />
+                    <span>豆包 TTS 语音合成</span>
+                  </div>
+                  <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                    插件后台直连 · 免 Companion
+                  </span>
+                </div>
+                <p className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                  云端 TTS（火山豆包 2.0 / OpenAI 兼容）直接通过插件后台合成并自动缓存至浏览器本地，无需启动本地 Companion 服务。
+                </p>
               </div>
 
               <div className="grid grid-cols-2 gap-1.5">

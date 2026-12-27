@@ -219,7 +219,7 @@ export async function generateCompanionScript(params: {
 }
 
 export async function synthesizeCompanionTts(params: {
-  companionUrl: string;
+  companionUrl?: string;
   text: string;
   provider: TtsProvider;
   baseUrl?: string;

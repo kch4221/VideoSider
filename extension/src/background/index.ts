@@ -14,6 +14,7 @@ import {
 import { isSupportedVideoUrl } from '../shared/floatingCard';
 import {
   COMPANION_PERSONA_CONFIGS,
+  resolveEffectiveTtsConfig,
   type CompanionPersona,
   type TtsProvider,
 } from '../shared/live2dSettings';
@@ -57,6 +58,7 @@ import {
 } from '../shared/youtubeSubtitles';
 import { base64ToUint8Array, extensionFromAudioMimeType } from '../shared/voiceInput';
 import { BackgroundTaskManager, type PortEmitter } from './taskManager';
+import { synthesizeCloudTts } from './ttsClient';
 
 async function safeSendTabMessage(tabId: number, message: unknown): Promise<boolean> {
   try {
@@ -868,19 +870,8 @@ async function fetchBilibiliSubtitles(video: VideoInfo): Promise<{ transcript?: 
 }
 
 // ---------------------------------------------------------------------------
-// Live2D Watch-Together Companion: Danmaku / Script / TTS Proxies
+// Live2D Watch-Together Companion: Danmaku / Script / Direct Cloud TTS
 // ---------------------------------------------------------------------------
-
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 8192;
-  const parts: string[] = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    parts.push(String.fromCharCode(...slice));
-  }
-  return btoa(parts.join(''));
-}
 
 async function decodeBilibiliDanmakuBuffer(buffer: ArrayBuffer): Promise<string> {
   const utf8Decoder = new TextDecoder('utf-8');
@@ -1058,68 +1049,58 @@ async function generateCompanionScriptViaLlm(params: {
   return cues;
 }
 
-async function synthesizeCompanionTtsViaCompanion(params: {
-  companionUrl: string;
+async function synthesizeCompanionTtsDirect(params: {
   text: string;
   provider: TtsProvider;
   baseUrl?: string;
-  apiKey: string;
+  apiKey?: string;
   model?: string;
   voice?: string;
   speed?: number;
 }): Promise<{ audioBase64: string; contentType: string; cacheStatus: string }> {
-  const base = normalizeBaseUrl(params.companionUrl || 'http://127.0.0.1:18425');
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 25_000);
-  try {
-    const resp = await fetch(`${base}/api/tts/synthesize`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: params.text,
-        provider: params.provider,
-        base_url: params.baseUrl || null,
-        api_key: params.apiKey,
-        model: params.model || null,
-        voice: params.voice || null,
-        speed: typeof params.speed === 'number' ? params.speed : 1.0,
-        format: 'mp3',
-      }),
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      let detail = '';
-      try {
-        const errJson = (await resp.json()) as { detail?: string; error?: string };
-        detail = errJson.detail || errJson.error || '';
-      } catch {
-        detail = (await resp.text().catch(() => '')).slice(0, 240);
-      }
-      throw new Error(detail || `TTS 合成失败 (HTTP ${resp.status})`);
-    }
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength === 0) {
-      throw new Error('TTS 返回空音频');
-    }
-    return {
-      audioBase64: arrayBufferToBase64(buf),
-      contentType: resp.headers.get('content-type') || 'audio/mpeg',
-      cacheStatus: resp.headers.get('x-tts-cache') || 'miss',
-    };
-  } catch (err) {
-    if (controller.signal.aborted) {
-      throw new Error('TTS 合成超时，请检查 Companion 状态或网络');
-    }
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
-      throw new Error(
-        `无法连接本地 Companion (${base})，请确认已重启最新 Companion 服务`
+  let effectiveProvider = params.provider;
+  let effectiveApiKey = (params.apiKey ?? '').trim();
+  let effectiveBaseUrl = params.baseUrl;
+  let effectiveModel = params.model;
+  let effectiveVoice = params.voice;
+  let effectiveSpeed = params.speed;
+
+  // Preserve Ark key-reuse logic even if a caller omits apiKey in the message
+  if (!effectiveApiKey) {
+    const settings = await loadSettings().catch(() => null);
+    if (settings) {
+      const resolved = resolveEffectiveTtsConfig(
+        {
+          ...settings.live2dCompanion,
+          ttsProvider: params.provider ?? settings.live2dCompanion.ttsProvider,
+        },
+        settings.stt
       );
+      effectiveProvider = resolved.provider;
+      effectiveApiKey = resolved.apiKey;
+      effectiveBaseUrl = effectiveBaseUrl ?? resolved.baseUrl;
+      effectiveModel = effectiveModel ?? resolved.model;
+      effectiveVoice = effectiveVoice ?? resolved.voice;
+      effectiveSpeed = effectiveSpeed ?? resolved.speed;
     }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
   }
+
+  const res = await synthesizeCloudTts({
+    text: params.text,
+    provider: effectiveProvider,
+    baseUrl: effectiveBaseUrl,
+    apiKey: effectiveApiKey,
+    model: effectiveModel,
+    voice: effectiveVoice,
+    speed: effectiveSpeed,
+    format: 'mp3',
+  });
+
+  return {
+    audioBase64: res.audioBase64,
+    contentType: res.contentType,
+    cacheStatus: res.cacheStatus,
+  };
 }
 
 async function fetchSpecificTrack(video: VideoInfo, track: SubtitleTrack): Promise<TranscriptSegment[]> {
@@ -1400,8 +1381,7 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
   }
 
   if (rawMessage.type === 'SYNTHESIZE_COMPANION_TTS') {
-    synthesizeCompanionTtsViaCompanion({
-      companionUrl: rawMessage.companionUrl,
+    synthesizeCompanionTtsDirect({
       text: rawMessage.text,
       provider: rawMessage.provider,
       baseUrl: rawMessage.baseUrl,
