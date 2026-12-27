@@ -102,6 +102,11 @@ async function run() {
   if (existsSync(wallpapersSrc)) {
     cpSync(wallpapersSrc, wallpapersDst, { recursive: true });
   }
+  const live2dSrc = resolve(rootDir, 'public/live2d');
+  const live2dDst = resolve(distDir, 'live2d');
+  if (existsSync(live2dSrc)) {
+    cpSync(live2dSrc, live2dDst, { recursive: true });
+  }
 
   console.log('[VideoSider] Extension build complete -> extension/dist/');
 }

@@ -2,6 +2,9 @@ import type {
   BackgroundRequest,
   CaptureVisibleTabResponse,
   CompanionHealthResult,
+  CompanionMaterialsResponse,
+  CompanionScriptResponse,
+  CompanionTtsResponse,
   StartLlmJobResponse,
   StartSttJobResponse,
   SubtitleFetchResponse,
@@ -11,6 +14,12 @@ import type {
   TestProviderResponse,
   TranscribeVoiceAudioResponse,
 } from '../shared/messages';
+import type {
+  DanmakuHighlight,
+  HotCommentItem,
+  TranscriptHighlightWindow,
+} from '../shared/danmaku';
+import type { CompanionPersona, TtsProvider } from '../shared/live2dSettings';
 import type {
   LlmMessage,
   ProviderProfile,
@@ -178,6 +187,47 @@ export async function transcribeVoiceAudio(params: {
 }): Promise<TranscribeVoiceAudioResponse> {
   return sendBg<TranscribeVoiceAudioResponse>({
     type: 'TRANSCRIBE_VOICE_AUDIO',
+    ...params,
+  });
+}
+
+export async function fetchCompanionMaterials(
+  video: VideoInfo
+): Promise<CompanionMaterialsResponse> {
+  return sendBg<CompanionMaterialsResponse>({
+    type: 'FETCH_COMPANION_MATERIALS',
+    video,
+  });
+}
+
+export async function generateCompanionScript(params: {
+  video: VideoInfo;
+  provider: ProviderProfile;
+  persona: CompanionPersona;
+  danmakuHighlights: DanmakuHighlight[];
+  hotComments: HotCommentItem[];
+  transcriptHighlights: TranscriptHighlightWindow[];
+  durationSec?: number;
+  singleAdHocAtSec?: number;
+}): Promise<CompanionScriptResponse> {
+  return sendBg<CompanionScriptResponse>({
+    type: 'GENERATE_COMPANION_SCRIPT',
+    ...params,
+  });
+}
+
+export async function synthesizeCompanionTts(params: {
+  companionUrl: string;
+  text: string;
+  provider: TtsProvider;
+  baseUrl?: string;
+  apiKey: string;
+  model?: string;
+  voice?: string;
+  speed?: number;
+}): Promise<CompanionTtsResponse> {
+  return sendBg<CompanionTtsResponse>({
+    type: 'SYNTHESIZE_COMPANION_TTS',
     ...params,
   });
 }

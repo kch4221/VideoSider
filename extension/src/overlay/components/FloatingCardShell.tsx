@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ExternalLink, Loader2, Sparkles, X } from 'lucide-react';
+import { Cat, ChevronDown, ExternalLink, Loader2, Sparkles, X } from 'lucide-react';
 import type { CardDisplayMode } from '../../shared/bilibiliAnchor';
 import {
   clampCardGeometry,
@@ -25,6 +25,9 @@ interface FloatingCardShellProps {
   backgroundActivityLabel: string | null;
   inlineStatusLabel?: string | null;
   suppressCollapsedDock?: boolean;
+  companionEnabled?: boolean;
+  onToggleCompanion?: () => void;
+  companionOverlay?: React.ReactNode;
   onOpen: () => void;
   onPopOutFloating?: () => void;
   onGeometryChange: (next: FloatingCardGeometry, persist: boolean) => void;
@@ -45,6 +48,9 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
   backgroundActivityLabel,
   inlineStatusLabel,
   suppressCollapsedDock = false,
+  companionEnabled = false,
+  onToggleCompanion,
+  companionOverlay,
   onOpen,
   onPopOutFloating,
   onGeometryChange,
@@ -346,6 +352,26 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {onToggleCompanion && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleCompanion();
+                }}
+                className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium transition ${
+                  companionEnabled
+                    ? 'border border-pink-400/60 bg-pink-500/15 text-pink-700 dark:border-pink-400/40 dark:bg-pink-500/20 dark:text-pink-200'
+                    : 'vs-liquid-pill text-slate-700 hover:text-slate-950 dark:text-slate-200 dark:hover:text-white'
+                }`}
+                title={companionEnabled ? '关闭 Live2D 陪看伴侣' : '开启 Live2D 陪看伴侣'}
+                aria-label="切换陪看伴侣"
+                aria-pressed={companionEnabled}
+              >
+                <Cat className="h-3 w-3 shrink-0" />
+                <span>陪看</span>
+              </button>
+            )}
             {onPopOutFloating && (
               <button
                 type="button"
@@ -508,6 +534,9 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
           )}
         </div>
       )}
+
+      {/* Draggable Live2D Watch-Together Companion (persists across collapsed/expanded & inline/floating) */}
+      {companionOverlay}
     </div>
   );
 };

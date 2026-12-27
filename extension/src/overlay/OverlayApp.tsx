@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cat,
   Check,
   ChevronDown,
   ChevronUp,
@@ -45,15 +46,33 @@ import {
   evaluateSttInterception,
 } from '../shared/prompts';
 import {
+  buildCompanionCueCacheKey,
+  buildFallbackCompanionCues,
+  type CompanionCue,
+} from '../shared/companionPlanner';
+import {
+  selectDanmakuHighlights,
+  selectYouTubeTranscriptHighlights,
+} from '../shared/danmaku';
+import {
+  COMPANION_PERSONA_CONFIGS,
+  resolveEffectiveTtsConfig,
+  type CompanionPosition,
+  type CompanionSize,
+  type Live2DCompanionSettings,
+} from '../shared/live2dSettings';
+import {
   clearAllVideoCache,
   clearCardGeometry,
   DEFAULT_SETTINGS,
   loadCardGeometry,
+  loadCompanionCueCache,
   loadDisplayModePreference,
   loadDockLauncherTop,
   loadSettings,
   loadVideoCache,
   saveCardGeometry,
+  saveCompanionCueCache,
   saveDisplayModePreference,
   saveDockLauncherTop,
   saveSettings,
@@ -87,13 +106,16 @@ import {
   cancelBackgroundSttJob,
   clearSettledTabJobs,
   connectTabChannel,
+  fetchCompanionMaterials,
   fetchPlatformSubtitles,
   fetchSubtitleTrack,
+  generateCompanionScript,
   getTabJobState,
   notifyVideoNavigated,
   resolveTabVideo,
   startBackgroundLlmJob,
   startBackgroundSttJob,
+  synthesizeCompanionTts,
   testLlmProvider,
   transcribeVoiceAudio,
   type TabChannelHandle,
@@ -101,8 +123,13 @@ import {
 import { ChatTab } from './components/ChatTab';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingCardShell, type OverlaySurfaceTone } from './components/FloatingCardShell';
+import {
+  Live2DCompanion,
+  type Live2DCompanionHandle,
+} from './components/Live2DCompanion';
 import { SettingsView } from './components/SettingsView';
 import { TranscriptTab } from './components/TranscriptTab';
+import { CompanionController } from './live2d/companionController';
 import type { HostPlacementController } from './hostPlacement';
 import {
   captureCurrentVideoFrame,
@@ -247,6 +274,28 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const prevOpenSignalRef = useRef(openSignal);
   const prevToggleSignalRef = useRef(toggleSignal);
 
+  // Live2D Watch-Together Companion state & imperative controller refs (zero 60fps React re-renders)
+  const [companionActiveCue, setCompanionActiveCue] = useState<CompanionCue | null>(null);
+  const [companionSpeaking, setCompanionSpeaking] = useState(false);
+  const [companionLoadingScript, setCompanionLoadingScript] = useState(false);
+  const [companionCueCount, setCompanionCueCount] = useState(0);
+  const [companionStatusNote, setCompanionStatusNote] = useState<string | null>(null);
+  const live2dRef = useRef<Live2DCompanionHandle | null>(null);
+  const companionCtrlRef = useRef<CompanionController | null>(null);
+  const companionGenRef = useRef(0);
+  const companionLoadedKeyRef = useRef<string | null>(null);
+  const companionTtsSignatureRef = useRef<string>('');
+  const companionMaterialsRef = useRef<{
+    videoKey: string;
+    danmaku: ReturnType<typeof selectDanmakuHighlights>;
+    hotComments: Awaited<ReturnType<typeof fetchCompanionMaterials>>['hotComments'];
+  } | null>(null);
+  const companionNoteTimerRef = useRef<number | null>(null);
+  const settingsRef = useRef<AppSettings>(settings);
+  const videoRef = useRef<VideoInfo | null>(video);
+  const transcriptRef = useRef<TranscriptData | null>(transcript);
+  const activeProviderRef = useRef<ProviderProfile>(settings.providers[0]);
+
   useEffect(() => {
     chatHistoryRef.current = chatHistory;
   }, [chatHistory]);
@@ -306,6 +355,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
   const activeProvider: ProviderProfile =
     settings.providers.find((p) => p.id === settings.activeProviderId) ?? settings.providers[0];
+
+  settingsRef.current = settings;
+  videoRef.current = video;
+  transcriptRef.current = transcript;
+  activeProviderRef.current = activeProvider;
 
   // Resolve light/dark theme inside Shadow DOM (never mutating host page <html>)
   useEffect(() => {
@@ -1481,6 +1535,336 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     showToast('已恢复右侧默认位置与大小');
   }, [showToast]);
 
+  const showCompanionNote = useCallback((note: string, ms = 3200) => {
+    if (!mountedRef.current) return;
+    setCompanionStatusNote(note);
+    if (companionNoteTimerRef.current !== null) {
+      window.clearTimeout(companionNoteTimerRef.current);
+    }
+    companionNoteTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCompanionStatusNote(null);
+      companionNoteTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  const handleUpdateCompanion = useCallback(
+    async (patch: Partial<Live2DCompanionSettings>) => {
+      const prev = settingsRef.current;
+      const next: AppSettings = {
+        ...prev,
+        live2dCompanion: {
+          ...prev.live2dCompanion,
+          ...patch,
+        },
+      };
+      setSettings(next);
+      await saveSettings(next);
+    },
+    []
+  );
+
+  // Instantiate CompanionController once; clean up timers & restore video volume on unmount
+  useEffect(() => {
+    const ctrl = new CompanionController({
+      getVideo: () => findActiveVideoElement(),
+      canUseTts: () => {
+        const s = settingsRef.current;
+        return Boolean(resolveEffectiveTtsConfig(s.live2dCompanion, s.stt).apiKey);
+      },
+      getVolume: () => settingsRef.current.live2dCompanion.volume,
+      getAudioBehavior: () => settingsRef.current.live2dCompanion.audioBehavior,
+      getMuted: () => settingsRef.current.live2dCompanion.muted,
+      synthesizeTts: async (text) => {
+        const s = settingsRef.current;
+        const eff = resolveEffectiveTtsConfig(s.live2dCompanion, s.stt);
+        if (!eff.apiKey) return null;
+        const res = await synthesizeCompanionTts({
+          companionUrl: s.stt.companionUrl,
+          text,
+          provider: eff.provider,
+          baseUrl: eff.baseUrl,
+          apiKey: eff.apiKey,
+          model: eff.model,
+          voice: eff.voice,
+          speed: eff.speed,
+        });
+        if (!res.ok || !res.audioBase64) {
+          throw new Error(res.error || 'TTS 合成失败');
+        }
+        return {
+          audioBase64: res.audioBase64,
+          contentType: res.contentType || 'audio/mpeg',
+        };
+      },
+      onStateChange: (st) => {
+        if (!mountedRef.current) return;
+        setCompanionActiveCue(st.activeCue);
+        setCompanionSpeaking(st.isSpeaking);
+      },
+      onExpression: (expr) => live2dRef.current?.setExpression(expr),
+      onLipSync: (level) => live2dRef.current?.setLipSyncLevel(level),
+      onSimulatedSpeaking: (active) => live2dRef.current?.setSimulatedSpeaking(active),
+      onTtsError: (msg) => showCompanionNote(`语音合成降级为文字气泡：${msg.slice(0, 38)}`, 4000),
+    });
+    companionCtrlRef.current = ctrl;
+    return () => {
+      if (companionNoteTimerRef.current !== null) {
+        window.clearTimeout(companionNoteTimerRef.current);
+        companionNoteTimerRef.current = null;
+      }
+      ctrl.destroy();
+      companionCtrlRef.current = null;
+    };
+  }, [showCompanionNote]);
+
+  // Sync enabled / muted / TTS config changes into CompanionController
+  useEffect(() => {
+    const ctrl = companionCtrlRef.current;
+    if (!ctrl || !settingsLoaded) return;
+    ctrl.setEnabled(settings.live2dCompanion.enabled);
+    ctrl.setMuted(settings.live2dCompanion.muted);
+
+    const eff = resolveEffectiveTtsConfig(settings.live2dCompanion, settings.stt);
+    const sig = `${eff.provider}|${eff.baseUrl ?? ''}|${eff.model}|${eff.voice}|${eff.speed}|${Boolean(eff.apiKey)}`;
+    if (companionTtsSignatureRef.current && companionTtsSignatureRef.current !== sig) {
+      ctrl.invalidateAudioCache();
+    }
+    companionTtsSignatureRef.current = sig;
+  }, [settingsLoaded, settings.live2dCompanion, settings.stt]);
+
+  // Load/generate companion cues once per (platform, videoKey, persona) when enabled
+  useEffect(() => {
+    if (!settingsLoaded) return;
+    const ctrl = companionCtrlRef.current;
+    if (!settings.live2dCompanion.enabled) {
+      companionGenRef.current += 1;
+      companionLoadedKeyRef.current = null;
+      setCompanionLoadingScript(false);
+      setCompanionCueCount(0);
+      ctrl?.setCues([]);
+      return;
+    }
+
+    const activeVideo = videoRef.current;
+    if (!activeVideo) return;
+    const persona = settings.live2dCompanion.persona;
+    const cacheKey = buildCompanionCueCacheKey(
+      activeVideo.platform,
+      getVideoKey(activeVideo),
+      persona
+    );
+    if (companionLoadedKeyRef.current === cacheKey) {
+      return;
+    }
+
+    const gen = ++companionGenRef.current;
+    companionLoadedKeyRef.current = cacheKey;
+    setCompanionLoadingScript(true);
+    setCompanionCueCount(0);
+    ctrl?.setCues([]);
+
+    void (async () => {
+      try {
+        const cached = await loadCompanionCueCache(cacheKey);
+        if (gen !== companionGenRef.current || !mountedRef.current) return;
+        if (cached && cached.length > 0) {
+          setCompanionCueCount(cached.length);
+          ctrl?.setCues(cached);
+          setCompanionLoadingScript(false);
+          return;
+        }
+
+        const personaCfg = COMPANION_PERSONA_CONFIGS[persona];
+        const liveEl = findActiveVideoElement();
+        const durationSec =
+          (liveEl && Number.isFinite(liveEl.duration) && liveEl.duration > 0
+            ? liveEl.duration
+            : undefined) ?? activeVideo.duration;
+
+        let danmakuHighlights: ReturnType<typeof selectDanmakuHighlights> = [];
+        let hotComments: Awaited<ReturnType<typeof fetchCompanionMaterials>>['hotComments'] = [];
+
+        if (activeVideo.platform === 'bilibili') {
+          const mats = await fetchCompanionMaterials(activeVideo).catch(() => null);
+          if (gen !== companionGenRef.current || !mountedRef.current) return;
+          if (mats?.ok) {
+            if (mats.danmakuItems && mats.danmakuItems.length > 0) {
+              danmakuHighlights = selectDanmakuHighlights(mats.danmakuItems, {
+                durationSec,
+                targetCount: personaCfg.targetCues,
+                minGapSec: personaCfg.minGapSec,
+              });
+            }
+            hotComments = mats.hotComments ?? [];
+          }
+          companionMaterialsRef.current = {
+            videoKey: getVideoKey(activeVideo),
+            danmaku: danmakuHighlights,
+            hotComments,
+          };
+        }
+
+        let currentTranscript = transcriptRef.current;
+        if (!currentTranscript && activeVideo.platform === 'youtube' && !transcriptCheckedRef.current) {
+          currentTranscript = await loadPlatformSubtitlesForVideo(activeVideo);
+          if (gen !== companionGenRef.current || !mountedRef.current) return;
+        }
+
+        const transcriptHighlights =
+          currentTranscript && currentTranscript.segments.length > 0
+            ? selectYouTubeTranscriptHighlights(currentTranscript.segments, {
+                durationSec,
+                targetCount: activeVideo.platform === 'youtube' ? personaCfg.targetCues : 3,
+                minGapSec: personaCfg.minGapSec,
+              })
+            : [];
+
+        const provider = activeProviderRef.current;
+        let cues: CompanionCue[] = [];
+        if (provider?.model.trim()) {
+          const res = await generateCompanionScript({
+            video: activeVideo,
+            provider,
+            persona,
+            danmakuHighlights,
+            hotComments: hotComments ?? [],
+            transcriptHighlights,
+            durationSec,
+          }).catch(() => null);
+          if (gen !== companionGenRef.current || !mountedRef.current) return;
+          if (res?.ok && res.cues && res.cues.length > 0) {
+            cues = res.cues;
+          }
+        }
+
+        if (cues.length === 0) {
+          cues = buildFallbackCompanionCues({
+            video: activeVideo,
+            persona,
+            danmakuHighlights,
+            transcriptHighlights,
+          });
+        }
+
+        if (gen !== companionGenRef.current || !mountedRef.current) return;
+        setCompanionCueCount(cues.length);
+        ctrl?.setCues(cues);
+        await saveCompanionCueCache(cacheKey, cues);
+      } catch (err) {
+        if (gen === companionGenRef.current && mountedRef.current) {
+          showCompanionNote(
+            err instanceof Error ? err.message : '陪看脚本生成失败',
+            3500
+          );
+        }
+      } finally {
+        if (gen === companionGenRef.current && mountedRef.current) {
+          setCompanionLoadingScript(false);
+        }
+      }
+    })();
+  }, [
+    settingsLoaded,
+    settings.live2dCompanion.enabled,
+    settings.live2dCompanion.persona,
+    videoIdentityKey,
+    video?.videoId,
+    loadPlatformSubtitlesForVideo,
+    showCompanionNote,
+  ]);
+
+  const handleToggleCompanion = useCallback(() => {
+    const nextEnabled = !settingsRef.current.live2dCompanion.enabled;
+    void handleUpdateCompanion({ enabled: nextEnabled });
+    showToast(nextEnabled ? '已召唤 Live2D 陪看伴侣' : '已隐藏 Live2D 陪看伴侣');
+  }, [handleUpdateCompanion, showToast]);
+
+  const handleCompanionToggleMute = useCallback(() => {
+    const nextMuted = !settingsRef.current.live2dCompanion.muted;
+    void handleUpdateCompanion({ muted: nextMuted });
+  }, [handleUpdateCompanion]);
+
+  const handleCompanionCycleSize = useCallback(
+    (nextSize: CompanionSize) => {
+      void handleUpdateCompanion({ size: nextSize });
+    },
+    [handleUpdateCompanion]
+  );
+
+  const handleCompanionUpdatePosition = useCallback(
+    (pos: CompanionPosition) => {
+      void handleUpdateCompanion({ position: pos });
+    },
+    [handleUpdateCompanion]
+  );
+
+  const handleCompanionSpeakNow = useCallback(async () => {
+    const ctrl = companionCtrlRef.current;
+    if (!ctrl) return;
+    const playedExisting = await ctrl.speakCueNow();
+    if (playedExisting) return;
+
+    const activeVideo = videoRef.current;
+    if (!activeVideo) return;
+    const persona = settingsRef.current.live2dCompanion.persona;
+    const liveEl = findActiveVideoElement();
+    const nowSec =
+      liveEl && Number.isFinite(liveEl.currentTime) ? liveEl.currentTime : 0;
+    const durationSec =
+      (liveEl && Number.isFinite(liveEl.duration) && liveEl.duration > 0
+        ? liveEl.duration
+        : undefined) ?? activeVideo.duration;
+
+    setCompanionLoadingScript(true);
+    try {
+      const cachedMats =
+        companionMaterialsRef.current?.videoKey === getVideoKey(activeVideo)
+          ? companionMaterialsRef.current
+          : null;
+      const tSegs = transcriptRef.current?.segments ?? [];
+      const localWindow = tSegs
+        .filter((s) => Math.abs(s.start - nowSec) <= 25)
+        .map((s) => s.text)
+        .join(' ')
+        .slice(0, 180);
+      const transcriptHighlights = localWindow
+        ? [{ timeSec: Math.round(nowSec), snippet: localWindow }]
+        : [];
+
+      const provider = activeProviderRef.current;
+      let adHocCue: CompanionCue | null = null;
+      if (provider?.model.trim()) {
+        const res = await generateCompanionScript({
+          video: activeVideo,
+          provider,
+          persona,
+          danmakuHighlights: cachedMats?.danmaku ?? [],
+          hotComments: cachedMats?.hotComments ?? [],
+          transcriptHighlights,
+          durationSec,
+          singleAdHocAtSec: nowSec,
+        }).catch(() => null);
+        if (res?.ok && res.cues && res.cues[0]) {
+          adHocCue = res.cues[0];
+        }
+      }
+      if (!adHocCue) {
+        adHocCue = buildFallbackCompanionCues({
+          video: activeVideo,
+          persona,
+          danmakuHighlights: cachedMats?.danmaku ?? [],
+          transcriptHighlights,
+          singleAdHocAtSec: nowSec,
+        })[0];
+      }
+      if (mountedRef.current && adHocCue) {
+        await ctrl.speakCueNow(adHocCue);
+      }
+    } finally {
+      if (mountedRef.current) setCompanionLoadingScript(false);
+    }
+  }, []);
+
   const isBilibiliPage =
     video?.platform === 'bilibili' ||
     videoIdentityKey.startsWith('bilibili:') ||
@@ -1624,6 +2008,23 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       </div>
 
       <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
+        {/* Live2D Watch-Together Companion One-Click Toggle */}
+        <button
+          type="button"
+          onClick={handleToggleCompanion}
+          className={`inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-semibold transition ${
+            settings.live2dCompanion.enabled
+              ? 'border border-pink-400/60 bg-pink-500/15 text-pink-700 dark:border-pink-400/40 dark:bg-pink-500/20 dark:text-pink-200'
+              : 'vs-liquid-pill text-slate-700 hover:text-slate-950 dark:text-slate-200 dark:hover:text-white'
+          }`}
+          title={settings.live2dCompanion.enabled ? '关闭 Live2D 陪看伴侣' : '开启 Live2D 陪看伴侣'}
+          aria-label="切换陪看伴侣"
+          aria-pressed={settings.live2dCompanion.enabled}
+        >
+          <Cat className="h-3 w-3 shrink-0" />
+          <span>陪看</span>
+        </button>
+
         {/* Seamless Inline <-> Floating Mode Toggle on Bilibili */}
         {isBilibiliPage &&
           (isInlineMode ? (
@@ -1917,6 +2318,27 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         inlineStatusLabel={inlineStatusLabel}
         suppressCollapsedDock={
           isBilibiliPage && inlineAnchorPending && (displayModePreference ?? 'inline') === 'inline'
+        }
+        companionEnabled={settings.live2dCompanion.enabled}
+        onToggleCompanion={handleToggleCompanion}
+        companionOverlay={
+          settings.live2dCompanion.enabled ? (
+            <Live2DCompanion
+              ref={live2dRef}
+              settings={settings.live2dCompanion}
+              activeCue={companionActiveCue}
+              isSpeaking={companionSpeaking}
+              loadingScript={companionLoadingScript}
+              cueCount={companionCueCount}
+              statusNote={companionStatusNote}
+              onUpdatePosition={handleCompanionUpdatePosition}
+              onToggleMute={handleCompanionToggleMute}
+              onSpeakNow={() => void handleCompanionSpeakNow()}
+              onCycleSize={handleCompanionCycleSize}
+              onHide={() => void handleUpdateCompanion({ enabled: false })}
+              onDismissCue={() => companionCtrlRef.current?.stopSpeaking()}
+            />
+          ) : null
         }
         onOpen={() => setCardOpen(true)}
         onPopOutFloating={isBilibiliPage ? handlePopOutFloating : undefined}

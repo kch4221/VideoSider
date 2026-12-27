@@ -109,3 +109,18 @@ class AudioSttResponse(BaseModel):
     language: str | None = None
     engine: SttEngineType
     elapsed_ms: int
+
+
+TtsProviderType = Literal["volcengine", "openai"]
+TtsFormatType = Literal["mp3", "wav"]
+
+
+class TtsSynthesizeRequest(BaseModel):
+    text: str
+    provider: TtsProviderType = "volcengine"
+    base_url: str | None = None
+    api_key: str = ""
+    model: str | None = None
+    voice: str | None = None
+    speed: float = 1.0
+    format: TtsFormatType = "mp3"

@@ -1,4 +1,22 @@
+import {
+  buildCompanionScriptMessages,
+  parseCompanionScriptResponse,
+  type CompanionCue,
+} from '../shared/companionPlanner';
+import {
+  extractBilibiliHotComments,
+  parseBilibiliDanmakuXml,
+  type DanmakuHighlight,
+  type DanmakuItem,
+  type HotCommentItem,
+  type TranscriptHighlightWindow,
+} from '../shared/danmaku';
 import { isSupportedVideoUrl } from '../shared/floatingCard';
+import {
+  COMPANION_PERSONA_CONFIGS,
+  type CompanionPersona,
+  type TtsProvider,
+} from '../shared/live2dSettings';
 import { fetchProviderModels, normalizeBaseUrl, streamChatCompletion } from '../shared/llm';
 import type {
   BackgroundRequest,
@@ -849,6 +867,261 @@ async function fetchBilibiliSubtitles(video: VideoInfo): Promise<{ transcript?: 
   };
 }
 
+// ---------------------------------------------------------------------------
+// Live2D Watch-Together Companion: Danmaku / Script / TTS Proxies
+// ---------------------------------------------------------------------------
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 8192;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+async function decodeBilibiliDanmakuBuffer(buffer: ArrayBuffer): Promise<string> {
+  const utf8Decoder = new TextDecoder('utf-8');
+  const direct = utf8Decoder.decode(buffer);
+  if (direct.includes('<d ') || direct.includes('<i>')) {
+    return direct;
+  }
+  if (typeof DecompressionStream === 'function') {
+    for (const format of ['deflate-raw', 'gzip', 'deflate'] as const) {
+      try {
+        const stream = new Blob([buffer]).stream().pipeThrough(new DecompressionStream(format));
+        const text = await new Response(stream).text();
+        if (text.includes('<d ') || text.includes('<i>')) {
+          return text;
+        }
+      } catch {
+        // Try next compression format
+      }
+    }
+  }
+  return direct;
+}
+
+async function fetchBilibiliDanmakuAndComments(
+  video: VideoInfo
+): Promise<{ danmakuItems: DanmakuItem[]; hotComments: HotCommentItem[] }> {
+  if (video.platform !== 'bilibili') {
+    return { danmakuItems: [], hotComments: [] };
+  }
+
+  let cid = video.cid;
+  let aid = video.aid;
+  if (!cid || !aid) {
+    try {
+      const resolved = await resolveBilibiliCid(video);
+      cid = cid ?? resolved.cid;
+      aid = aid ?? resolved.aid;
+    } catch {
+      // Best-effort
+    }
+  }
+
+  if (!aid && video.bvid) {
+    try {
+      const viewResp = await fetch(
+        `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(video.bvid)}`,
+        { credentials: 'include' }
+      );
+      if (viewResp.ok) {
+        const viewJson = (await viewResp.json()) as { data?: { aid?: number; cid?: number } };
+        if (viewJson.data?.aid) aid = String(viewJson.data.aid);
+        if (!cid && viewJson.data?.cid) cid = viewJson.data.cid;
+      }
+    } catch {
+      // Best-effort
+    }
+  }
+
+  let danmakuItems: DanmakuItem[] = [];
+  if (cid) {
+    try {
+      const dmController = new AbortController();
+      const dmTimer = setTimeout(() => dmController.abort(), 8000);
+      try {
+        const resp = await fetch(`https://comment.bilibili.com/${cid}.xml`, {
+          credentials: 'include',
+          signal: dmController.signal,
+        });
+        if (resp.ok) {
+          const buf = await resp.arrayBuffer();
+          const xml = await decodeBilibiliDanmakuBuffer(buf);
+          danmakuItems = parseBilibiliDanmakuXml(xml);
+        }
+      } finally {
+        clearTimeout(dmTimer);
+      }
+    } catch {
+      // Best-effort; leave empty if blocked or network fails
+    }
+  }
+
+  let hotComments: HotCommentItem[] = [];
+  if (aid) {
+    try {
+      const cmtController = new AbortController();
+      const cmtTimer = setTimeout(() => cmtController.abort(), 5000);
+      try {
+        const resp = await fetch(
+          `https://api.bilibili.com/x/v2/reply/main?type=1&oid=${encodeURIComponent(aid)}&mode=3&ps=12`,
+          {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+            signal: cmtController.signal,
+          }
+        );
+        if (resp.ok) {
+          const json = await resp.json();
+          hotComments = extractBilibiliHotComments(json, 8);
+        }
+      } finally {
+        clearTimeout(cmtTimer);
+      }
+    } catch {
+      // Best-effort; never fail danmaku if hot comments are unavailable
+    }
+  }
+
+  return { danmakuItems, hotComments };
+}
+
+async function generateCompanionScriptViaLlm(params: {
+  video: VideoInfo;
+  provider: Parameters<typeof streamChatCompletion>[0];
+  persona: CompanionPersona;
+  danmakuHighlights: DanmakuHighlight[];
+  hotComments: HotCommentItem[];
+  transcriptHighlights: TranscriptHighlightWindow[];
+  durationSec?: number;
+  singleAdHocAtSec?: number;
+}): Promise<CompanionCue[]> {
+  if (!params.provider.model.trim()) {
+    throw new Error('尚未选择大模型，请在设置中配置 LLM 模型');
+  }
+  const messages = buildCompanionScriptMessages({
+    video: params.video,
+    persona: params.persona,
+    danmakuHighlights: params.danmakuHighlights,
+    hotComments: params.hotComments,
+    transcriptHighlights: params.transcriptHighlights,
+    durationSec: params.durationSec,
+    singleAdHocAtSec: params.singleAdHocAtSec,
+  });
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 45_000);
+  let accumulated = '';
+  let streamError: string | null = null;
+
+  try {
+    await streamChatCompletion(
+      params.provider,
+      messages,
+      {
+        onDelta: (delta) => {
+          accumulated += delta;
+        },
+        onDone: () => {},
+        onError: (err) => {
+          streamError = err;
+        },
+      },
+      controller.signal
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
+  }
+
+  const personaCfg =
+    COMPANION_PERSONA_CONFIGS[params.persona] ?? COMPANION_PERSONA_CONFIGS.playful_catgirl;
+  const isAdHoc = typeof params.singleAdHocAtSec === 'number';
+  const cues = parseCompanionScriptResponse(accumulated, {
+    durationSec: params.durationSec ?? params.video.duration,
+    minGapSec: isAdHoc ? 0 : personaCfg.minGapSec,
+    maxCues: isAdHoc ? 1 : personaCfg.maxCues,
+    idPrefix: isAdHoc ? `adhoc_${Math.round(params.singleAdHocAtSec!)}` : `cue_${params.persona}`,
+  });
+
+  if (cues.length === 0) {
+    throw new Error('模型未能生成有效的陪看台词 JSON');
+  }
+  return cues;
+}
+
+async function synthesizeCompanionTtsViaCompanion(params: {
+  companionUrl: string;
+  text: string;
+  provider: TtsProvider;
+  baseUrl?: string;
+  apiKey: string;
+  model?: string;
+  voice?: string;
+  speed?: number;
+}): Promise<{ audioBase64: string; contentType: string; cacheStatus: string }> {
+  const base = normalizeBaseUrl(params.companionUrl || 'http://127.0.0.1:18425');
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 25_000);
+  try {
+    const resp = await fetch(`${base}/api/tts/synthesize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: params.text,
+        provider: params.provider,
+        base_url: params.baseUrl || null,
+        api_key: params.apiKey,
+        model: params.model || null,
+        voice: params.voice || null,
+        speed: typeof params.speed === 'number' ? params.speed : 1.0,
+        format: 'mp3',
+      }),
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      let detail = '';
+      try {
+        const errJson = (await resp.json()) as { detail?: string; error?: string };
+        detail = errJson.detail || errJson.error || '';
+      } catch {
+        detail = (await resp.text().catch(() => '')).slice(0, 240);
+      }
+      throw new Error(detail || `TTS 合成失败 (HTTP ${resp.status})`);
+    }
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength === 0) {
+      throw new Error('TTS 返回空音频');
+    }
+    return {
+      audioBase64: arrayBufferToBase64(buf),
+      contentType: resp.headers.get('content-type') || 'audio/mpeg',
+      cacheStatus: resp.headers.get('x-tts-cache') || 'miss',
+    };
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error('TTS 合成超时，请检查 Companion 状态或网络');
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+      throw new Error(
+        `无法连接本地 Companion (${base})，请确认已重启最新 Companion 服务`
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 async function fetchSpecificTrack(video: VideoInfo, track: SubtitleTrack): Promise<TranscriptSegment[]> {
   if (video.platform === 'youtube') {
     const segs = await fetchYouTubeTrackSegments(track.url, video.tabId);
@@ -1075,6 +1348,73 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
           language: res.language,
           engine: res.engine,
           elapsedMs: res.elapsedMs,
+        })
+      )
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    return true;
+  }
+
+  if (rawMessage.type === 'FETCH_COMPANION_MATERIALS') {
+    fetchBilibiliDanmakuAndComments(rawMessage.video)
+      .then((res) =>
+        sendResponse({
+          ok: true,
+          danmakuItems: res.danmakuItems,
+          hotComments: res.hotComments,
+        })
+      )
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    return true;
+  }
+
+  if (rawMessage.type === 'GENERATE_COMPANION_SCRIPT') {
+    generateCompanionScriptViaLlm({
+      video: rawMessage.video,
+      provider: rawMessage.provider,
+      persona: rawMessage.persona,
+      danmakuHighlights: rawMessage.danmakuHighlights,
+      hotComments: rawMessage.hotComments,
+      transcriptHighlights: rawMessage.transcriptHighlights,
+      durationSec: rawMessage.durationSec,
+      singleAdHocAtSec: rawMessage.singleAdHocAtSec,
+    })
+      .then((cues) => sendResponse({ ok: true, cues }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    return true;
+  }
+
+  if (rawMessage.type === 'SYNTHESIZE_COMPANION_TTS') {
+    synthesizeCompanionTtsViaCompanion({
+      companionUrl: rawMessage.companionUrl,
+      text: rawMessage.text,
+      provider: rawMessage.provider,
+      baseUrl: rawMessage.baseUrl,
+      apiKey: rawMessage.apiKey,
+      model: rawMessage.model,
+      voice: rawMessage.voice,
+      speed: rawMessage.speed,
+    })
+      .then((res) =>
+        sendResponse({
+          ok: true,
+          audioBase64: res.audioBase64,
+          contentType: res.contentType,
+          cacheStatus: res.cacheStatus,
         })
       )
       .catch((err) =>

@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__
@@ -30,8 +30,10 @@ from .models import (
     SubtitlesResponse,
     TranscribeRequest,
     TranscriptSegment,
+    TtsSynthesizeRequest,
 )
 from .subtitles import extract_subtitles
+from .tts import TtsClientError, TtsDiskCache, synthesize_tts, synthesize_tts_with_cache
 
 MAX_DIRECT_AUDIO_BYTES = 25 * 1024 * 1024  # 25 MB safety cap for short voice queries
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]")
@@ -88,6 +90,8 @@ def create_app(
     job_manager: JobManager | None = None,
     subtitle_extractor: Callable[..., SubtitlesResponse] = extract_subtitles,
     audio_converter: Callable[[Path, Path], Path] = convert_uploaded_audio_to_16k_wav,
+    tts_cache_dir: Path | None = None,
+    tts_synthesizer: Callable[[TtsSynthesizeRequest], tuple[bytes, str]] = synthesize_tts,
 ) -> FastAPI:
     app = FastAPI(title="VideoSider Local STT Companion", version=__version__)
 
@@ -104,9 +108,14 @@ def create_app(
         companion_root = Path(__file__).resolve().parents[2]
         cache_dir = companion_root / ".cache" / "transcripts"
 
+    if tts_cache_dir is None:
+        tts_cache_dir = cache_dir.parent / "tts"
+
     cache = TranscriptCache(cache_dir)
+    tts_cache = TtsDiskCache(tts_cache_dir)
     manager = job_manager or JobManager(cache=cache)
     app.state.cache = cache
+    app.state.tts_cache = tts_cache
     app.state.job_manager = manager
 
     @app.get("/health", response_model=HealthResponse)
@@ -263,6 +272,29 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
         return job
+
+    @app.post("/api/tts/synthesize")
+    async def tts_synthesize(req: TtsSynthesizeRequest) -> Response:
+        try:
+            result = await asyncio.to_thread(
+                synthesize_tts_with_cache,
+                req,
+                tts_cache,
+                tts_synthesizer,
+            )
+        except TtsClientError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return Response(
+            content=result.audio_bytes,
+            media_type=result.media_type,
+            headers={
+                "X-TTS-Cache": "hit" if result.cache_hit else "miss",
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.delete("/api/cache")
     async def clear_cache() -> dict[str, int]:

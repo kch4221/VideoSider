@@ -21,6 +21,10 @@
 - **多模型后端**
   - **Magpie 本地网关**（默认预设 `http://127.0.0.1:3425`，本机免密钥直连，支持一键拉取模型列表）。
   - **OpenAI 兼容接口**（OpenAI、DeepSeek、OpenRouter、SiliconFlow 等）、**Anthropic 原生**（`/v1/messages`）、**Google Gemini 原生**（`streamGenerateContent?alt=sse`）。
+- **可拖拽 Live2D AI 陪看伴侣 & 豆包 TTS（口型同步 + 智能闪避）**
+  - 点击卡片头部 **「陪看」** 按钮即可召唤透明背景、可自由拖拽并记忆位置的 Live2D 星光猫娘（内置 8 种表情、12 组弹簧物理、自动眨眼、视线跟随与摸头星芒粒子互动）。
+  - **Bilibili** 自动抓取高能/刷屏弹幕（`comment.bilibili.com/{cid}.xml`）与高赞热评；**YouTube** 基于字幕亮点生成陪看反应；每个视频仅调用一次 LLM 生成吐槽脚本并滚动预生成后续 2–3 句 TTS 语音。
+  - 集成火山方舟 **豆包 TTS (`doubao-seed-tts-2.0`)**，默认音色为 **小何 2.0 (`zh_female_xiaohe_uranus_bigtts`)**，同时内置 8 个实测可用音色与自定义 Speaker ID 输入，支持 **智能闪避（说话时平滑压低视频音量至 25% 并自动恢复）**、实时 RMS 口型同步与 Companion 磁盘缓存。
 
 ---
 
@@ -113,3 +117,10 @@ cd companion && uv run pytest
    - B站对未登录游客隐藏了大部分 AI 字幕与 CC 字幕，请先在当前浏览器中登录 B站账号后刷新重试；若该视频本身无字幕，直接点击 **「使用语音转文字 (STT) 重新提取」** 即可。
 3. **Companion 本地转写需要下载会员/年龄限制视频音频？**
    - 可在 **设置 → 语音转文字 → yt-dlp 浏览器 Cookies** 中选择 `Chrome`，Companion 会自动复用浏览器登录态提取音频。
+
+---
+
+## 版权与致谢
+
+- Live2D 陪看伴侣角色与 WebGL2 分层渲染引擎基于原画作者 **ZipZipPipe** 与开源项目 **`iswhater/gemini-neko-live2d`**（协议：**CC BY-NC-SA 4.0**，仅限个人非商业使用，保留原作者署名与分层协议）。
+- 贴图资源已本地优化为透明 RGBA WebP（约 `1.10 MB`），随扩展打包于 `extension/public/live2d/gemini-neko/`。

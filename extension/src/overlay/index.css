@@ -513,3 +513,43 @@
   background-size: 200% 100%;
   animation: vs-progress-shimmer 2.2s linear infinite;
 }
+
+@keyframes vs-bubble-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.vs-bubble-in {
+  animation: vs-bubble-in 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes vs-speak-pulse {
+  0%,
+  100% {
+    transform: scaleY(0.45);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.vs-speak-bar {
+  transform-origin: bottom;
+  animation: vs-speak-pulse 0.65s ease-in-out infinite;
+}
+
+.vs-speak-bar-2 {
+  animation-delay: 0.14s;
+}
+
+.vs-speak-bar-3 {
+  animation-delay: 0.28s;
+}

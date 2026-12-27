@@ -156,6 +156,7 @@ export interface SttSettings {
 }
 
 import type { BilibiliThemeSettings } from './bilibiliTheme';
+import type { Live2DCompanionSettings } from './live2dSettings';
 
 export type ThemeMode = 'system' | 'light' | 'dark';
 
@@ -165,6 +166,7 @@ export interface AppSettings {
   providers: ProviderProfile[];
   stt: SttSettings;
   bilibiliTheme: BilibiliThemeSettings;
+  live2dCompanion: Live2DCompanionSettings;
 }
 
 export interface FloatingCardGeometry {

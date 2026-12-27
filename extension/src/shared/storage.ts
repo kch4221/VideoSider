@@ -8,6 +8,11 @@ import {
   DEFAULT_BILIBILI_THEME,
   normalizeBilibiliThemeSettings,
 } from './bilibiliTheme';
+import type { CompanionCue } from './companionPlanner';
+import {
+  DEFAULT_LIVE2D_COMPANION_SETTINGS,
+  normalizeLive2DCompanionSettings,
+} from './live2dSettings';
 import type {
   AppSettings,
   ChatMessage,
@@ -18,10 +23,12 @@ import type {
 
 const SETTINGS_KEY = 'videosider_settings_v1';
 const VIDEO_CACHE_KEY = 'videosider_video_cache_v1';
+const COMPANION_CUES_CACHE_KEY = 'videosider_companion_cues_v1';
 const CARD_GEOMETRY_KEY = 'videosider_card_geometry_v1';
 const CARD_OPEN_KEY = 'videosider_card_open_v1';
 const DOCK_LAUNCHER_TOP_KEY = 'videosider_dock_launcher_top_v1';
 const MAX_CACHED_VIDEOS = 25;
+const MAX_CACHED_COMPANION_SCRIPTS = 20;
 // Stay well below Chrome's 10MB chrome.storage.local quota
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
 export const MAX_PERSISTED_IMAGES_PER_VIDEO = 4;
@@ -83,6 +90,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     cloudModel: 'whisper-1',
   },
   bilibiliTheme: { ...DEFAULT_BILIBILI_THEME },
+  live2dCompanion: { ...DEFAULT_LIVE2D_COMPANION_SETTINGS },
 };
 
 export async function loadSettings(): Promise<AppSettings> {
@@ -92,11 +100,13 @@ export async function loadSettings(): Promise<AppSettings> {
   const bilibiliTheme = normalizeBilibiliThemeSettings(
     storedBiliTheme ?? saved?.bilibiliTheme
   );
+  const live2dCompanion = normalizeLive2DCompanionSettings(saved?.live2dCompanion);
 
   if (!saved) {
     return {
       ...structuredClone(DEFAULT_SETTINGS),
       bilibiliTheme,
+      live2dCompanion,
     };
   }
   const providers =
@@ -117,15 +127,18 @@ export async function loadSettings(): Promise<AppSettings> {
       ...(saved.stt ?? {}),
     },
     bilibiliTheme,
+    live2dCompanion,
   };
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
   const normalizedBiliTheme = normalizeBilibiliThemeSettings(settings.bilibiliTheme);
+  const normalizedCompanion = normalizeLive2DCompanionSettings(settings.live2dCompanion);
   await chrome.storage.local.set({
     [SETTINGS_KEY]: {
       ...settings,
       bilibiliTheme: normalizedBiliTheme,
+      live2dCompanion: normalizedCompanion,
     },
     [BILIBILI_THEME_STORAGE_KEY]: normalizedBiliTheme,
   });
@@ -399,8 +412,54 @@ export async function saveVideoCache(videoKey: string, entry: VideoCacheEntry): 
 
 export async function clearAllVideoCache(): Promise<void> {
   const run = async () => {
-    await chrome.storage.local.remove(VIDEO_CACHE_KEY);
+    await chrome.storage.local.remove([VIDEO_CACHE_KEY, COMPANION_CUES_CACHE_KEY]);
   };
   cacheWriteQueue = cacheWriteQueue.then(run, run);
   return cacheWriteQueue;
+}
+
+interface CompanionCueCacheRecord {
+  cues: CompanionCue[];
+  updatedAt: number;
+}
+
+export async function loadCompanionCueCache(cacheKey: string): Promise<CompanionCue[] | null> {
+  try {
+    const raw = await chrome.storage.local.get(COMPANION_CUES_CACHE_KEY);
+    const map = raw[COMPANION_CUES_CACHE_KEY];
+    if (!map || typeof map !== 'object') return null;
+    const rec = (map as Record<string, CompanionCueCacheRecord>)[cacheKey];
+    if (!rec || !Array.isArray(rec.cues) || rec.cues.length === 0) return null;
+    return rec.cues;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCompanionCueCache(cacheKey: string, cues: CompanionCue[]): Promise<void> {
+  if (!cacheKey || cues.length === 0) return;
+  try {
+    const raw = await chrome.storage.local.get(COMPANION_CUES_CACHE_KEY);
+    const existing =
+      raw[COMPANION_CUES_CACHE_KEY] && typeof raw[COMPANION_CUES_CACHE_KEY] === 'object'
+        ? (raw[COMPANION_CUES_CACHE_KEY] as Record<string, CompanionCueCacheRecord>)
+        : {};
+    const next: Record<string, CompanionCueCacheRecord> = {
+      ...existing,
+      [cacheKey]: { cues, updatedAt: Date.now() },
+    };
+    const keys = Object.keys(next).sort(
+      (a, b) => (next[a]?.updatedAt ?? 0) - (next[b]?.updatedAt ?? 0)
+    );
+    let excess = keys.length - MAX_CACHED_COMPANION_SCRIPTS;
+    for (const k of keys) {
+      if (excess <= 0) break;
+      if (k === cacheKey) continue;
+      delete next[k];
+      excess -= 1;
+    }
+    await chrome.storage.local.set({ [COMPANION_CUES_CACHE_KEY]: next });
+  } catch {
+    // ignore storage errors
+  }
 }

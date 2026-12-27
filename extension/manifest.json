@@ -32,6 +32,7 @@
     "https://*.youtube.com/*",
     "https://youtu.be/*",
     "https://*.bilibili.com/*",
+    "https://comment.bilibili.com/*",
     "https://*.hdslb.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*",
@@ -59,6 +60,14 @@
     {
       "resources": ["wallpapers/*"],
       "matches": ["https://*.bilibili.com/*"]
+    },
+    {
+      "resources": ["live2d/*"],
+      "matches": [
+        "https://*.bilibili.com/*",
+        "https://*.youtube.com/*",
+        "https://youtu.be/*"
+      ]
     }
   ]
 }

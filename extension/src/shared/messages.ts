@@ -1,4 +1,14 @@
 import type {
+  CompanionCue,
+} from './companionPlanner';
+import type {
+  DanmakuHighlight,
+  DanmakuItem,
+  HotCommentItem,
+  TranscriptHighlightWindow,
+} from './danmaku';
+import type { CompanionPersona, TtsProvider } from './live2dSettings';
+import type {
   CompanionHealthResponse,
   LlmJobSnapshot,
   LlmMessage,
@@ -75,6 +85,32 @@ export type BackgroundRequest =
       audioBase64: string;
       mimeType: string;
       stt: SttSettings;
+    }
+  | {
+      type: 'FETCH_COMPANION_MATERIALS';
+      video: VideoInfo;
+    }
+  | {
+      type: 'GENERATE_COMPANION_SCRIPT';
+      video: VideoInfo;
+      provider: ProviderProfile;
+      persona: CompanionPersona;
+      danmakuHighlights: DanmakuHighlight[];
+      hotComments: HotCommentItem[];
+      transcriptHighlights: TranscriptHighlightWindow[];
+      durationSec?: number;
+      singleAdHocAtSec?: number;
+    }
+  | {
+      type: 'SYNTHESIZE_COMPANION_TTS';
+      companionUrl: string;
+      text: string;
+      provider: TtsProvider;
+      baseUrl?: string;
+      apiKey: string;
+      model?: string;
+      voice?: string;
+      speed?: number;
     };
 
 export type ContentScriptCommand =
@@ -132,6 +168,27 @@ export interface TranscribeVoiceAudioResponse {
   language?: string | null;
   engine?: SttEngine;
   elapsedMs?: number;
+  error?: string;
+}
+
+export interface CompanionMaterialsResponse {
+  ok: boolean;
+  danmakuItems?: DanmakuItem[];
+  hotComments?: HotCommentItem[];
+  error?: string;
+}
+
+export interface CompanionScriptResponse {
+  ok: boolean;
+  cues?: CompanionCue[];
+  error?: string;
+}
+
+export interface CompanionTtsResponse {
+  ok: boolean;
+  audioBase64?: string;
+  contentType?: string;
+  cacheStatus?: string;
   error?: string;
 }
 

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  Cat,
   Check,
   CheckCircle2,
   Cpu,
@@ -8,12 +9,15 @@ import {
   EyeOff,
   Loader2,
   Palette,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Server,
   Sparkles,
+  Square,
   Trash2,
+  Volume2,
   XCircle,
 } from 'lucide-react';
 import {
@@ -22,6 +26,21 @@ import {
   type BilibiliThemeSettings,
 } from '../../shared/bilibiliTheme';
 import type { CardDisplayMode } from '../../shared/bilibiliAnchor';
+import {
+  COMPANION_PERSONA_CONFIGS,
+  DEFAULT_DOUBAO_TTS_MODEL,
+  DEFAULT_DOUBAO_TTS_VOICE,
+  DEFAULT_OPENAI_TTS_BASE_URL,
+  DEFAULT_OPENAI_TTS_MODEL,
+  DEFAULT_OPENAI_TTS_VOICE,
+  DOUBAO_VERIFIED_VOICES,
+  OPENAI_TTS_VOICES,
+  resolveEffectiveTtsConfig,
+  type CompanionAudioBehavior,
+  type CompanionPersona,
+  type Live2DCompanionSettings,
+  type TtsProvider,
+} from '../../shared/live2dSettings';
 import type {
   AppSettings,
   CompanionHealthResponse,
@@ -29,7 +48,12 @@ import type {
   ProviderType,
   ThemeMode,
 } from '../../shared/types';
-import { checkCompanionHealth, clearCompanionCache, testLlmProvider } from '../api';
+import {
+  checkCompanionHealth,
+  clearCompanionCache,
+  synthesizeCompanionTts,
+  testLlmProvider,
+} from '../api';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -43,7 +67,7 @@ interface SettingsViewProps {
   onBack: () => void;
 }
 
-type Section = 'llm' | 'stt' | 'general';
+type Section = 'llm' | 'stt' | 'companion' | 'general';
 
 const PROVIDER_TYPE_LABELS: Record<ProviderType, string> = {
   magpie: 'Magpie 本地网关 (OpenAI 兼容)',
@@ -99,7 +123,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [selectedId, setSelectedId] = useState<string>(settings.activeProviderId);
   const [showKey, setShowKey] = useState(false);
   const [showCloudSttKey, setShowCloudSttKey] = useState(false);
+  const [showTtsKey, setShowTtsKey] = useState(false);
   const [modelFilter, setModelFilter] = useState('');
+
+  const [testingTts, setTestingTts] = useState(false);
+  const [ttsPreviewPlaying, setTtsPreviewPlaying] = useState(false);
+  const [ttsTestResult, setTtsTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
+  const previewAudioRef = React.useRef<HTMLAudioElement | null>(null);
 
   const [testingLlm, setTestingLlm] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -237,6 +267,102 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     void onUpdateBilibiliTheme(patch);
   };
 
+  const updateCompanion = (patch: Partial<Live2DCompanionSettings>) => {
+    updateDraft((prev) => ({
+      ...prev,
+      live2dCompanion: {
+        ...prev.live2dCompanion,
+        ...patch,
+      },
+    }));
+  };
+
+  const stopTtsPreview = () => {
+    if (previewAudioRef.current) {
+      try {
+        previewAudioRef.current.pause();
+        previewAudioRef.current.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      previewAudioRef.current = null;
+    }
+    setTtsPreviewPlaying(false);
+  };
+
+  React.useEffect(() => () => stopTtsPreview(), []);
+
+  const handlePreviewTts = async () => {
+    if (ttsPreviewPlaying) {
+      stopTtsPreview();
+      return;
+    }
+    const eff = resolveEffectiveTtsConfig(draft.live2dCompanion, draft.stt);
+    if (!eff.apiKey) {
+      setTtsTestResult({
+        ok: false,
+        msg: '请先填写 TTS API Key，或在「语音转文字」中配置火山方舟云端 STT API Key 后开启复用。',
+      });
+      return;
+    }
+    setTestingTts(true);
+    setTtsTestResult(null);
+    try {
+      const voiceLabel =
+        eff.provider === 'volcengine'
+          ? DOUBAO_VERIFIED_VOICES.find((v) => v.id === eff.voice)?.label || eff.voice
+          : eff.voice;
+      const sampleText = `哈喽呀，我是${voiceLabel}，以后我就蹲在屏幕旁边陪你一起看视频吐槽啦喵！`;
+      const res = await synthesizeCompanionTts({
+        companionUrl: draft.stt.companionUrl,
+        text: sampleText,
+        provider: eff.provider,
+        baseUrl: eff.baseUrl,
+        apiKey: eff.apiKey,
+        model: eff.model,
+        voice: eff.voice,
+        speed: eff.speed,
+      });
+      if (!res.ok || !res.audioBase64) {
+        setTtsTestResult({ ok: false, msg: res.error || '试听合成失败' });
+        return;
+      }
+      stopTtsPreview();
+      const audio = new Audio(`data:${res.contentType || 'audio/mpeg'};base64,${res.audioBase64}`);
+      audio.volume = Math.max(0.1, Math.min(1, draft.live2dCompanion.volume));
+      previewAudioRef.current = audio;
+      setTtsPreviewPlaying(true);
+      audio.onended = () => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+          setTtsPreviewPlaying(false);
+        }
+      };
+      audio.onerror = () => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+          setTtsPreviewPlaying(false);
+        }
+        setTtsTestResult({ ok: false, msg: '音频播放失败，请检查返回格式' });
+      };
+      await audio.play();
+      setTtsTestResult({
+        ok: true,
+        msg: `正在试听「${voiceLabel}」（${res.cacheStatus === 'hit' ? '缓存命中' : '实时合成'}）`,
+      });
+    } catch (err) {
+      setTtsTestResult({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTestingTts(false);
+    }
+  };
+
+  const effTts = resolveEffectiveTtsConfig(draft.live2dCompanion, draft.stt);
+  const isKnownDoubaoVoice = DOUBAO_VERIFIED_VOICES.some(
+    (v) => v.id === draft.live2dCompanion.ttsVoice
+  );
+  const isKnownOpenAiVoice = OPENAI_TTS_VOICES.includes(draft.live2dCompanion.ttsVoice);
+
   return (
     <div className="flex h-full flex-col overflow-hidden bg-transparent">
       {/* Settings Header (Liquid Glass) */}
@@ -261,19 +387,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Section Tabs (Apple Segmented Glass) */}
       <div className="vs-liquid-strip shrink-0 px-3 py-2">
-        <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-full p-0.5">
+        <div className="vs-liquid-segmented grid grid-cols-4 gap-1 rounded-full p-0.5">
           {(
             [
-              ['llm', '大模型配置'],
+              ['llm', '大模型'],
               ['stt', '语音转文字'],
-              ['general', '主题与通用'],
+              ['companion', '陪看伴侣'],
+              ['general', '主题通用'],
             ] as Array<[Section, string]>
           ).map(([id, label]) => (
             <button
               key={id}
               type="button"
               onClick={() => setSection(id)}
-              className={`rounded-full py-1.5 text-[12px] font-medium transition ${
+              className={`rounded-full py-1.5 text-[11.5px] font-medium transition ${
                 section === id
                   ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
                   : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
@@ -808,6 +935,371 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
           </>
+        )}
+
+        {section === 'companion' && (
+          <div className="space-y-3">
+            {/* Master toggle & Persona */}
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-pink-500 to-violet-500 text-white shadow-sm">
+                    <Cat className="h-3.5 w-3.5" />
+                  </div>
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                      Live2D 陪看伴侣 &amp; 豆包 TTS
+                    </div>
+                    <div className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
+                      B站抓取高能弹幕与热评，YouTube 基于字幕亮点生成实时吐槽与口型同步
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draft.live2dCompanion.enabled}
+                  onClick={() =>
+                    updateCompanion({ enabled: !draft.live2dCompanion.enabled })
+                  }
+                  className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                    draft.live2dCompanion.enabled
+                      ? 'bg-pink-500'
+                      : 'bg-slate-300 dark:bg-slate-600'
+                  }`}
+                  title={draft.live2dCompanion.enabled ? '关闭 Live2D 陪看伴侣' : '开启 Live2D 陪看伴侣'}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      draft.live2dCompanion.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  陪看人设与吐槽频率
+                </div>
+                <div className="space-y-1.5">
+                  {(Object.keys(COMPANION_PERSONA_CONFIGS) as CompanionPersona[]).map((pid) => {
+                    const cfg = COMPANION_PERSONA_CONFIGS[pid];
+                    const selected = draft.live2dCompanion.persona === pid;
+                    return (
+                      <button
+                        key={pid}
+                        type="button"
+                        onClick={() => updateCompanion({ persona: pid })}
+                        className={`flex w-full items-start justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition ${
+                          selected
+                            ? 'border-pink-400/80 bg-pink-500/10 dark:border-pink-400/60 dark:bg-pink-500/15'
+                            : 'border-slate-200/70 bg-white/55 hover:bg-white/85 dark:border-white/10 dark:bg-white/5 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[12px] font-semibold text-slate-800 dark:text-slate-100">
+                            {cfg.label}
+                          </div>
+                          <div className="mt-0.5 text-[10.5px] text-slate-500 dark:text-slate-400">
+                            {cfg.description}
+                          </div>
+                        </div>
+                        {selected && (
+                          <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-pink-600 dark:text-pink-300" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  说话时视频音频处理
+                </div>
+                <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-xl p-0.5">
+                  {(
+                    [
+                      ['ducking', '智能闪避 25%'],
+                      ['mix', '同时播放'],
+                      ['pause', '说话时暂停'],
+                    ] as Array<[CompanionAudioBehavior, string]>
+                  ).map(([mode, label]) => {
+                    const active = draft.live2dCompanion.audioBehavior === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => updateCompanion({ audioBehavior: mode })}
+                        className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
+                          active
+                            ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 pt-0.5">
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                    <span>伴侣音量</span>
+                    <span className="font-mono font-medium">
+                      {Math.round(draft.live2dCompanion.volume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1}
+                    step={0.05}
+                    value={draft.live2dCompanion.volume}
+                    onChange={(e) =>
+                      updateCompanion({ volume: parseFloat(e.target.value) })
+                    }
+                    className="w-full accent-pink-500"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                    <span>语速倍率</span>
+                    <span className="font-mono font-medium">
+                      {draft.live2dCompanion.ttsSpeed.toFixed(2)}x
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.8}
+                    max={1.3}
+                    step={0.05}
+                    value={draft.live2dCompanion.ttsSpeed}
+                    onChange={(e) =>
+                      updateCompanion({ ttsSpeed: parseFloat(e.target.value) })
+                    }
+                    className="w-full accent-pink-500"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Doubao / OpenAI TTS Configuration */}
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                <Volume2 className="h-4 w-4 text-pink-500" />
+                <span>豆包 TTS 语音合成</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                {(
+                  [
+                    ['volcengine', '火山方舟豆包 TTS', 'doubao-seed-tts-2.0'],
+                    ['openai', 'OpenAI 兼容 TTS', '/v1/audio/speech'],
+                  ] as Array<[TtsProvider, string, string]>
+                ).map(([prov, title, sub]) => {
+                  const active = draft.live2dCompanion.ttsProvider === prov;
+                  return (
+                    <button
+                      key={prov}
+                      type="button"
+                      onClick={() =>
+                        updateCompanion({
+                          ttsProvider: prov,
+                          ttsModel:
+                            prov === 'openai'
+                              ? DEFAULT_OPENAI_TTS_MODEL
+                              : DEFAULT_DOUBAO_TTS_MODEL,
+                          ttsVoice:
+                            prov === 'openai'
+                              ? DEFAULT_OPENAI_TTS_VOICE
+                              : DEFAULT_DOUBAO_TTS_VOICE,
+                          ttsBaseUrl:
+                            prov === 'openai' ? DEFAULT_OPENAI_TTS_BASE_URL : '',
+                        })
+                      }
+                      className={`rounded-lg border p-2 text-left transition ${
+                        active
+                          ? 'border-pink-400 bg-pink-50/80 dark:border-pink-400/60 dark:bg-pink-500/15'
+                          : 'border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      <div className="text-[11.5px] font-semibold text-slate-800 dark:text-slate-100">
+                        {title}
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                        {sub}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl bg-slate-50 px-2.5 py-2 text-[11.5px] text-slate-700 dark:bg-slate-800/70 dark:text-slate-200">
+                <span className="inline-flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={draft.live2dCompanion.ttsReuseSttArkKey}
+                    onChange={(e) =>
+                      updateCompanion({ ttsReuseSttArkKey: e.target.checked })
+                    }
+                    className="accent-pink-500"
+                  />
+                  <span>自动复用云端 STT 的火山方舟 API Key</span>
+                </span>
+                <span
+                  className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                    draft.stt.cloudApiKey.trim()
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                      : 'bg-slate-200 text-slate-500 dark:bg-slate-700 dark:text-slate-400'
+                  }`}
+                >
+                  {draft.stt.cloudApiKey.trim() ? '已检测到 Key' : '未填 STT Key'}
+                </span>
+              </label>
+
+              <div>
+                <label className="mb-1 block text-[11.5px] text-slate-500 dark:text-slate-400">
+                  独立 TTS API Key（留空且开启复用时自动使用云端 STT Key）
+                </label>
+                <div className="relative">
+                  <input
+                    type={showTtsKey ? 'text' : 'password'}
+                    value={draft.live2dCompanion.ttsApiKey}
+                    onChange={(e) => updateCompanion({ ttsApiKey: e.target.value })}
+                    placeholder={
+                      effTts.reusedSttKey
+                        ? '当前已自动复用云端 STT API Key'
+                        : '填入火山方舟 Agent Plan Key 或 sk-...'
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-2.5 pr-8 font-mono text-[12px] outline-none dark:border-slate-700 dark:bg-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTtsKey((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400"
+                  >
+                    {showTtsKey ? (
+                      <EyeOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Eye className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11.5px] text-slate-500 dark:text-slate-400">
+                  自定义 Base URL（可选，豆包默认走 OpenSpeech v3 Plan 接口）
+                </label>
+                <input
+                  type="text"
+                  value={draft.live2dCompanion.ttsBaseUrl}
+                  onChange={(e) => updateCompanion({ ttsBaseUrl: e.target.value })}
+                  placeholder={
+                    draft.live2dCompanion.ttsProvider === 'openai'
+                      ? DEFAULT_OPENAI_TTS_BASE_URL
+                      : 'https://openspeech.bytedance.com/api/v3/plan/tts/unidirectional'
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11.5px] outline-none dark:border-slate-700 dark:bg-slate-800"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[11.5px] font-medium text-slate-600 dark:text-slate-400">
+                  音色选择（全部预设已实测可用 · 支持自定义 Speaker ID）
+                </label>
+                <div className="flex gap-1.5">
+                  <select
+                    value={
+                      draft.live2dCompanion.ttsProvider === 'volcengine'
+                        ? isKnownDoubaoVoice
+                          ? draft.live2dCompanion.ttsVoice
+                          : '__custom__'
+                        : isKnownOpenAiVoice
+                          ? draft.live2dCompanion.ttsVoice
+                          : '__custom__'
+                    }
+                    onChange={(e) => {
+                      if (e.target.value !== '__custom__') {
+                        updateCompanion({ ttsVoice: e.target.value });
+                      }
+                    }}
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1.5 text-[12px] outline-none dark:border-slate-700 dark:bg-slate-800"
+                  >
+                    {draft.live2dCompanion.ttsProvider === 'volcengine'
+                      ? DOUBAO_VERIFIED_VOICES.map((v) => (
+                          <option key={v.id} value={v.id}>
+                            {v.label}（{v.tag}）
+                          </option>
+                        ))
+                      : OPENAI_TTS_VOICES.map((v) => (
+                          <option key={v} value={v}>
+                            {v}
+                          </option>
+                        ))}
+                    <option value="__custom__">自定义 Speaker ID</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => void handlePreviewTts()}
+                    disabled={testingTts}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-pink-300/70 bg-pink-50 px-2.5 py-1.5 text-[11.5px] font-semibold text-pink-700 transition hover:bg-pink-100 disabled:opacity-50 dark:border-pink-400/40 dark:bg-pink-500/20 dark:text-pink-200"
+                  >
+                    {testingTts ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : ttsPreviewPlaying ? (
+                      <Square className="h-3 w-3 fill-current" />
+                    ) : (
+                      <Play className="h-3 w-3 fill-current" />
+                    )}
+                    <span>{ttsPreviewPlaying ? '停止' : '试听一句'}</span>
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  value={draft.live2dCompanion.ttsVoice}
+                  onChange={(e) => updateCompanion({ ttsVoice: e.target.value })}
+                  placeholder={
+                    draft.live2dCompanion.ttsProvider === 'openai'
+                      ? DEFAULT_OPENAI_TTS_VOICE
+                      : DEFAULT_DOUBAO_TTS_VOICE
+                  }
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11.5px] outline-none dark:border-slate-700 dark:bg-slate-800"
+                />
+
+                {ttsTestResult && (
+                  <div
+                    className={`flex items-start gap-1.5 rounded-lg p-2 text-[11.5px] ${
+                      ttsTestResult.ok
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                        : 'bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
+                    }`}
+                  >
+                    {ttsTestResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="break-words">{ttsTestResult.msg}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Mandatory Attribution (CC BY-NC-SA 4.0) */}
+            <div className="vs-liquid-card-soft rounded-2xl px-3 py-2.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              版权说明：Live2D 模型基于 <strong className="font-semibold text-slate-700 dark:text-slate-200">ZipZipPipe</strong> 原画与{' '}
+              <code className="rounded bg-black/5 px-1 py-0.5 font-mono text-[10.5px] dark:bg-white/10">
+                iswhater/gemini-neko-live2d
+              </code>
+              （CC BY-NC-SA 4.0，仅限个人非商业使用）。
+            </div>
+          </div>
         )}
 
         {section === 'general' && (
