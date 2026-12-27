@@ -268,6 +268,7 @@
   width: 100%;
   box-sizing: border-box;
   contain: layout style;
+  overflow-anchor: none;
   transition: box-shadow 0.2s ease, border-color 0.2s ease;
 }
 
@@ -284,6 +285,7 @@
   width: 100%;
   box-sizing: border-box;
   contain: layout style;
+  overflow-anchor: none;
   transition: border-color 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
@@ -477,6 +479,7 @@
 
 .vs-scroll {
   overscroll-behavior: contain;
+  overflow-anchor: none;
 }
 
 .vs-scroll::-webkit-scrollbar {

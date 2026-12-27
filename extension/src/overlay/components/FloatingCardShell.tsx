@@ -8,6 +8,7 @@ import {
   computeResizedGeometry,
   type ResizeEdge,
 } from '../../shared/floatingCard';
+import { getInlineExpandedCardStyle } from '../../shared/scrollControl';
 import type { FloatingCardGeometry } from '../../shared/types';
 
 export type OverlaySurfaceTone = 'neutral' | 'eyecare-green' | 'eyecare-cream';
@@ -276,10 +277,6 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
     }
   };
 
-  const stopWheelLeak = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.stopPropagation();
-  };
-
   const isInline = mode === 'inline';
 
   return (
@@ -438,14 +435,9 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
           ref={floatingCardRef}
           role={isInline ? 'region' : 'dialog'}
           aria-label="VideoSider AI 视频助手"
-          onWheel={stopWheelLeak}
           style={
             isInline
-              ? {
-                  position: 'relative',
-                  width: '100%',
-                  height: 'clamp(540px, 68vh, 640px)',
-                }
+              ? getInlineExpandedCardStyle()
               : {
                   position: 'fixed',
                   left: `${geometry.x}px`,

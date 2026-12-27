@@ -21,6 +21,11 @@ import {
 import { isVisionUnsupportedError } from '../../shared/llm';
 import type { TranscribeVoiceAudioResponse } from '../../shared/messages';
 import { CHAT_QUICK_ACTIONS, QUICK_ASK_CHIPS } from '../../shared/prompts';
+import {
+  computeChatScrollTriggerKey,
+  isNearScrollBottom,
+  scrollContainerToBottom,
+} from '../../shared/scrollControl';
 import { formatTimestamp } from '../../shared/timestamps';
 import type { TranscriptQualityAssessment } from '../../shared/transcript';
 import {
@@ -137,7 +142,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   const [lightboxImage, setLightboxImage] = useState<ChatImageAttachment | null>(null);
   const [voiceState, dispatchVoice] = useReducer(voiceInputReducer, INITIAL_VOICE_INPUT_STATE);
 
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef(true);
+  const forceScrollToBottomRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -193,15 +200,46 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [lightboxImage]);
 
+  const handleMessagesScroll = useCallback(() => {
+    isNearBottomRef.current = isNearScrollBottom(scrollContainerRef.current);
+  }, []);
+
+  const scrollTriggerKey = computeChatScrollTriggerKey({
+    messages,
+    streamingText,
+    isStreaming,
+    error,
+  });
+
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: isStreaming ? 'auto' : 'smooth' });
-  }, [messages, streamingText, isStreaming]);
+    if (messages.length === 0 && !isStreaming) {
+      isNearBottomRef.current = true;
+      forceScrollToBottomRef.current = false;
+      return;
+    }
+
+    const force = forceScrollToBottomRef.current;
+    forceScrollToBottomRef.current = false;
+    scrollContainerToBottom(scrollContainerRef.current, {
+      nearBottom: isNearBottomRef.current,
+      force,
+    });
+  }, [scrollTriggerKey]);
+
+  const triggerActionWithAutoScroll = useCallback(
+    (action: ChatActionKind, customText?: string) => {
+      isNearBottomRef.current = true;
+      forceScrollToBottomRef.current = true;
+      onTriggerAction(action, customText);
+    },
+    [onTriggerAction]
+  );
 
   const submitCustom = (text?: string) => {
     const q = (text ?? input).trim();
     if (!q || isStreaming || sttRunning) return;
     setInput('');
-    onTriggerAction('custom', q);
+    triggerActionWithAutoScroll('custom', q);
   };
 
   const startVoiceRecording = useCallback(async () => {
@@ -312,11 +350,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
             dispatchVoice({ type: 'TRANSCRIBE_SUCCESS' });
 
-            // Focus textarea and place caret right after inserted speech text
+            // Focus textarea and place caret right after inserted speech text without scrolling host page
             window.requestAnimationFrame(() => {
               const target = textareaRef.current;
               if (!target) return;
-              target.focus();
+              target.focus({ preventScroll: true });
               try {
                 target.setSelectionRange(nextCaret, nextCaret);
               } catch {
@@ -430,7 +468,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
       {/* Missing model warning banner */}
       {!hasActiveModel && (
-        <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-2xl border border-amber-300/60 bg-amber-50/80 px-3 py-2 text-[12px] text-amber-800 backdrop-blur-md dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
+        <div className="mx-3 mt-2.5 flex shrink-0 items-center justify-between gap-2 rounded-2xl border border-amber-300/60 bg-amber-50/80 px-3 py-2 text-[12px] text-amber-800 backdrop-blur-md dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200">
           <span>请先在设置中配置并选择 AI 模型</span>
           <button
             type="button"
@@ -443,7 +481,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
       )}
 
       {/* Messages scroll area */}
-      <div className="vs-scroll flex-1 space-y-3 overflow-y-auto px-3 py-3">
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleMessagesScroll}
+        className="vs-scroll min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3"
+      >
         {messages.length === 0 && !isStreaming && (
           <div className="space-y-3 py-2">
             <div className="text-center">
@@ -465,7 +507,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                   key={action.id}
                   type="button"
                   disabled={sttRunning}
-                  onClick={() => onTriggerAction(action.id)}
+                  onClick={() => triggerActionWithAutoScroll(action.id)}
                   className="vs-liquid-card group flex flex-col items-start gap-1 rounded-2xl p-2.5 text-left transition hover:-translate-y-0.5 disabled:opacity-50"
                 >
                   <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
@@ -487,7 +529,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             <button
               type="button"
               disabled={sttRunning}
-              onClick={() => onTriggerAction('explain_recent')}
+              onClick={() => triggerActionWithAutoScroll('explain_recent')}
               className="vs-liquid-card flex w-full items-center justify-between gap-2 rounded-2xl px-3 py-2.5 text-left transition hover:-translate-y-0.5 disabled:opacity-50"
             >
               <div className="flex min-w-0 items-center gap-2">
@@ -621,7 +663,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     <button
                       type="button"
                       disabled={sttRunning || isStreaming}
-                      onClick={() => onAcceptSttPrompt(msg.id, pendingAction, reasonKind)}
+                      onClick={() => {
+                        isNearBottomRef.current = true;
+                        forceScrollToBottomRef.current = true;
+                        onAcceptSttPrompt(msg.id, pendingAction, reasonKind);
+                      }}
                       className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-brand-600 px-3 py-2 text-[12.5px] font-semibold text-white shadow-sm transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <Mic className="h-3.5 w-3.5" />
@@ -630,7 +676,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     <button
                       type="button"
                       disabled={sttRunning || isStreaming}
-                      onClick={() => onBypassSttPrompt(msg.id, pendingAction, reasonKind)}
+                      onClick={() => {
+                        isNearBottomRef.current = true;
+                        forceScrollToBottomRef.current = true;
+                        onBypassSttPrompt(msg.id, pendingAction, reasonKind);
+                      }}
                       className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
                       <span>{secondaryButtonLabel}</span>
@@ -901,8 +951,6 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             )}
           </div>
         )}
-
-        <div ref={bottomRef} />
       </div>
 
       {/* Compact Quick-Action Pill Bar + Context/Attachments + Composer (Liquid Glass) */}
@@ -914,7 +962,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               key={action.id}
               type="button"
               disabled={isStreaming || sttRunning}
-              onClick={() => onTriggerAction(action.id)}
+              onClick={() => triggerActionWithAutoScroll(action.id)}
               className="vs-liquid-pill inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-slate-700 disabled:cursor-not-allowed disabled:opacity-45 dark:text-slate-200"
             >
               {action.id === 'summarize_video' ? (
@@ -928,7 +976,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           <button
             type="button"
             disabled={isStreaming || sttRunning}
-            onClick={() => onTriggerAction('explain_recent')}
+            onClick={() => triggerActionWithAutoScroll('explain_recent')}
             className="vs-liquid-pill inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11.5px] font-medium text-emerald-800 disabled:cursor-not-allowed disabled:opacity-45 dark:text-emerald-200"
             title="询问当前播放进度附近的视频内容（附带已截取画面）"
           >
@@ -1199,7 +1247,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="flex items-center justify-center overflow-auto bg-black p-2">
+            <div className="vs-scroll flex items-center justify-center overflow-auto bg-black p-2">
               <img
                 src={lightboxImage.dataUrl}
                 alt="视频画面大图预览"

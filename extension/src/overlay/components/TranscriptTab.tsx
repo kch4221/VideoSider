@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
+import { scrollChildIntoContainer } from '../../shared/scrollControl';
 import { formatTimestamp } from '../../shared/timestamps';
 import {
   formatTranscriptPlainText,
@@ -60,6 +61,7 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
   const [query, setQuery] = useState('');
   const [copied, setCopied] = useState(false);
   const [autoFollow, setAutoFollow] = useState(true);
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
   const activeItemRef = useRef<HTMLButtonElement | null>(null);
 
   const segments = transcript?.segments ?? [];
@@ -91,8 +93,11 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
   }, [segments, query]);
 
   useEffect(() => {
-    if (autoFollow && !query && activeItemRef.current) {
-      activeItemRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    if (autoFollow && !query && listContainerRef.current && activeItemRef.current) {
+      scrollChildIntoContainer(listContainerRef.current, activeItemRef.current, {
+        behavior: 'smooth',
+        paddingPx: 8,
+      });
     }
   }, [activeIndex, autoFollow, query]);
 
@@ -241,7 +246,10 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
       </div>
 
       {/* Body */}
-      <div className="vs-scroll flex-1 overflow-y-auto px-2.5 py-2">
+      <div
+        ref={listContainerRef}
+        className="vs-scroll min-h-0 flex-1 overflow-y-auto px-2.5 py-2"
+      >
         {error && (
           <div className="mb-2.5 flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-[12px] text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200">
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />

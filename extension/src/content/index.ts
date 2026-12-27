@@ -27,7 +27,7 @@ if (!win[GLOBAL_FLAG]) {
 
   const HOST_ID = 'videosider-overlay-host';
   const INLINE_HOST_CSS =
-    'all: initial; display: block; width: 100%; margin: 0 0 12px 0; position: relative; z-index: 20; box-sizing: border-box;';
+    'all: initial; display: block; width: 100%; margin: 0 0 12px 0; position: relative; z-index: 20; box-sizing: border-box; overflow-anchor: none;';
   const FLOATING_HOST_CSS = 'all: initial;';
 
   let hostEl: HTMLDivElement | null = null;
