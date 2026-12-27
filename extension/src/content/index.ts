@@ -6,6 +6,7 @@ import type { HostPlacementController } from '../overlay/hostPlacement';
 import { notifyVideoNavigated } from '../overlay/api';
 import {
   createBoundedBilibiliAnchorWatcher,
+  isBilibiliSidebarHydrated,
   isHostAlreadyAtAnchor,
   resolveBilibiliSidebarAnchor,
   type BoundedAnchorWatcherHandle,
@@ -44,6 +45,7 @@ if (!win[GLOBAL_FLAG]) {
   let hasExplicitPlacement = false;
   let latestBilibiliAnchor: ResolvedBilibiliAnchor | null = null;
   let inlineAnchorAvailable = false;
+  let inlineAnchorPending = false;
   let anchorWatcher: BoundedAnchorWatcherHandle | null = null;
   let navigationCleanup: (() => void) | null = null;
 
@@ -111,7 +113,11 @@ if (!win[GLOBAL_FLAG]) {
         placeHostFloating();
         return false;
       }
-      const fresh = resolveBilibiliSidebarAnchor(document, hostEl);
+      // Never inject into Bilibili's right sidebar before Vue hydration settles!
+      const canResolveFresh =
+        document.readyState === 'complete' &&
+        (isBilibiliSidebarHydrated(document) || !inlineAnchorPending);
+      const fresh = canResolveFresh ? resolveBilibiliSidebarAnchor(document, hostEl) : null;
       const target = isAnchorConnected(fresh)
         ? fresh
         : isAnchorConnected(latestBilibiliAnchor)
@@ -121,11 +127,12 @@ if (!win[GLOBAL_FLAG]) {
         latestBilibiliAnchor = target;
         if (!inlineAnchorAvailable) {
           inlineAnchorAvailable = true;
+          inlineAnchorPending = false;
           renderOverlay();
         }
         return true;
       }
-      // No sidebar anchor available yet -> stay safely on documentElement
+      // No hydrated sidebar anchor available yet -> stay safely on documentElement
       placeHostFloating();
       return false;
     },
@@ -149,10 +156,12 @@ if (!win[GLOBAL_FLAG]) {
     hasInlineAnchor: () => {
       if (currentPlatform !== 'bilibili') return false;
       if (isAnchorConnected(latestBilibiliAnchor)) return true;
-      const fresh = resolveBilibiliSidebarAnchor(document, hostEl);
-      if (fresh) {
-        latestBilibiliAnchor = fresh;
-        return true;
+      if (document.readyState === 'complete' && isBilibiliSidebarHydrated(document)) {
+        const fresh = resolveBilibiliSidebarAnchor(document, hostEl);
+        if (fresh) {
+          latestBilibiliAnchor = fresh;
+          return true;
+        }
       }
       return false;
     },
@@ -211,14 +220,22 @@ if (!win[GLOBAL_FLAG]) {
 
     if (currentPlatform !== 'bilibili') {
       inlineAnchorAvailable = false;
+      inlineAnchorPending = false;
       placeHostFloating();
       return;
     }
 
+    // Keep hostEl outside Vue's #app subtree while Bilibili hydrates/updates the new route!
+    inlineAnchorAvailable = false;
+    inlineAnchorPending = true;
+    placeHostFloating();
+
     anchorWatcher = createBoundedBilibiliAnchorWatcher({
       doc: document,
       hostEl,
-      timeoutMs: 7000,
+      timeoutMs: 9000,
+      settleDelayMs: 350,
+      fallbackHydrationWaitMs: 1800,
       onAnchor: (anchor) => {
         if (contextInvalidated || currentPlatform !== 'bilibili') return;
         latestBilibiliAnchor = anchor;
@@ -230,8 +247,17 @@ if (!win[GLOBAL_FLAG]) {
           placeHostFloating();
         }
 
-        if (nextAvailable !== inlineAnchorAvailable) {
-          inlineAnchorAvailable = nextAvailable;
+        const changed = nextAvailable !== inlineAnchorAvailable || inlineAnchorPending;
+        inlineAnchorAvailable = nextAvailable;
+        inlineAnchorPending = false;
+        if (changed) {
+          renderOverlay();
+        }
+      },
+      onSettled: (foundAnchor) => {
+        if (contextInvalidated || currentPlatform !== 'bilibili') return;
+        if (!foundAnchor && inlineAnchorPending) {
+          inlineAnchorPending = false;
           renderOverlay();
         }
       },
@@ -242,6 +268,7 @@ if (!win[GLOBAL_FLAG]) {
     stopAnchorWatcher();
     latestBilibiliAnchor = null;
     inlineAnchorAvailable = false;
+    inlineAnchorPending = false;
     if (reactRoot) {
       try {
         reactRoot.unmount();
@@ -269,6 +296,7 @@ if (!win[GLOBAL_FLAG]) {
         openSignal,
         toggleSignal,
         inlineAnchorAvailable,
+        inlineAnchorPending,
         hostPlacement,
       })
     );

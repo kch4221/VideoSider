@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createBoundedBilibiliAnchorWatcher,
+  inspectBilibiliSidebarHydration,
+  isBilibiliSidebarHydrated,
   isHostAlreadyAtAnchor,
   normalizeDisplayMode,
   resolveBilibiliSidebarAnchor,
@@ -11,14 +13,20 @@ import {
 } from '../bilibiliAnchor';
 
 class MockElement implements AnchorElementLike {
+  readonly tagName: string;
   readonly id: string;
   readonly classes: Set<string>;
+  readonly attrs: Record<string, string>;
   parentElement: MockElement | null = null;
   children: MockElement[] = [];
 
-  constructor(opts: { id?: string; classes?: string[] } = {}) {
+  constructor(
+    opts: { tagName?: string; id?: string; classes?: string[]; attrs?: Record<string, string> } = {}
+  ) {
+    this.tagName = (opts.tagName ?? 'div').toLowerCase();
     this.id = opts.id ?? '';
     this.classes = new Set(opts.classes ?? []);
+    this.attrs = opts.attrs ?? {};
   }
 
   get firstChild(): AnchorNodeLike | null {
@@ -85,7 +93,14 @@ class MockElement implements AnchorElementLike {
       const needle = part.slice(9, -2);
       return Array.from(this.classes).some((c) => c.includes(needle));
     }
-    return false;
+    const attrContains = part.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)\*="([^"]+)"\]$/i);
+    if (attrContains) {
+      const [, tag, attr, needle] = attrContains;
+      if (tag && this.tagName !== tag.toLowerCase()) return false;
+      const val = this.attrs[attr] ?? '';
+      return val.includes(needle);
+    }
+    return this.tagName === part.toLowerCase();
   }
 
   querySelector(selector: string): AnchorElementLike | null {
@@ -106,8 +121,14 @@ class MockElement implements AnchorElementLike {
   }
 }
 
-function createMockDocument(root: MockElement): AnchorDocumentLike {
+function createMockDocument(
+  root: MockElement,
+  getReadyState: () => DocumentReadyState = () => 'complete'
+): AnchorDocumentLike {
   return {
+    get readyState() {
+      return getReadyState();
+    },
     querySelector: (selector) => root.querySelector(selector),
   };
 }
@@ -264,15 +285,77 @@ describe('Display Mode Defaults & Mode Switching Resolution', () => {
   });
 });
 
-describe('Bounded Bilibili Anchor Watcher (Zero Persistent Subtree MutationObserver)', () => {
+describe('Bounded Bilibili Anchor Watcher & Vue 3 Hydration Safety Guard', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('disconnects immediately without spawning any observer when #danmukuBox already exists', () => {
+  it('NEVER injects while document.readyState is interactive or right-sidebar skeletons are still hydrating', () => {
+    vi.useFakeTimers();
+
+    let readyState: DocumentReadyState = 'interactive';
+    const body = new MockElement();
+    const rightContainer = body.appendChild(new MockElement({ classes: ['right-container'] }));
+    const sidebar = rightContainer.appendChild(
+      new MockElement({ classes: ['right-container-inner'] })
+    );
+    const danmakuBox = sidebar.appendChild(new MockElement({ id: 'danmukuBox' }));
+    const skeleton = sidebar.appendChild(new MockElement({ classes: ['bili-video-card__skeleton'] }));
+
+    const loadListeners: Array<() => void> = [];
+    const loadTarget = {
+      addEventListener: (_event: string, fn: EventListenerOrEventListenerObject) => {
+        if (typeof fn === 'function') loadListeners.push(() => fn(new Event('load')));
+      },
+      removeEventListener: vi.fn(),
+    } as unknown as Pick<Window, 'addEventListener' | 'removeEventListener'>;
+
+    const received: Array<string | null> = [];
+    const watcher = createBoundedBilibiliAnchorWatcher({
+      doc: createMockDocument(body, () => readyState),
+      timeoutMs: 8000,
+      settleDelayMs: 300,
+      fallbackHydrationWaitMs: 1500,
+      onAnchor: (a) => received.push(a?.kind ?? 'none'),
+      loadEventTarget: loadTarget,
+    });
+
+    // Even though #danmukuBox exists in SSR HTML, readyState is 'interactive' -> ZERO injection!
+    expect(received).toEqual([]);
+    expect(isBilibiliSidebarHydrated(createMockDocument(body, () => readyState))).toBe(false);
+
+    vi.advanceTimersByTime(1000);
+    expect(received).toEqual([]);
+
+    // Page finishes load, but grey skeletons are STILL showing without real recommendation links
+    readyState = 'complete';
+    loadListeners.forEach((fn) => fn());
+    vi.advanceTimersByTime(2000);
+    expect(received).toEqual([]);
+
+    // Vue finishes hydrating: removes skeleton, mounts danmaku controls + real recommendation link!
+    sidebar.removeChild(skeleton);
+    danmakuBox.appendChild(new MockElement({ classes: ['bui-collapse-header'] }));
+    const recCard = sidebar.appendChild(new MockElement({ classes: ['video-page-card-small'] }));
+    recCard.appendChild(
+      new MockElement({ tagName: 'a', attrs: { href: '/video/BV1Hydrated123' } })
+    );
+
+    const status = inspectBilibiliSidebarHydration(createMockDocument(body, () => readyState));
+    expect(status.hydrated).toBe(true);
+    expect(status.hasHydratedRecommendations).toBe(true);
+
+    // Advance past retry + settleDelayMs -> cleanly emits anchor and disconnects!
+    vi.advanceTimersByTime(2200);
+    expect(received).toEqual(['danmaku']);
+    expect(watcher.isActive()).toBe(false);
+  });
+
+  it('disconnects immediately without spawning any observer when hydrated #danmukuBox already exists and settleDelayMs is 0', () => {
     const body = new MockElement();
     const sidebar = body.appendChild(new MockElement({ classes: ['right-container-inner'] }));
-    sidebar.appendChild(new MockElement({ id: 'danmukuBox' }));
+    const dm = sidebar.appendChild(new MockElement({ id: 'danmukuBox' }));
+    dm.appendChild(new MockElement({ classes: ['bui-collapse-header'] }));
 
     let observerCreated = 0;
     class TrackingObserver {
@@ -289,6 +372,7 @@ describe('Bounded Bilibili Anchor Watcher (Zero Persistent Subtree MutationObser
     const received: string[] = [];
     const watcher = createBoundedBilibiliAnchorWatcher({
       doc: createMockDocument(body),
+      settleDelayMs: 0,
       onAnchor: (a) => received.push(a?.kind ?? 'none'),
       MutationObserverCtor: TrackingObserver as unknown as typeof MutationObserver,
     });
@@ -298,7 +382,7 @@ describe('Bounded Bilibili Anchor Watcher (Zero Persistent Subtree MutationObser
     expect(watcher.isActive()).toBe(false);
   });
 
-  it('watches ONLY sidebar direct children (subtree: false) and disconnects the instant #danmukuBox hydrates', () => {
+  it('watches ONLY sidebar direct children (subtree: false) and disconnects once #danmukuBox hydrates & settles', () => {
     vi.useFakeTimers();
 
     const body = new MockElement();
@@ -329,45 +413,61 @@ describe('Bounded Bilibili Anchor Watcher (Zero Persistent Subtree MutationObser
     const received: string[] = [];
     const watcher = createBoundedBilibiliAnchorWatcher({
       doc: createMockDocument(body),
-      timeoutMs: 4000,
+      timeoutMs: 5000,
+      settleDelayMs: 250,
+      fallbackHydrationWaitMs: 1800,
       onAnchor: (a) => received.push(a?.kind ?? 'none'),
       MutationObserverCtor: MockMutationObserver as unknown as typeof MutationObserver,
     });
 
-    // Initially placed below UP card while waiting for #danmukuBox
-    expect(received).toEqual(['sidebar-after-up']);
+    // Waits passively before injecting while sidebar is not yet hydrated
+    expect(received).toEqual([]);
     expect(watcher.isActive()).toBe(true);
     expect(observedCalls).toHaveLength(1);
     expect(observedCalls[0].target).toBe(sidebar);
     expect(observedCalls[0].opts).toEqual({ childList: true, subtree: false });
 
-    // Vue hydrates #danmukuBox into sidebar -> immediately upgrades and disconnects observer!
-    sidebar.appendChild(new MockElement({ id: 'danmukuBox' }));
+    // Vue hydrates #danmukuBox with real controls into sidebar -> settles then emits & disconnects!
+    const dm = sidebar.appendChild(new MockElement({ id: 'danmukuBox' }));
+    dm.appendChild(new MockElement({ classes: ['bui-collapse-header'] }));
     triggerMutation!();
 
-    expect(received).toEqual(['sidebar-after-up', 'danmaku']);
+    // Still waiting for brief settleDelayMs (250ms)
+    expect(received).toEqual([]);
+    vi.advanceTimersByTime(300);
+
+    expect(received).toEqual(['danmaku']);
     expect(disconnectCount).toBe(1);
     expect(watcher.isActive()).toBe(false);
   });
 
-  it('auto-disconnects after timeoutMs when no Danmaku box ever mounts (e.g. Bangumi)', () => {
+  it('uses safe post-load fallback on Bangumi (.plp-r) without recommendations and auto-disconnects at timeoutMs', () => {
     vi.useFakeTimers();
 
     const body = new MockElement();
     body.appendChild(new MockElement({ classes: ['plp-r'] }));
 
     const received: string[] = [];
+    const settledCalls: boolean[] = [];
     const watcher = createBoundedBilibiliAnchorWatcher({
       doc: createMockDocument(body),
-      timeoutMs: 2000,
-      retryDelaysMs: [200, 600],
+      timeoutMs: 2500,
+      retryDelaysMs: [200, 600, 1500],
+      fallbackHydrationWaitMs: 1200,
       onAnchor: (a) => received.push(a?.kind ?? 'none'),
+      onSettled: (found) => settledCalls.push(found),
     });
 
-    expect(received).toEqual(['sidebar-top']);
+    // Does not inject immediately at t=0
+    expect(received).toEqual([]);
     expect(watcher.isActive()).toBe(true);
 
-    vi.advanceTimersByTime(2100);
+    // After safe post-load fallbackHydrationWaitMs (1200ms), mounts cleanly onto .plp-r
+    vi.advanceTimersByTime(1300);
+    expect(received).toEqual(['sidebar-top']);
+
+    vi.advanceTimersByTime(1300);
     expect(watcher.isActive()).toBe(false);
+    expect(settledCalls).toEqual([true]);
   });
 });

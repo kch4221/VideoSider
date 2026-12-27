@@ -23,6 +23,7 @@ interface FloatingCardShellProps {
   toastMessage: string | null;
   backgroundActivityLabel: string | null;
   inlineStatusLabel?: string | null;
+  suppressCollapsedDock?: boolean;
   onOpen: () => void;
   onPopOutFloating?: () => void;
   onGeometryChange: (next: FloatingCardGeometry, persist: boolean) => void;
@@ -42,6 +43,7 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
   toastMessage,
   backgroundActivityLabel,
   inlineStatusLabel,
+  suppressCollapsedDock = false,
   onOpen,
   onPopOutFloating,
   onGeometryChange,
@@ -371,7 +373,7 @@ export const FloatingCardShell: React.FC<FloatingCardShellProps> = ({
       )}
 
       {/* Floating Mode Sider-Style Right-Edge Dock Launcher Pill (Collapsed State) */}
-      {!isInline && !open && !launcherHidden && (
+      {!isInline && !open && !launcherHidden && !suppressCollapsedDock && (
         <div
           ref={dockRef}
           style={{

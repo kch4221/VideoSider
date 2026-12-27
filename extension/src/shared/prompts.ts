@@ -1,5 +1,10 @@
 import { formatTimestamp } from './timestamps';
-import { buildTranscriptPromptContext, extractFocusedTranscriptWindow } from './transcript';
+import {
+  assessTranscriptQuality,
+  buildTranscriptPromptContext,
+  extractFocusedTranscriptWindow,
+  type TranscriptQualityAssessment,
+} from './transcript';
 import type {
   ChatActionKind,
   ChatImageAttachment,
@@ -150,6 +155,48 @@ export function shouldPromptForStt(
 ): boolean {
   if (allowNoTranscript) return false;
   return !transcript || !Array.isArray(transcript.segments) || transcript.segments.length === 0;
+}
+
+export interface SttInterceptionDecision {
+  shouldPrompt: boolean;
+  reasonKind: 'none' | 'missing_subtitles' | 'incomplete_subtitles';
+  quality?: TranscriptQualityAssessment;
+}
+
+/**
+ * Evaluates whether a chat action should be intercepted with an in-chat STT confirmation
+ * card BEFORE calling the LLM — covering both missing subtitles and incomplete / low-quality
+ * platform AI subtitles (e.g. truncated coverage or mostly `♪ 音乐 ♪` segments).
+ */
+export function evaluateSttInterception(params: {
+  transcript: TranscriptData | null | undefined;
+  durationSec?: number | null;
+  allowBypassMissing?: boolean;
+  allowBypassIncomplete?: boolean;
+}): SttInterceptionDecision {
+  const {
+    transcript,
+    durationSec,
+    allowBypassMissing = false,
+    allowBypassIncomplete = false,
+  } = params;
+
+  if (!transcript || !Array.isArray(transcript.segments) || transcript.segments.length === 0) {
+    if (allowBypassMissing) {
+      return { shouldPrompt: false, reasonKind: 'none' };
+    }
+    return { shouldPrompt: true, reasonKind: 'missing_subtitles' };
+  }
+
+  const quality = assessTranscriptQuality(transcript.segments, durationSec, transcript.source);
+  if (quality.status === 'incomplete' || quality.status === 'low_quality') {
+    if (allowBypassIncomplete) {
+      return { shouldPrompt: false, reasonKind: 'none', quality };
+    }
+    return { shouldPrompt: true, reasonKind: 'incomplete_subtitles', quality };
+  }
+
+  return { shouldPrompt: false, reasonKind: 'none', quality };
 }
 
 /**

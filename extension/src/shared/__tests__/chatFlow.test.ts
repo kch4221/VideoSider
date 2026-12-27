@@ -3,6 +3,7 @@ import {
   buildUnifiedChatMessages,
   CHAT_QUICK_ACTIONS,
   createPendingChatAction,
+  evaluateSttInterception,
   filterLlmHistory,
   shouldPromptForStt,
 } from '../prompts';
@@ -88,6 +89,60 @@ describe('No-Subtitle Interception & In-Chat STT Prompt Flow', () => {
 
     // When transcript has real segments, proceed directly without prompting
     expect(shouldPromptForStt(SAMPLE_TRANSCRIPT)).toBe(false);
+  });
+
+  it('intercepts incomplete Bilibili AI subtitles before LLM, supports bypass ("仍按现有字幕继续"), and never re-prompts after STT', () => {
+    const incompleteBiliAiTranscript: TranscriptData = {
+      videoKey: 'bilibili:BV1PressConf',
+      source: 'bilibili-ai',
+      sourceLabel: 'B站 AI 字幕',
+      fetchedAt: 1700000000000,
+      segments: [
+        ...Array.from({ length: 16 }, (_, i) => ({
+          start: i * 1.5,
+          end: i * 1.5 + 1.4,
+          text: '♪ 音乐 ♪',
+        })),
+        { start: 24.5, end: 27, text: '无论什么' },
+      ],
+    };
+
+    // 1. Intercepts before calling LLM -> shows STT confirmation card
+    const decision = evaluateSttInterception({
+      transcript: incompleteBiliAiTranscript,
+      durationSec: 300,
+    });
+    expect(decision.shouldPrompt).toBe(true);
+    expect(decision.reasonKind).toBe('incomplete_subtitles');
+    expect(decision.quality?.status).toBe('incomplete');
+    expect(decision.quality?.details.spokenChars).toBe(4);
+
+    // 2. User clicks 「仍按现有字幕继续」 -> remembers bypass and proceeds directly to LLM
+    const bypassed = evaluateSttInterception({
+      transcript: incompleteBiliAiTranscript,
+      durationSec: 300,
+      allowBypassIncomplete: true,
+    });
+    expect(bypassed.shouldPrompt).toBe(false);
+    expect(bypassed.reasonKind).toBe('none');
+
+    // 3. After user clicks 「使用 STT 提取完整字幕并继续」 and STT finishes -> never re-prompted
+    const sttTranscript: TranscriptData = {
+      videoKey: 'bilibili:BV1PressConf',
+      source: 'cloud-stt',
+      sourceLabel: '云端 STT（火山方舟）',
+      fetchedAt: 1700000050000,
+      segments: [
+        { start: 0, end: 15, text: '欢迎来到今天的发布会现场。' },
+        { start: 15, end: 290, text: '接下来介绍全新架构的核心升级与定价方案。' },
+      ],
+    };
+    const afterStt = evaluateSttInterception({
+      transcript: sttTranscript,
+      durationSec: 300,
+    });
+    expect(afterStt.shouldPrompt).toBe(false);
+    expect(afterStt.reasonKind).toBe('none');
   });
 
   it('filters interactive stt_prompt and stt_progress cards out of LLM conversation history', () => {

@@ -83,10 +83,15 @@ export interface PendingChatAction {
 
 export type ChatMessageKind = 'text' | 'stt_prompt' | 'stt_progress';
 
+export type SttPromptReasonKind = 'missing_subtitles' | 'incomplete_subtitles';
+
 export interface SttPromptPayload {
   pendingAction: PendingChatAction;
-  resolution?: 'accepted_stt' | 'bypassed_direct';
+  resolution?: 'accepted_stt' | 'bypassed_direct' | 'bypassed_existing_subtitles';
   hint?: string;
+  reasonKind?: SttPromptReasonKind;
+  qualityReason?: string;
+  sourceLabel?: string;
 }
 
 export type SttJobLifecycleStatus = CompanionJobStatus | 'submitting' | 'cancelled';

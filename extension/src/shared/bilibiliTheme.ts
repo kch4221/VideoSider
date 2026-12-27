@@ -384,15 +384,24 @@ html[data-videosider-bili-theme="on"]:-webkit-full-screen::before {
   display: none !important;
 }
 
-/* Clear opaque Bilibili page roots so the wallpaper breathes cleanly behind Liquid Glass cards */
+/* Clear opaque Bilibili page roots & right-sidebar/recommendation wrappers so the wallpaper breathes cleanly behind Liquid Glass cards */
 html[data-videosider-bili-theme="on"] body,
 html[data-videosider-bili-theme="on"] #app,
 html[data-videosider-bili-theme="on"] #i_cecream,
 html[data-videosider-bili-theme="on"] #mirror-vdcon,
 html[data-videosider-bili-theme="on"] .video-container-v1,
 html[data-videosider-bili-theme="on"] .left-container,
+html[data-videosider-bili-theme="on"] .left-container-under-player,
 html[data-videosider-bili-theme="on"] .right-container,
 html[data-videosider-bili-theme="on"] .right-container-inner,
+html[data-videosider-bili-theme="on"] .right-container-inner.scroll-sticky,
+html[data-videosider-bili-theme="on"] .right-container-inner .is-in-large-ab,
+html[data-videosider-bili-theme="on"] #reco_list,
+html[data-videosider-bili-theme="on"] .recommend-list-v1,
+html[data-videosider-bili-theme="on"] .rec-list,
+html[data-videosider-bili-theme="on"] .next-play,
+html[data-videosider-bili-theme="on"] .next-play .rec-title,
+html[data-videosider-bili-theme="on"] .right-container .bili-video-card__skeleton,
 html[data-videosider-bili-theme="on"] .bili-layout,
 html[data-videosider-bili-theme="on"] .bili-feed4,
 html[data-videosider-bili-theme="on"] .bili-feed4-layout,
@@ -407,7 +416,9 @@ html[data-videosider-bili-theme="on"] .plp-l,
 html[data-videosider-bili-theme="on"] .plp-r,
 html[data-videosider-bili-theme="on"] .main-container,
 html[data-videosider-bili-theme="on"] .large-header,
-html[data-videosider-bili-theme="on"] .bili-header {
+html[data-videosider-bili-theme="on"] .bili-header,
+html[data-videosider-bili-theme="on"] #comment,
+html[data-videosider-bili-theme="on"] bili-comments {
   background-color: transparent !important;
   background-image: none !important;
 }
@@ -434,7 +445,7 @@ html[data-videosider-bili-theme="on"] .search-header {
   box-shadow: inset 0 1px 0 var(--vs-bili-specular-top) !important;
 }
 
-/* Video Page Panels, UP Card, Danmaku Box, Multi-P, Recommendations & Comments — Zero-Blur Milky Liquid Glass */
+/* Video Page Panels, UP Card, Danmaku Box, Multi-P & Comments — Zero-Blur Milky Liquid Glass */
 html[data-videosider-bili-theme="on"] #viewbox_report,
 html[data-videosider-bili-theme="on"] .video-info-container,
 html[data-videosider-bili-theme="on"] .video-toolbar-container,
@@ -447,8 +458,7 @@ html[data-videosider-bili-theme="on"] .multi-page-v1,
 html[data-videosider-bili-theme="on"] .video-pod,
 html[data-videosider-bili-theme="on"] .base-video-sections-v1,
 html[data-videosider-bili-theme="on"] .video-sections-v1,
-html[data-videosider-bili-theme="on"] .recommend-list-v1,
-html[data-videosider-bili-theme="on"] #commentapp,
+html[data-videosider-bili-theme="on"] #commentapp:not(:empty),
 html[data-videosider-bili-theme="on"] .search-conditions,
 html[data-videosider-bili-theme="on"] .search-input-wrap,
 html[data-videosider-bili-theme="on"] .nav-search-content {
@@ -471,16 +481,36 @@ html[data-videosider-bili-theme="on"] .up-panel-container,
 html[data-videosider-bili-theme="on"] #danmukuBox,
 html[data-videosider-bili-theme="on"] .multi-page-v1,
 html[data-videosider-bili-theme="on"] .video-pod,
-html[data-videosider-bili-theme="on"] .recommend-list-v1,
-html[data-videosider-bili-theme="on"] #commentapp {
+html[data-videosider-bili-theme="on"] #commentapp:not(:empty) {
   padding: 12px 14px !important;
   margin-bottom: 12px !important;
+}
+
+/* Keep comment section & <bili-comments> Shadow DOM web component fully expandable and lazy-load safe */
+html[data-videosider-bili-theme="on"] #commentapp,
+html[data-videosider-bili-theme="on"] #comment,
+html[data-videosider-bili-theme="on"] bili-comments {
+  display: block;
+  height: auto !important;
+  overflow: visible !important;
+  contain: none !important;
+}
+
+/* While #commentapp awaits lazy hydration, never paint an empty white pill or hide it from IntersectionObserver */
+html[data-videosider-bili-theme="on"] #commentapp:empty {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  padding: 0 !important;
 }
 
 /* Keep nested inner wrappers transparent so cards never double-stack borders or shadows */
 html[data-videosider-bili-theme="on"] #danmukuBox .danmaku-box,
 html[data-videosider-bili-theme="on"] #danmukuBox .bui-collapse,
 html[data-videosider-bili-theme="on"] .up-panel-container .up-info-container,
+html[data-videosider-bili-theme="on"] .video-pod .video-pod__body,
+html[data-videosider-bili-theme="on"] .video-pod .video-pod__header,
+html[data-videosider-bili-theme="on"] .video-page-card-small .card-box,
 html[data-videosider-bili-theme="on"] #commentapp .comment-container,
 html[data-videosider-bili-theme="on"] #commentapp .bili-comment-container {
   background: transparent !important;
@@ -516,15 +546,30 @@ html[data-videosider-bili-theme="on"] .bili-video-card__info {
   padding: 10px 12px 12px !important;
 }
 
-html[data-videosider-bili-theme="on"] .video-page-card-small {
+/* Individual Right-Sidebar Recommendation Cards — Translucent Liquid Glass over Open Wallpaper */
+html[data-videosider-bili-theme="on"] .video-page-card-small,
+html[data-videosider-bili-theme="on"] .video-page-operator-card-small,
+html[data-videosider-bili-theme="on"] .video-page-game-card-small,
+html[data-videosider-bili-theme="on"] .rec-footer {
+  background: var(--vs-bili-glass-bg) !important;
+  border: 1px solid var(--vs-bili-glass-border) !important;
+  box-shadow:
+    inset 0 1px 0 var(--vs-bili-specular-top),
+    var(--vs-bili-shadow) !important;
   border-radius: 12px !important;
-  padding: 6px !important;
+  padding: 7px 8px !important;
+  margin-bottom: 8px !important;
   contain: layout style;
-  transition: background-color 0.15s ease;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-html[data-videosider-bili-theme="on"] .video-page-card-small:hover {
-  background: var(--vs-bili-glass-soft) !important;
+html[data-videosider-bili-theme="on"] .video-page-card-small:hover,
+html[data-videosider-bili-theme="on"] .video-page-operator-card-small:hover,
+html[data-videosider-bili-theme="on"] .video-page-game-card-small:hover {
+  border-color: var(--vs-bili-glass-border-strong) !important;
+  box-shadow:
+    inset 0 1px 0 var(--vs-bili-specular-top),
+    var(--vs-bili-shadow-hover) !important;
 }
 
 html[data-videosider-bili-theme="on"] .bili-header__channel .channel-link,

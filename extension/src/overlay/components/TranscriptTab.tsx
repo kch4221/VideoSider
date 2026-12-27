@@ -11,7 +11,10 @@ import {
   Search,
 } from 'lucide-react';
 import { formatTimestamp } from '../../shared/timestamps';
-import { formatTranscriptPlainText } from '../../shared/transcript';
+import {
+  formatTranscriptPlainText,
+  type TranscriptQualityAssessment,
+} from '../../shared/transcript';
 import {
   getSttEngineDisplayLabel,
   type SttJobSnapshot,
@@ -23,6 +26,7 @@ import { SttProgressBanner } from './SttProgressBanner';
 
 interface TranscriptTabProps {
   transcript: TranscriptData | null;
+  transcriptQuality?: TranscriptQualityAssessment | null;
   loading: boolean;
   hint: string | null;
   error: string | null;
@@ -39,6 +43,7 @@ interface TranscriptTabProps {
 
 export const TranscriptTab: React.FC<TranscriptTabProps> = ({
   transcript,
+  transcriptQuality,
   loading,
   hint,
   error,
@@ -135,6 +140,19 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
             {segments.length > 0 && (
               <span className="text-[11px] text-slate-400">{segments.length} 行</span>
             )}
+            {transcript &&
+              transcriptQuality &&
+              transcriptQuality.status !== 'ok' &&
+              !sttRunning && (
+                <button
+                  type="button"
+                  onClick={() => onRunStt(true)}
+                  title={`${transcriptQuality.reason} — 点击改用语音转文字 (STT) 提取完整字幕`}
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/90 px-2 py-0.5 text-[10.5px] font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+                >
+                  <span>⚠️ 字幕疑似不全 · 改用 STT</span>
+                </button>
+              )}
           </div>
 
           <div className="flex items-center gap-1">

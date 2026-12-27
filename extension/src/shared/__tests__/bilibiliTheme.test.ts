@@ -270,4 +270,55 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
     expect(css).toContain(':fullscreen::before');
     expect(css).toContain('display: none !important;');
   });
+
+  it('keeps right sidebar wrappers transparent, preserves IntersectionObserver on html/body, and never collapses #commentapp / bili-comments', () => {
+    const css = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-green.jpg'
+    );
+
+    // 1. html root block must NEVER set overflow, fixed height: 100%, or contain: strict
+    //    (which break Bilibili IntersectionObserver lazy-loading for recommendations & comments!)
+    const htmlRootMatch = css.match(/html\[data-videosider-bili-theme="on"\]\s*\{([^}]+)\}/);
+    expect(htmlRootMatch).not.toBeNull();
+    const htmlRootBody = htmlRootMatch![1];
+    expect(htmlRootBody).not.toMatch(/\boverflow\b/);
+    expect(htmlRootBody).not.toMatch(/(?<!min-)height\s*:\s*100%/);
+    expect(htmlRootBody).not.toMatch(/\bcontain\s*:/);
+
+    // 2. Right sidebar & recommendation list wrappers MUST be transparent (no opaque white strip)
+    const transparentBlockMatch = css.match(
+      /html\[data-videosider-bili-theme="on"\] body,[\s\S]*?\{([^}]+)\}/
+    );
+    expect(transparentBlockMatch).not.toBeNull();
+    const transparentRule = transparentBlockMatch![0];
+    expect(transparentRule).toContain('.right-container');
+    expect(transparentRule).toContain('.right-container-inner');
+    expect(transparentRule).toContain('#reco_list');
+    expect(transparentRule).toContain('.recommend-list-v1');
+    expect(transparentRule).toContain('.rec-list');
+    expect(transparentRule).toContain('.next-play');
+    expect(transparentRule).toContain('bili-comments');
+    expect(transparentBlockMatch![1]).toContain('background-color: transparent !important;');
+    expect(transparentBlockMatch![1]).not.toMatch(/\boverflow\b/);
+    expect(transparentBlockMatch![1]).not.toMatch(/\bheight\b/);
+
+    // 3. Comment container & <bili-comments> stay expandable and visible to IntersectionObserver
+    const commentBlockMatch = css.match(
+      /html\[data-videosider-bili-theme="on"\] #commentapp,\s*html\[data-videosider-bili-theme="on"\] #comment,\s*html\[data-videosider-bili-theme="on"\] bili-comments\s*\{([^}]+)\}/
+    );
+    expect(commentBlockMatch).not.toBeNull();
+    expect(commentBlockMatch![1]).toContain('height: auto !important;');
+    expect(commentBlockMatch![1]).toContain('overflow: visible !important;');
+    expect(commentBlockMatch![1]).toContain('contain: none !important;');
+
+    // Empty #commentapp must NOT paint a thin white pill AND must NOT set display: none
+    const emptyCommentMatch = css.match(
+      /html\[data-videosider-bili-theme="on"\] #commentapp:empty\s*\{([^}]+)\}/
+    );
+    expect(emptyCommentMatch).not.toBeNull();
+    expect(emptyCommentMatch![1]).toContain('background: transparent !important;');
+    expect(emptyCommentMatch![1]).toContain('padding: 0 !important;');
+    expect(emptyCommentMatch![1]).not.toContain('display: none');
+  });
 });

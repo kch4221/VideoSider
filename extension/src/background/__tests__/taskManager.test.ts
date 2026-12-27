@@ -392,4 +392,71 @@ describe('BackgroundTaskManager — Tab-Switch & Port-Disconnect Resilience', ()
 
     pollGate.resolve();
   });
+
+  it('passes force=true when replacing incomplete AI subtitles via STT and auto-resumes pending summary with the full STT transcript', async () => {
+    let receivedForceFlag: boolean | null = null;
+    let llmTranscriptPrompt = '';
+    const llmDone = createDeferred<void>();
+
+    const manager = new BackgroundTaskManager({
+      streamLlm: async (_provider, messages, callbacks) => {
+        llmTranscriptPrompt = messages.map((m) => m.content).join('\n');
+        callbacks.onDelta('基于完整 STT 字幕的总结：[01:30] 发布会重点升级。');
+        callbacks.onDone();
+        llmDone.resolve();
+      },
+      startCompanionTranscribe: async (_video, _stt, force): Promise<CompanionJobResponse> => {
+        receivedForceFlag = force;
+        return {
+          job_id: 'job_stt_force_1',
+          status: 'completed',
+          progress: 100,
+          message: '转写完成',
+          engine: 'cloud',
+          elapsed_sec: 8,
+          result: {
+            segments: [
+              { start: 0, end: 15, text: '欢迎来到今天的发布会现场。' },
+              { start: 90, end: 120, text: '本次新品在续航和影像系统上带来重点升级。' },
+            ],
+            language: 'zh',
+            engine: 'cloud',
+            source_label: '云端 STT（火山方舟）',
+          },
+        };
+      },
+      pollCompanionJob: vi.fn(),
+      sleep: async () => {},
+    });
+
+    manager.startSttJob({
+      tabId: 303,
+      video: VIDEO_A,
+      stt: STT_SETTINGS,
+      force: true,
+      progressMessageId: 'stt_prog_force',
+      autoFollowUp: {
+        provider: PROVIDER,
+        video: VIDEO_A,
+        pendingAction: {
+          action: 'summarize_video',
+          displayText: '总结这个视频',
+          promptText: '请总结这个视频',
+        },
+        historyBefore: [],
+        assistantMessageId: 'a_force_summary',
+      },
+    });
+
+    await llmDone.promise;
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(receivedForceFlag).toBe(true);
+    expect(llmTranscriptPrompt).toContain('本次新品在续航和影像系统上带来重点升级');
+    const state = manager.getTabJobState(303, 'bilibili:BV1TestVideoA');
+    expect(state.sttJob?.status).toBe('completed');
+    expect(state.sttJob?.transcript?.source).toBe('cloud-stt');
+    expect(state.llmJob?.status).toBe('completed');
+    expect(state.llmJob?.accumulatedText).toContain('[01:30] 发布会重点升级');
+  });
 });

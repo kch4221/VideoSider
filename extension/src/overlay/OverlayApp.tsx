@@ -42,7 +42,7 @@ import {
 import {
   buildUnifiedChatMessages,
   createPendingChatAction,
-  shouldPromptForStt,
+  evaluateSttInterception,
 } from '../shared/prompts';
 import {
   clearAllVideoCache,
@@ -60,6 +60,7 @@ import {
   saveVideoCache,
 } from '../shared/storage';
 import { formatTimestamp } from '../shared/timestamps';
+import { assessTranscriptQuality } from '../shared/transcript';
 import {
   getVideoKey,
   type AppSettings,
@@ -73,6 +74,7 @@ import {
   type ProviderProfile,
   type SttEngine,
   type SttJobSnapshot,
+  type SttPromptReasonKind,
   type SubtitleTrack,
   type TabJobsState,
   type TranscriptData,
@@ -170,6 +172,7 @@ export interface OverlayAppProps {
   openSignal: number;
   toggleSignal: number;
   inlineAnchorAvailable?: boolean;
+  inlineAnchorPending?: boolean;
   hostPlacement?: HostPlacementController;
 }
 
@@ -179,6 +182,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   openSignal,
   toggleSignal,
   inlineAnchorAvailable = false,
+  inlineAnchorPending = false,
   hostPlacement,
 }) => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -233,6 +237,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const currentVideoKeyRef = useRef<string | null>(null);
   const videoGenerationRef = useRef(0);
   const transcriptCheckedRef = useRef(false);
+  const bypassedIncompleteRef = useRef<Set<string>>(new Set());
   const chatHistoryRef = useRef<ChatMessage[]>([]);
   const cardOpenRef = useRef(cardOpen);
   const stagedFrameRef = useRef<ChatImageAttachment | null>(stagedFrame);
@@ -712,12 +717,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     loadPlatformSubtitlesForVideo,
   ]);
 
-  // Tab-Switch Return Resilience:
-  // When user switches back to this tab, NEVER abort anything — immediately snap to
-  // the latest background LLM stream buffer and STT progress state!
+  // Tab-Switch & bfcache Return Resilience:
+  // When user switches back to this tab or returns via browser Back/Forward cache (`pageshow`),
+  // NEVER abort anything — immediately snap to the latest background LLM stream & STT progress!
   useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
+    const syncActiveJobs = () => {
       const key = currentVideoKeyRef.current;
       if (!key) return;
 
@@ -731,9 +735,43 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         .catch(() => {});
     };
 
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      syncActiveJobs();
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncActiveJobs();
+      }
+    };
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('pageshow', handlePageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('pageshow', handlePageShow);
+    };
   }, [applyTabJobsState]);
+
+  const effectiveDurationSec = useMemo(() => {
+    if (playbackState.duration > 0 && Number.isFinite(playbackState.duration)) {
+      return playbackState.duration;
+    }
+    if (video?.duration && Number.isFinite(video.duration) && video.duration > 0) {
+      return video.duration;
+    }
+    return undefined;
+  }, [playbackState.duration, video?.duration]);
+
+  const transcriptQuality = useMemo(() => {
+    if (!transcript || transcript.segments.length === 0) return null;
+    return assessTranscriptQuality(
+      transcript.segments,
+      effectiveDurationSec,
+      transcript.source
+    );
+  }, [transcript, effectiveDurationSec]);
 
   const sttRunning = isSttSnapshotActive(sttJob);
   const llmRunning = llmJob?.status === 'running';
@@ -1042,8 +1080,21 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         }
       }
 
-      // REQUIREMENT 4: Intercept missing subtitles with an interactive in-chat STT confirmation card!
-      if (shouldPromptForStt(activeTranscript, false)) {
+      // Intercept missing OR incomplete/low-quality platform subtitles with an interactive
+      // in-chat STT confirmation card BEFORE calling the LLM!
+      const actionDurationSec =
+        (livePos.duration > 0 && Number.isFinite(livePos.duration) ? livePos.duration : undefined) ??
+        effectiveDurationSec;
+      const bypassKey = activeTranscript
+        ? `${targetKey}::${activeTranscript.activeTrackId ?? activeTranscript.source}`
+        : '';
+      const interception = evaluateSttInterception({
+        transcript: activeTranscript,
+        durationSec: actionDurationSec,
+        allowBypassIncomplete: Boolean(bypassKey && bypassedIncompleteRef.current.has(bypassKey)),
+      });
+
+      if (interception.shouldPrompt && interception.reasonKind !== 'none') {
         const promptCard: ChatMessage = {
           id: `stt_prompt_${Date.now()}`,
           role: 'assistant',
@@ -1052,7 +1103,13 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           kind: 'stt_prompt',
           sttPrompt: {
             pendingAction,
-            hint: transcriptHint ?? undefined,
+            reasonKind: interception.reasonKind,
+            qualityReason: interception.quality?.reason || undefined,
+            sourceLabel: activeTranscript?.sourceLabel,
+            hint:
+              interception.reasonKind === 'missing_subtitles'
+                ? (transcriptHint ?? undefined)
+                : undefined,
           },
         };
         setChatHistory((prev) => [...prev, promptCard]);
@@ -1067,6 +1124,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       llmRunning,
       sttRunning,
       includePlaybackContext,
+      effectiveDurationSec,
       transcript,
       transcriptHint,
       loadPlatformSubtitlesForVideo,
@@ -1075,14 +1133,19 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     ]
   );
 
-  // User clicked 「使用语音转文字 (STT) 并继续」 inside the chat prompt card
+  // User clicked 「使用语音转文字 (STT) 并继续」 / 「使用 STT 提取完整字幕并继续」 inside the chat prompt card
   const handleAcceptSttPrompt = useCallback(
-    async (promptMessageId: string, pendingAction: PendingChatAction) => {
+    async (
+      promptMessageId: string,
+      pendingAction: PendingChatAction,
+      reasonKind?: SttPromptReasonKind
+    ) => {
       if (!video || sttRunning) return;
 
       const progressMessageId = `stt_prog_${Date.now()}`;
       const assistantMessageId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       const historyBefore = chatHistoryRef.current;
+      const forceStt = reasonKind === 'incomplete_subtitles';
 
       // Resolve prompt card + insert live in-chat progress card immediately
       setChatHistory((prev) => [
@@ -1114,7 +1177,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       const res = await startBackgroundSttJob({
         video,
         stt: settings.stt,
-        force: false,
+        force: forceStt,
         progressMessageId,
         autoFollowUp: {
           provider: activeProvider,
@@ -1148,18 +1211,37 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     [video, sttRunning, settings.stt, activeProvider, applySttSnapshot]
   );
 
-  // User clicked 「仅直接对话（不提取字幕）」 inside the chat prompt card
+  // User clicked 「仅直接对话（不提取字幕）」 or 「仍按现有字幕继续」 inside the chat prompt card
   const handleBypassSttPrompt = useCallback(
-    async (promptMessageId: string, pendingAction: PendingChatAction) => {
+    async (
+      promptMessageId: string,
+      pendingAction: PendingChatAction,
+      reasonKind?: SttPromptReasonKind
+    ) => {
       if (!video || llmRunning) return;
 
+      const targetKey = getVideoKey(video);
+      const activeTranscript =
+        transcript && transcript.videoKey === targetKey ? transcript : null;
+      const isIncompleteBypass =
+        reasonKind === 'incomplete_subtitles' && Boolean(activeTranscript);
+
+      if (isIncompleteBypass && activeTranscript) {
+        const bypassKey = `${targetKey}::${activeTranscript.activeTrackId ?? activeTranscript.source}`;
+        bypassedIncompleteRef.current.add(bypassKey);
+      }
+
       const historyBefore = chatHistoryRef.current;
+      const resolution = isIncompleteBypass
+        ? ('bypassed_existing_subtitles' as const)
+        : ('bypassed_direct' as const);
+
       setChatHistory((prev) =>
         prev.map((m) =>
           m.id === promptMessageId && m.sttPrompt
             ? {
                 ...m,
-                sttPrompt: { ...m.sttPrompt, resolution: 'bypassed_direct' as const },
+                sttPrompt: { ...m.sttPrompt, resolution },
               }
             : m
         )
@@ -1168,9 +1250,15 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       const lastUserMsg = [...historyBefore]
         .reverse()
         .find((m) => m.role === 'user' && (!m.kind || m.kind === 'text'));
-      await dispatchLlmChat(video, null, historyBefore, pendingAction, lastUserMsg?.id);
+      await dispatchLlmChat(
+        video,
+        isIncompleteBypass ? activeTranscript : null,
+        historyBefore,
+        pendingAction,
+        lastUserMsg?.id
+      );
     },
-    [video, llmRunning, dispatchLlmChat]
+    [video, transcript, llmRunning, dispatchLlmChat]
   );
 
   // Manual STT launch from Subtitle tab (also mirrors live progress card into AI Chat!)
@@ -1228,7 +1316,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       const res = await startBackgroundSttJob({
         video,
         stt: settings.stt,
-        force: false,
+        force: Boolean(transcript),
         progressMessageId,
         autoFollowUp: pendingAction
           ? {
@@ -1245,7 +1333,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         applySttSnapshot(res.job);
       }
     },
-    [video, sttRunning, settings.stt, activeProvider, applySttSnapshot]
+    [video, transcript, sttRunning, settings.stt, activeProvider, applySttSnapshot]
   );
 
   const handleCancelStt = useCallback(() => {
@@ -1479,13 +1567,16 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
   const inlineStatusLabel = useMemo(() => {
     if (transcript && transcript.segments.length > 0) {
+      if (transcriptQuality && transcriptQuality.status !== 'ok') {
+        return '字幕疑似不全';
+      }
       return `字幕就绪 · ${transcript.segments.length}条`;
     }
     if (transcriptLoading) {
       return '检测字幕…';
     }
     return 'AI 总结与对话';
-  }, [transcript, transcriptLoading]);
+  }, [transcript, transcriptQuality, transcriptLoading]);
 
   const handleRefreshVideoMetadata = useCallback(async () => {
     const domFallback = extractVideoInfoFromDom();
@@ -1824,6 +1915,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         toastMessage={toastMessage}
         backgroundActivityLabel={backgroundActivityLabel}
         inlineStatusLabel={inlineStatusLabel}
+        suppressCollapsedDock={
+          isBilibiliPage && inlineAnchorPending && (displayModePreference ?? 'inline') === 'inline'
+        }
         onOpen={() => setCardOpen(true)}
         onPopOutFloating={isBilibiliPage ? handlePopOutFloating : undefined}
         onGeometryChange={handleGeometryChange}
@@ -1940,6 +2034,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   error={chatError}
                   canRetryTextOnly={Boolean(visionRetryContext)}
                   transcript={transcript}
+                  transcriptQuality={transcriptQuality}
                   transcriptLoading={transcriptLoading}
                   sttSettings={settings.stt}
                   hasActiveModel={Boolean(activeProvider.model.trim())}
@@ -1965,8 +2060,13 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   }
                   onRetryTextOnly={() => void handleRetryTextOnly()}
                   onTriggerAction={(action, text) => void handleTriggerChatAction(action, text)}
-                  onAcceptSttPrompt={(id, pending) => void handleAcceptSttPrompt(id, pending)}
-                  onBypassSttPrompt={(id, pending) => void handleBypassSttPrompt(id, pending)}
+                  onAcceptSttPrompt={(id, pending, reasonKind) =>
+                    void handleAcceptSttPrompt(id, pending, reasonKind)
+                  }
+                  onBypassSttPrompt={(id, pending, reasonKind) =>
+                    void handleBypassSttPrompt(id, pending, reasonKind)
+                  }
+                  onRunSttNow={() => void handleRunManualStt(true)}
                   onSwitchSttEngine={(engine) => void handleSwitchSttEngine(engine)}
                   onCancelStt={handleCancelStt}
                   onRetryStt={(id, pending) => void handleRetryStt(id, pending)}
@@ -1992,6 +2092,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
               ) : (
                 <TranscriptTab
                   transcript={transcript}
+                  transcriptQuality={transcriptQuality}
                   loading={transcriptLoading}
                   hint={transcriptHint}
                   error={transcriptError}

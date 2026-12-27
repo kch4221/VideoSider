@@ -18,6 +18,7 @@ export interface AnchorElementLike extends AnchorNodeLike {
 }
 
 export interface AnchorDocumentLike {
+  readonly readyState?: DocumentReadyState;
   querySelector(selector: string): AnchorElementLike | null;
 }
 
@@ -49,6 +50,38 @@ const UP_CARD_SELECTORS = [
   '.up-panel-container',
   '.up-info-container',
   '.members-info-container',
+] as const;
+
+/**
+ * Selectors indicating Vue has hydrated real right-sidebar content (not just SSR shells).
+ */
+const HYDRATED_DANMAKU_CONTROL_SELECTORS = [
+  '#danmukuBox .danmaku-box',
+  '#danmukuBox .bui-collapse-header',
+  '#danmukuBox .bui-collapse-wrap',
+  '#danmukuBox .dm-info-row',
+  '.right-container-inner .danmaku-box .bui-collapse-header',
+  '.right-container .danmaku-box .bui-collapse-header',
+] as const;
+
+const HYDRATED_RECOMMENDATION_SELECTORS = [
+  '.right-container-inner .video-page-card-small a[href*="/video/"]',
+  '.right-container .video-page-card-small a[href*="/video/"]',
+  '#reco_list a[href*="/video/"]',
+  '.recommend-list-v1 a[href*="/video/"]',
+  '.right-container-inner .video-pod .pod-item',
+  '.right-container-inner .multi-page-v1 .list-box li',
+  '.plp-r a[href*="/bangumi/"]',
+  '.plp-r .ep-item',
+] as const;
+
+const SIDEBAR_SKELETON_SELECTORS = [
+  '.right-container .bili-video-card__skeleton',
+  '.right-container .video-page-card-skeleton',
+  '.right-container .reco-skeleton',
+  '.right-container .skeleton-box',
+  '.right-container .up-info-skeleton',
+  '.right-container-inner [class*="skeleton"]',
 ] as const;
 
 export function normalizeDisplayMode(raw: unknown): CardDisplayMode | null {
@@ -189,16 +222,77 @@ export function isHostAlreadyAtAnchor(
   return hostEl.nextSibling === anchor.referenceNode;
 }
 
+export interface BilibiliHydrationStatus {
+  documentComplete: boolean;
+  hasHydratedDanmaku: boolean;
+  hasHydratedRecommendations: boolean;
+  hasSkeletonPlaceholders: boolean;
+  /** True when Vue has clearly finished hydrating the right sidebar */
+  hydrated: boolean;
+}
+
+/**
+ * Checks whether Bilibili's Vue 3 right sidebar has finished SSR/CSR hydration.
+ * Injecting a foreign DOM sibling inside `.right-container-inner` BEFORE Vue finishes
+ * hydrating causes a Vue hydration node mismatch that leaves recommendations stuck on
+ * grey skeletons and breaks `<bili-comments>` mounting.
+ */
+export function inspectBilibiliSidebarHydration(
+  doc: AnchorDocumentLike
+): BilibiliHydrationStatus {
+  const documentComplete = doc.readyState === undefined || doc.readyState === 'complete';
+  const hasHydratedDanmaku = HYDRATED_DANMAKU_CONTROL_SELECTORS.some((sel) =>
+    Boolean(doc.querySelector(sel))
+  );
+  const hasHydratedRecommendations = HYDRATED_RECOMMENDATION_SELECTORS.some((sel) =>
+    Boolean(doc.querySelector(sel))
+  );
+  const hasSkeletonPlaceholders = SIDEBAR_SKELETON_SELECTORS.some((sel) =>
+    Boolean(doc.querySelector(sel))
+  );
+
+  const hydrated =
+    documentComplete &&
+    (hasHydratedRecommendations || (hasHydratedDanmaku && !hasSkeletonPlaceholders));
+
+  return {
+    documentComplete,
+    hasHydratedDanmaku,
+    hasHydratedRecommendations,
+    hasSkeletonPlaceholders,
+    hydrated,
+  };
+}
+
+export function isBilibiliSidebarHydrated(doc: AnchorDocumentLike): boolean {
+  return inspectBilibiliSidebarHydration(doc).hydrated;
+}
+
 export interface BoundedAnchorWatcherOptions {
   doc: AnchorDocumentLike;
   hostEl?: AnchorNodeLike | null;
   onAnchor: (anchor: ResolvedBilibiliAnchor | null) => void;
-  /** Maximum total discovery window before disconnecting (default 6000ms) */
+  /** Optional callback fired once the watcher stops/settles */
+  onSettled?: (foundAnchor: boolean) => void;
+  /** Maximum total discovery window before disconnecting (default 9000ms) */
   timeoutMs?: number;
   /** Stepped retry delays (ms) while waiting for Vue hydration */
   retryDelaysMs?: number[];
+  /**
+   * Brief settle delay (ms) AFTER hydration signals appear and `readyState === 'complete'`
+   * before injecting into Vue's right sidebar container (default 350ms).
+   */
+  settleDelayMs?: number;
+  /**
+   * Safe post-load fallback wait (ms) for pages that genuinely have no recommendations
+   * or danmaku controls (e.g. Bangumi / zero-rec videos) once `readyState === 'complete'`
+   * and no loading skeletons are blocking (default 1800ms).
+   */
+  fallbackHydrationWaitMs?: number;
   /** Optional MutationObserver constructor override for unit tests */
   MutationObserverCtor?: typeof MutationObserver;
+  /** Optional window-like event target for `load` listener in unit tests */
+  loadEventTarget?: Pick<Window, 'addEventListener' | 'removeEventListener'> | null;
 }
 
 export interface BoundedAnchorWatcherHandle {
@@ -206,14 +300,18 @@ export interface BoundedAnchorWatcherHandle {
   isActive: () => boolean;
 }
 
-const DEFAULT_RETRY_DELAYS_MS = [120, 320, 700, 1400, 2600, 4500];
+const DEFAULT_RETRY_DELAYS_MS = [200, 500, 1000, 1800, 3000, 4800, 7000];
 
 /**
- * Bounded, zero-persistent-overhead Bilibili anchor discovery:
- * - Resolves immediately on mount; if `#danmukuBox` is already present, disconnects right away.
- * - Otherwise uses stepped retries + a single direct-child (`subtree: false`) MutationObserver
+ * Hydration-safe, bounded, zero-persistent-overhead Bilibili anchor discovery:
+ * - NEVER injects while `document.readyState !== 'complete'` or while right-sidebar
+ *   Vue skeletons are still hydrating!
+ * - Waits for real hydrated right-sidebar controls/recommendations + a short `settleDelayMs`
+ *   before reporting an anchor (or a safe `fallbackHydrationWaitMs` post-load when a layout
+ *   like Bangumi genuinely has no recommendations and no skeletons).
+ * - Uses stepped retries + a single direct-child (`subtree: false`) MutationObserver
  *   scoped ONLY to the right-sidebar container (NEVER `subtree: true` on `document.body`).
- * - Auto-disconnects the instant `#danmukuBox` appears or `timeoutMs` elapses.
+ * - Auto-disconnects the instant the hydrated `#danmukuBox` anchor is emitted or `timeoutMs` elapses.
  */
 export function createBoundedBilibiliAnchorWatcher(
   options: BoundedAnchorWatcherOptions
@@ -222,23 +320,50 @@ export function createBoundedBilibiliAnchorWatcher(
     doc,
     hostEl = null,
     onAnchor,
-    timeoutMs = 6000,
+    onSettled,
+    timeoutMs = 9000,
     retryDelaysMs = DEFAULT_RETRY_DELAYS_MS,
+    settleDelayMs = 350,
+    fallbackHydrationWaitMs = 1800,
   } = options;
 
   const ObserverCtor =
     options.MutationObserverCtor ??
     (typeof MutationObserver !== 'undefined' ? MutationObserver : undefined);
 
+  const loadTarget =
+    options.loadEventTarget !== undefined
+      ? options.loadEventTarget
+      : typeof window !== 'undefined'
+        ? window
+        : null;
+
   let stopped = false;
   let observer: MutationObserver | null = null;
   let observedParent: AnchorElementLike | null = null;
   const timers: ReturnType<typeof setTimeout>[] = [];
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let loadListenerAttached = false;
+  let documentCompleteAt: number | null =
+    doc.readyState === undefined || doc.readyState === 'complete' ? Date.now() : null;
   let lastReportedKey: string | null = null;
+  let emittedValidAnchor = false;
+
+  const detachLoadListener = () => {
+    if (loadListenerAttached && loadTarget) {
+      try {
+        loadTarget.removeEventListener('load', onWindowLoad);
+      } catch {
+        // ignore
+      }
+      loadListenerAttached = false;
+    }
+  };
 
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    detachLoadListener();
     if (observer) {
       try {
         observer.disconnect();
@@ -248,10 +373,15 @@ export function createBoundedBilibiliAnchorWatcher(
       observer = null;
     }
     observedParent = null;
+    if (settleTimer !== null) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
     for (const id of timers) {
       clearTimeout(id);
     }
     timers.length = 0;
+    onSettled?.(emittedValidAnchor);
   };
 
   const attachDirectChildObserver = (parent: AnchorElementLike) => {
@@ -283,31 +413,124 @@ export function createBoundedBilibiliAnchorWatcher(
       return;
     }
     lastReportedKey = key;
+    if (anchor) {
+      emittedValidAnchor = true;
+    }
     onAnchor(anchor);
   };
 
-  const checkNow = (): boolean => {
+  const emitAnchorAfterSettle = (anchor: ResolvedBilibiliAnchor) => {
+    if (stopped) return;
+    const finishEmit = () => {
+      if (stopped) return;
+      // Re-resolve freshly right before emitting so referenceNode is guaranteed current
+      const fresh = resolveBilibiliSidebarAnchor(doc, hostEl) ?? anchor;
+      const freshHydration = inspectBilibiliSidebarHydration(doc);
+      if (!freshHydration.documentComplete) return;
+      if (freshHydration.hasSkeletonPlaceholders && !freshHydration.hasHydratedRecommendations) {
+        return;
+      }
+      report(fresh);
+      if (fresh.kind === 'danmaku') {
+        stop();
+      } else {
+        attachDirectChildObserver(fresh.parent);
+      }
+    };
+
+    if (settleDelayMs <= 0) {
+      finishEmit();
+      return;
+    }
+
+    if (settleTimer !== null) return;
+    settleTimer = setTimeout(() => {
+      settleTimer = null;
+      finishEmit();
+    }, settleDelayMs);
+  };
+
+  const checkNow = (isTimeoutFinal = false): boolean => {
     if (stopped) return true;
+
+    const hydration = inspectBilibiliSidebarHydration(doc);
+    if (!hydration.documentComplete) {
+      return false;
+    }
+    if (documentCompleteAt === null) {
+      documentCompleteAt = Date.now();
+    }
+
     const anchor = resolveBilibiliSidebarAnchor(doc, hostEl);
-    if (anchor) {
+    if (!anchor) {
+      if (isTimeoutFinal && lastReportedKey === null) {
+        report(null);
+      }
+      return false;
+    }
+
+    // Strongly hydrated: real recommendations or hydrated danmaku controls without skeletons
+    if (hydration.hydrated) {
+      emitAnchorAfterSettle(anchor);
+      return stopped;
+    }
+
+    // If skeletons are STILL showing without real recommendations, NEVER inject into Vue!
+    if (hydration.hasSkeletonPlaceholders) {
+      attachDirectChildObserver(anchor.parent);
+      if (isTimeoutFinal && lastReportedKey === null) {
+        report(null);
+      }
+      return false;
+    }
+
+    // Safe post-load fallback for special layouts (e.g. Bangumi / zero-recommendation videos)
+    const elapsedSinceComplete = Date.now() - documentCompleteAt;
+    if (elapsedSinceComplete >= fallbackHydrationWaitMs || isTimeoutFinal) {
       report(anchor);
       if (anchor.kind === 'danmaku') {
         stop();
         return true;
       }
       attachDirectChildObserver(anchor.parent);
-    } else if (lastReportedKey === null) {
-      report(null);
+      return false;
     }
+
+    attachDirectChildObserver(anchor.parent);
     return false;
   };
 
-  // 1. Immediate synchronous check
+  const onWindowLoad = () => {
+    if (stopped) return;
+    detachLoadListener();
+    if (documentCompleteAt === null) {
+      documentCompleteAt = Date.now();
+    }
+    checkNow();
+    // Schedule a post-load fallback check once fallbackHydrationWaitMs elapses after load
+    timers.push(
+      setTimeout(() => {
+        checkNow();
+      }, fallbackHydrationWaitMs + 50)
+    );
+  };
+
+  // Attach `load` listener whenever document is still loading/interactive
+  if (doc.readyState !== undefined && doc.readyState !== 'complete' && loadTarget) {
+    try {
+      loadTarget.addEventListener('load', onWindowLoad, { once: true });
+      loadListenerAttached = true;
+    } catch {
+      // ignore
+    }
+  }
+
+  // 1. Initial check (will passively wait if document isn't complete or Vue hasn't hydrated yet)
   if (checkNow()) {
     return { stop, isActive: () => false };
   }
 
-  // 2. Bounded stepped retries while Vue hydrates `#danmukuBox`
+  // 2. Bounded stepped retries while waiting for Vue hydration to finish
   for (const delay of retryDelaysMs) {
     if (delay < timeoutMs) {
       timers.push(
@@ -318,10 +541,19 @@ export function createBoundedBilibiliAnchorWatcher(
     }
   }
 
+  // Ensure fallback window is always checked after documentComplete
+  if (fallbackHydrationWaitMs > 0 && fallbackHydrationWaitMs < timeoutMs) {
+    timers.push(
+      setTimeout(() => {
+        checkNow();
+      }, fallbackHydrationWaitMs + 50)
+    );
+  }
+
   // 3. Hard ceiling auto-disconnect
   timers.push(
     setTimeout(() => {
-      checkNow();
+      checkNow(true);
       stop();
     }, timeoutMs)
   );

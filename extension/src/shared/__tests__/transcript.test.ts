@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { md5 } from '../md5';
 import {
+  assessTranscriptQuality,
   buildTranscriptPromptContext,
   buildYouTubeTimedtextCandidates,
   buildYouTubeTimedtextUrl,
@@ -242,5 +243,96 @@ describe('buildTranscriptPromptContext', () => {
     expect(res.finalChars).toBeLessThanOrEqual(1260);
     expect(res.text).toContain('[00:00]');
     expect(res.coverageNote).toBeDefined();
+  });
+});
+
+describe('assessTranscriptQuality — Incomplete / Low-Quality AI Subtitle Detection', () => {
+  it('returns ok for normal full subtitles covering a 5-minute video', () => {
+    const segments = Array.from({ length: 45 }, (_, i) => ({
+      start: i * 6.5,
+      end: i * 6.5 + 6,
+      text: `这是第 ${i + 1} 段完整的中文讲解内容，详细介绍了发布会的核心产品参数与价格策略。`,
+    }));
+
+    const result = assessTranscriptQuality(segments, 300, 'bilibili-ai');
+    expect(result.status).toBe('ok');
+    expect(result.reason).toBe('');
+    expect(result.details.isAutoOrAi).toBe(true);
+    expect(result.details.coverageRatio).toBeGreaterThan(0.9);
+    expect(result.details.spokenChars).toBeGreaterThan(800);
+    expect(result.details.musicSegmentRatio).toBe(0);
+  });
+
+  it('flags Bilibili 17-segment music + 4-char 00:00-00:27 AI subtitle on a 300s video (exact screenshot case)', () => {
+    const segments = [
+      ...Array.from({ length: 16 }, (_, i) => ({
+        start: i * 1.5,
+        end: i * 1.5 + 1.4,
+        text: '♪ 音乐 ♪',
+      })),
+      { start: 24.5, end: 27.0, text: '无论什么' },
+    ];
+
+    const result = assessTranscriptQuality(segments, 300, 'bilibili-ai');
+    expect(result.status).toBe('incomplete');
+    expect(result.details.isAutoOrAi).toBe(true);
+    expect(result.details.spokenChars).toBe(4);
+    expect(result.details.coveredEndSec).toBe(27);
+    expect(result.details.coverageRatio).toBeCloseTo(27 / 300, 2);
+    expect(result.details.musicSegmentRatio).toBeCloseTo(16 / 17, 2);
+    expect(result.reason).toContain('00:27');
+    expect(result.reason).toContain('4 字');
+    expect(result.reason).toContain('配乐');
+
+    // Even when durationSec hasn't loaded yet, heavy music + 4 chars is still flagged as low_quality
+    const withoutDuration = assessTranscriptQuality(segments, undefined, 'B站 AI 字幕');
+    expect(withoutDuration.status).toBe('low_quality');
+    expect(withoutDuration.details.isAutoOrAi).toBe(true);
+    expect(withoutDuration.details.spokenChars).toBe(4);
+  });
+
+  it('returns ok for a short 15-second clip without false positives', () => {
+    const segments = [
+      { start: 0, end: 4, text: '♪ 音乐 ♪' },
+      { start: 4, end: 11, text: '大家好，三秒带你看完今天的新品亮点！' },
+      { start: 11, end: 15, text: '[掌声]' },
+    ];
+
+    const result = assessTranscriptQuality(segments, 15, 'bilibili-ai');
+    expect(result.status).toBe('ok');
+    expect(result.reason).toBe('');
+  });
+
+  it('NEVER falsely flags Companion STT transcripts (local-mlx-whisper or cloud-stt)', () => {
+    const sparseSegments = [
+      { start: 0, end: 10, text: '♪ 音乐 ♪' },
+      { start: 10, end: 15, text: '测试' },
+    ];
+
+    expect(assessTranscriptQuality(sparseSegments, 300, 'local-mlx-whisper').status).toBe('ok');
+    expect(assessTranscriptQuality(sparseSegments, 300, 'cloud-stt').status).toBe('ok');
+    expect(assessTranscriptQuality(sparseSegments, 300, 'cloud-stt').details.isAutoOrAi).toBe(
+      false
+    );
+  });
+
+  it('flags sparse mid-video-only subtitle span and ultra-low chars/min transcripts', () => {
+    // Span only covers 02:00 - 02:25 (25s out of 300s -> 8.3% span with 275s uncovered)
+    const midOnly = [
+      { start: 120, end: 132, text: '这里只截取了中间一小段字幕内容用于测试覆盖跨度。' },
+      { start: 133, end: 145, text: '前后两分多钟的发言全部丢失了。' },
+    ];
+    const spanRes = assessTranscriptQuality(midOnly, 300, 'youtube-auto');
+    expect(spanRes.status).toBe('incomplete');
+    expect(spanRes.details.isAutoOrAi).toBe(true);
+
+    // Ultra-sparse spoken text across 240s (< 12 chars/min)
+    const ultraSparse = [
+      { start: 10, end: 15, text: '嗯好的' },
+      { start: 180, end: 185, text: '谢谢大家' },
+    ];
+    const sparseRes = assessTranscriptQuality(ultraSparse, 240, 'bilibili-ai');
+    expect(sparseRes.status).toBe('low_quality');
+    expect(sparseRes.details.spokenChars).toBe(7);
   });
 });

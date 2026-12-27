@@ -1,6 +1,6 @@
 import { md5 } from './md5';
 import { formatTimestamp } from './timestamps';
-import type { Platform, SubtitleTrack, TranscriptSegment } from './types';
+import type { Platform, SubtitleTrack, TranscriptSegment, TranscriptSource } from './types';
 
 export interface ParsedVideoUrl {
   platform: Platform;
@@ -778,5 +778,224 @@ export function extractFocusedTranscriptWindow(
     endSec,
     segmentCount: picked.length,
     truncated: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Transcript Quality & Incomplete AI Subtitle Detection
+// ---------------------------------------------------------------------------
+
+export type TranscriptQualityStatus = 'ok' | 'incomplete' | 'low_quality';
+
+export interface TranscriptQualityDetails {
+  coverageRatio?: number;
+  coveredEndSec: number;
+  durationSec?: number;
+  spokenChars: number;
+  musicSegmentRatio: number;
+  isAutoOrAi: boolean;
+}
+
+export interface TranscriptQualityAssessment {
+  status: TranscriptQualityStatus;
+  reason: string;
+  details: TranscriptQualityDetails;
+}
+
+const BRACKETED_NON_SPEECH_RE =
+  /[\[【(（「『]\s*(?:[^\]】)）」』]{0,20}?(?:音乐|配乐|背景音乐|纯音乐|bgm|歌声|唱歌|掌声|鼓掌|笑声|欢呼声?|音效|片头曲?|片尾曲?|间奏|前奏|尾奏|静音|无声|空白|杂音|噪声|叹气|咳嗽|脚步声|环境音|music|background\s*music|singing|applause|cheering|laughter|laughing|chuckles?|giggles?|sighs?|cough(?:ing)?|inaudible|silence|sound\s*effect|sfx|intro|outro|instrumental)[^\]】)）」』]{0,12})\s*[\]】)）」』]/gi;
+
+const MUSIC_NOTE_SYMBOL_RE = /[♪♫♬♩🎵🎶]/g;
+
+const STANDALONE_NON_SPEECH_TOKEN_RE =
+  /^(?:音乐|配乐|背景音乐|纯音乐|bgm|歌声|唱歌|掌声|鼓掌|笑声|欢呼声?|音效|片头曲?|片尾曲?|间奏|前奏|尾奏|静音|无声|空白|杂音|噪声|环境音|music|music\s*playing|background\s*music|singing|applause|cheering|laughter|laughing|chuckles?|giggles?|sighs?|cough(?:ing)?|inaudible|silence|sound\s*effect|sfx|intro|outro|instrumental)$/i;
+
+const PUNCT_AND_SPACE_RE = /[\s\p{P}\p{S}]+/gu;
+
+function isCompanionSttSource(source?: TranscriptSource | string | null): boolean {
+  if (!source) return false;
+  const s = String(source).trim().toLowerCase();
+  return (
+    s === 'local-mlx-whisper' ||
+    s === 'cloud-stt' ||
+    s.includes('mlx-whisper') ||
+    s.includes('cloud-stt') ||
+    s.includes('云端 stt') ||
+    s.includes('本地 stt')
+  );
+}
+
+function isPlatformAutoOrAiSource(source?: TranscriptSource | string | null): boolean {
+  if (!source || isCompanionSttSource(source)) return false;
+  const s = String(source).trim().toLowerCase();
+  if (s === 'bilibili-ai' || s === 'youtube-auto') return true;
+  return /\b(ai|asr|auto)\b|ai-|自动|b站\s*ai/i.test(s);
+}
+
+function analyzeSegmentSpeech(rawText: string): {
+  spokenChars: number;
+  isNonSpeech: boolean;
+} {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) {
+    return { spokenChars: 0, isNonSpeech: false };
+  }
+
+  const hadMusicSymbol = MUSIC_NOTE_SYMBOL_RE.test(trimmed);
+  MUSIC_NOTE_SYMBOL_RE.lastIndex = 0;
+
+  // 1. Remove bracketed SFX/music markers like [音乐], 【掌声】, [Music]
+  const withoutBrackets = trimmed.replace(BRACKETED_NON_SPEECH_RE, ' ');
+  const hadBracketedMarker = withoutBrackets !== trimmed;
+
+  // 2. Remove musical note symbols like ♪ ♫ 🎵
+  const withoutNotes = withoutBrackets.replace(MUSIC_NOTE_SYMBOL_RE, ' ').trim();
+
+  // 3. Check if remaining text is just a bare non-speech label (e.g. "♪ 音乐 ♪" -> "音乐")
+  const candidateToken = withoutNotes.replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, '').trim();
+  if (!candidateToken || STANDALONE_NON_SPEECH_TOKEN_RE.test(candidateToken)) {
+    return {
+      spokenChars: 0,
+      isNonSpeech: hadMusicSymbol || hadBracketedMarker || candidateToken.length > 0,
+    };
+  }
+
+  // 4. Strip punctuation & whitespace to count meaningful spoken characters
+  const spokenOnly = candidateToken.replace(PUNCT_AND_SPACE_RE, '');
+  if (spokenOnly.length === 0) {
+    return {
+      spokenChars: 0,
+      isNonSpeech: hadMusicSymbol || hadBracketedMarker,
+    };
+  }
+
+  return {
+    spokenChars: spokenOnly.length,
+    isNonSpeech: false,
+  };
+}
+
+/**
+ * Assesses whether a loaded platform subtitle track is complete & usable for AI summary/chat,
+ * or appears severely truncated / mostly music & non-speech (common with Bilibili AI subtitles).
+ * Never flags user-triggered Companion STT transcripts (`local-mlx-whisper` / `cloud-stt`).
+ */
+export function assessTranscriptQuality(
+  segments: TranscriptSegment[],
+  durationSec?: number | null,
+  source?: TranscriptSource | string | null
+): TranscriptQualityAssessment {
+  const validDuration =
+    typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0
+      ? durationSec
+      : undefined;
+  const isAutoOrAi = isPlatformAutoOrAiSource(source);
+
+  let spokenChars = 0;
+  let nonSpeechCount = 0;
+  let lastSpokenEndSec = 0;
+  let lastAnyEndSec = 0;
+  let firstAnyStartSec = Number.POSITIVE_INFINITY;
+
+  for (const seg of segments) {
+    if (!seg || typeof seg.text !== 'string') continue;
+    const start = Number.isFinite(seg.start) && seg.start >= 0 ? seg.start : 0;
+    const end = Number.isFinite(seg.end) && seg.end >= start ? seg.end : start;
+    if (start < firstAnyStartSec) firstAnyStartSec = start;
+    if (end > lastAnyEndSec) lastAnyEndSec = end;
+
+    const analysis = analyzeSegmentSpeech(seg.text);
+    spokenChars += analysis.spokenChars;
+    if (analysis.spokenChars > 0) {
+      if (end > lastSpokenEndSec) lastSpokenEndSec = end;
+    } else if (analysis.isNonSpeech) {
+      nonSpeechCount += 1;
+    }
+  }
+
+  if (!Number.isFinite(firstAnyStartSec)) {
+    firstAnyStartSec = 0;
+  }
+
+  const totalCount = segments.length;
+  const musicSegmentRatio =
+    totalCount > 0 ? Number((nonSpeechCount / totalCount).toFixed(4)) : 0;
+  const coveredEndSec =
+    lastSpokenEndSec > 0 ? Math.round(lastSpokenEndSec) : Math.round(lastAnyEndSec);
+  const coverageRatio =
+    validDuration !== undefined
+      ? Number(Math.min(1, Math.max(0, lastSpokenEndSec / validDuration)).toFixed(4))
+      : undefined;
+
+  const details: TranscriptQualityDetails = {
+    coverageRatio,
+    coveredEndSec,
+    durationSec: validDuration !== undefined ? Math.round(validDuration) : undefined,
+    spokenChars,
+    musicSegmentRatio,
+    isAutoOrAi,
+  };
+
+  // Never re-prompt on transcripts already extracted via Companion STT
+  if (isCompanionSttSource(source)) {
+    return {
+      status: 'ok',
+      reason: '',
+      details,
+    };
+  }
+
+  if (totalCount === 0) {
+    return {
+      status: 'incomplete',
+      reason: '字幕内容为空',
+      details,
+    };
+  }
+
+  const totalSpanSec = Math.max(0, lastAnyEndSec - firstAnyStartSec);
+
+  const hasCoverageGap =
+    validDuration !== undefined &&
+    validDuration >= 60 &&
+    (lastSpokenEndSec / validDuration < 0.45 ||
+      (totalSpanSec / validDuration < 0.4 && validDuration - totalSpanSec > 45));
+
+  const isMostlyMusic =
+    musicSegmentRatio >= 0.55 &&
+    spokenChars < 80 &&
+    (validDuration !== undefined
+      ? validDuration >= 30
+      : lastAnyEndSec >= 20 || totalCount >= 5);
+
+  const isExtremelySparse =
+    validDuration !== undefined &&
+    validDuration >= 45 &&
+    (spokenChars < 30 || spokenChars / (validDuration / 60) < 12);
+
+  if (!hasCoverageGap && !isMostlyMusic && !isExtremelySparse) {
+    return {
+      status: 'ok',
+      reason: '',
+      details,
+    };
+  }
+
+  const reasonParts: string[] = [];
+  if (hasCoverageGap && validDuration !== undefined) {
+    const endLabel = formatTimestamp(lastAnyEndSec > 0 ? lastAnyEndSec : coveredEndSec);
+    reasonParts.push(`仅覆盖至 ${endLabel}（视频总长 ${formatTimestamp(validDuration)}）`);
+  }
+  if (isExtremelySparse || (isMostlyMusic && spokenChars < 80)) {
+    reasonParts.push(`有效语音仅 ${spokenChars} 字`);
+  }
+  if (isMostlyMusic) {
+    reasonParts.push('包含大量配乐标注');
+  }
+
+  return {
+    status: hasCoverageGap ? 'incomplete' : 'low_quality',
+    reason: reasonParts.join('，'),
+    details,
   };
 }

@@ -40,6 +40,16 @@ import {
 import { base64ToUint8Array, extensionFromAudioMimeType } from '../shared/voiceInput';
 import { BackgroundTaskManager, type PortEmitter } from './taskManager';
 
+async function safeSendTabMessage(tabId: number, message: unknown): Promise<boolean> {
+  try {
+    await chrome.tabs.sendMessage(tabId, message);
+    return true;
+  } catch {
+    // Expected when tab is in bfcache, closed, or has no mounted content script
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Extension Action Click: Toggle Per-Tab Floating Card on Supported Video Tabs
 // ---------------------------------------------------------------------------
@@ -50,9 +60,8 @@ chrome.action.onClicked.addListener((tab) => {
   }
   const tabId = tab.id;
   void (async () => {
-    try {
-      await chrome.tabs.sendMessage(tabId, { type: 'TOGGLE_FLOATING_CARD' });
-    } catch {
+    const delivered = await safeSendTabMessage(tabId, { type: 'TOGGLE_FLOATING_CARD' });
+    if (!delivered) {
       // Tab may have been open before extension reload; inject content script cleanly
       try {
         await chrome.scripting.executeScript({
@@ -60,7 +69,7 @@ chrome.action.onClicked.addListener((tab) => {
           files: ['content.js'],
         });
         await new Promise((r) => setTimeout(r, 150));
-        await chrome.tabs.sendMessage(tabId, { type: 'OPEN_FLOATING_CARD' });
+        await safeSendTabMessage(tabId, { type: 'OPEN_FLOATING_CARD' });
       } catch {
         // Ignore restricted/closed tab errors
       }
@@ -79,9 +88,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   ) {
     return;
   }
-  chrome.tabs.sendMessage(tabId, { type: 'URL_CHANGED', url }).catch(() => {
-    // Content script may not be mounted on non-video pages; ignore cleanly
-  });
+  void safeSendTabMessage(tabId, { type: 'URL_CHANGED', url });
 });
 
 // ---------------------------------------------------------------------------
@@ -95,7 +102,8 @@ function updateKeepalive(activeCount: number): void {
     keepaliveInterval = setInterval(() => {
       try {
         chrome.runtime.getPlatformInfo(() => {
-          // Lightweight MV3 API call resets idle timer while jobs are streaming/polling
+          // Consume any runtime.lastError and reset MV3 SW idle timer while jobs are streaming/polling
+          void chrome.runtime.lastError;
         });
       } catch {
         // ignore
@@ -1090,7 +1098,12 @@ chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== 'videosider-tab-channel') return;
 
   const tabId = port.sender?.tab?.id;
-  if (tabId === undefined) return;
+  if (tabId === undefined) {
+    port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
+    });
+    return;
+  }
 
   let attachedVideoKey: string | null = null;
   const emitter: PortEmitter = (event: TabChannelServerEvent) => {
@@ -1137,6 +1150,9 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 
   port.onDisconnect.addListener(() => {
+    // Always consume chrome.runtime.lastError (e.g. page moved into Chrome bfcache)
+    // so Chrome never reports "Unchecked runtime.lastError" on chrome://extensions.
+    void chrome.runtime.lastError;
     if (attachedVideoKey) {
       // ONLY detach the port subscriber; running LLM/STT jobs keep executing & buffering!
       taskManager.detachSubscriber(tabId, attachedVideoKey, emitter);

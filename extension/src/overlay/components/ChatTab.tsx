@@ -22,6 +22,7 @@ import { isVisionUnsupportedError } from '../../shared/llm';
 import type { TranscribeVoiceAudioResponse } from '../../shared/messages';
 import { CHAT_QUICK_ACTIONS, QUICK_ASK_CHIPS } from '../../shared/prompts';
 import { formatTimestamp } from '../../shared/timestamps';
+import type { TranscriptQualityAssessment } from '../../shared/transcript';
 import {
   getSttEngineDisplayLabel,
   type ChatActionKind,
@@ -29,6 +30,7 @@ import {
   type ChatMessage,
   type PendingChatAction,
   type SttEngine,
+  type SttPromptReasonKind,
   type SttSettings,
   type TranscriptData,
 } from '../../shared/types';
@@ -53,6 +55,7 @@ interface ChatTabProps {
   error: string | null;
   canRetryTextOnly: boolean;
   transcript: TranscriptData | null;
+  transcriptQuality?: TranscriptQualityAssessment | null;
   transcriptLoading: boolean;
   sttSettings: SttSettings;
   hasActiveModel: boolean;
@@ -70,8 +73,17 @@ interface ChatTabProps {
   ) => Promise<TranscribeVoiceAudioResponse>;
   onRetryTextOnly: () => void;
   onTriggerAction: (action: ChatActionKind, customText?: string) => void;
-  onAcceptSttPrompt: (promptMessageId: string, pendingAction: PendingChatAction) => void;
-  onBypassSttPrompt: (promptMessageId: string, pendingAction: PendingChatAction) => void;
+  onAcceptSttPrompt: (
+    promptMessageId: string,
+    pendingAction: PendingChatAction,
+    reasonKind?: SttPromptReasonKind
+  ) => void;
+  onBypassSttPrompt: (
+    promptMessageId: string,
+    pendingAction: PendingChatAction,
+    reasonKind?: SttPromptReasonKind
+  ) => void;
+  onRunSttNow?: () => void;
   onSwitchSttEngine: (engine: SttEngine) => void;
   onCancelStt: () => void;
   onRetryStt: (progressMessageId: string, pendingAction?: PendingChatAction) => void;
@@ -91,6 +103,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   error,
   canRetryTextOnly,
   transcript,
+  transcriptQuality,
   transcriptLoading,
   sttSettings,
   hasActiveModel,
@@ -107,6 +120,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   onTriggerAction,
   onAcceptSttPrompt,
   onBypassSttPrompt,
+  onRunSttNow,
   onSwitchSttEngine,
   onCancelStt,
   onRetryStt,
@@ -377,13 +391,29 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     <div className="relative flex h-full flex-col overflow-hidden">
       {/* Top context bar (Liquid Glass) */}
       <div className="vs-liquid-strip flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11.5px] text-slate-600 dark:text-slate-300">
-        <span className="truncate">
-          {transcript
-            ? `已关联 ${transcript.segments.length} 条字幕 (${transcript.sourceLabel})`
-            : transcriptLoading
-              ? '正在检测视频字幕…'
-              : '暂无平台字幕 · 对话时可一键启动语音转文字'}
-        </span>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="truncate">
+            {transcript
+              ? `已关联 ${transcript.segments.length} 条字幕 (${transcript.sourceLabel})`
+              : transcriptLoading
+                ? '正在检测视频字幕…'
+                : '暂无平台字幕 · 对话时可一键启动语音转文字'}
+          </span>
+          {transcript &&
+            transcriptQuality &&
+            transcriptQuality.status !== 'ok' &&
+            !sttRunning &&
+            onRunSttNow && (
+              <button
+                type="button"
+                onClick={onRunSttNow}
+                title={`${transcriptQuality.reason} — 点击改用语音转文字 (STT) 提取完整字幕`}
+                className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-300/80 bg-amber-50/90 px-2 py-0.5 text-[10.5px] font-medium text-amber-800 transition hover:bg-amber-100 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25"
+              >
+                <span>⚠️ 字幕疑似不全 · 改用 STT</span>
+              </button>
+            )}
+        </div>
         {messages.length > 0 && (
           <button
             type="button"
@@ -499,21 +529,49 @@ export const ChatTab: React.FC<ChatTabProps> = ({
 
         {messages.map((msg) => {
           if (msg.kind === 'stt_prompt' && msg.sttPrompt) {
-            const { pendingAction, resolution, hint } = msg.sttPrompt;
+            const {
+              pendingAction,
+              resolution,
+              hint,
+              reasonKind,
+              qualityReason,
+              sourceLabel,
+            } = msg.sttPrompt;
+            const isIncomplete = reasonKind === 'incomplete_subtitles';
+
             if (resolution) {
+              const resolvedText =
+                resolution === 'accepted_stt'
+                  ? isIncomplete
+                    ? '已确认使用语音转文字 (STT) 提取完整字幕'
+                    : '已确认使用语音转文字 (STT) 提取字幕'
+                  : resolution === 'bypassed_existing_subtitles'
+                    ? '已选择仍按现有字幕继续'
+                    : '已选择仅直接对话（不使用字幕）';
+
               return (
                 <div key={msg.id} className="flex justify-start">
                   <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200/80 bg-slate-100/80 px-2.5 py-1.5 text-[11.5px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-400">
                     <Mic className="h-3.5 w-3.5 text-brand-500" />
-                    <span>
-                      {resolution === 'accepted_stt'
-                        ? '已确认使用语音转文字 (STT) 提取字幕'
-                        : '已选择仅直接对话（不使用字幕）'}
-                    </span>
+                    <span>{resolvedText}</span>
                   </div>
                 </div>
               );
             }
+
+            const promptHeadline = isIncomplete
+              ? `检测到当前字幕（${sourceLabel || '平台字幕'}）疑似不全${
+                  qualityReason ? `（${qualityReason}）` : ''
+                }。直接总结可能会缺失视频主体内容，是否改用语音转文字（STT）提取完整字幕？`
+              : '当前视频暂无官方/AI 字幕，无法基于视频内容生成准确总结或时间戳。是否使用语音转文字（STT）提取字幕？';
+
+            const primaryButtonLabel = isIncomplete
+              ? '使用 STT 提取完整字幕并继续'
+              : '使用语音转文字 (STT) 并继续';
+
+            const secondaryButtonLabel = isIncomplete
+              ? '仍按现有字幕继续'
+              : '仅直接对话（不提取字幕）';
 
             return (
               <div key={msg.id} className="flex justify-start">
@@ -524,7 +582,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     </div>
                     <div className="min-w-0 flex-1">
                       <p className="text-[12.5px] font-medium leading-relaxed text-slate-800 dark:text-slate-100">
-                        当前视频暂无官方/AI 字幕，无法基于视频内容生成准确总结或时间戳。是否使用语音转文字（STT）提取字幕？
+                        {promptHeadline}
                       </p>
                       {hint && (
                         <p className="mt-1 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
@@ -563,19 +621,19 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     <button
                       type="button"
                       disabled={sttRunning || isStreaming}
-                      onClick={() => onAcceptSttPrompt(msg.id, pendingAction)}
+                      onClick={() => onAcceptSttPrompt(msg.id, pendingAction, reasonKind)}
                       className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-brand-600 px-3 py-2 text-[12.5px] font-semibold text-white shadow-sm transition hover:bg-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <Mic className="h-3.5 w-3.5" />
-                      <span>使用语音转文字 (STT) 并继续</span>
+                      <span>{primaryButtonLabel}</span>
                     </button>
                     <button
                       type="button"
                       disabled={sttRunning || isStreaming}
-                      onClick={() => onBypassSttPrompt(msg.id, pendingAction)}
+                      onClick={() => onBypassSttPrompt(msg.id, pendingAction, reasonKind)}
                       className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[12px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:bg-slate-800"
                     >
-                      <span>仅直接对话（不提取字幕）</span>
+                      <span>{secondaryButtonLabel}</span>
                     </button>
                   </div>
                 </div>

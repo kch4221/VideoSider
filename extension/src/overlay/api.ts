@@ -187,20 +187,45 @@ export interface TabChannelHandle {
   dispose: () => void;
 }
 
+export interface ConnectTabChannelOptions {
+  /** Optional window-like target for `pagehide` / `pageshow` bfcache lifecycle hooks (defaults to `window`) */
+  eventTarget?: Pick<Window, 'addEventListener' | 'removeEventListener'> | null;
+}
+
 /**
  * Connects a resilient per-tab channel (`videosider-tab-channel`) to receive live
- * buffered LLM stream chunks and STT updates. Automatically reconnects if the MV3
- * Service Worker or port disconnects, and snaps immediately on `syncNow()` (e.g. on
- * `visibilitychange` returning to `visible`).
+ * buffered LLM stream chunks and STT updates.
+ * - Consumes `chrome.runtime.lastError` inside `port.onDisconnect` so Chrome never logs
+ *   `Unchecked runtime.lastError` on bfcache or Service Worker idle teardown.
+ * - Cleanly disconnects on `pagehide` before entering Chrome's back/forward cache (bfcache)
+ *   and immediately reconnects & syncs active jobs on `pageshow` (`event.persisted`).
+ * - Automatically reconnects if the MV3 Service Worker or port disconnects, and snaps
+ *   immediately on `syncNow()` (e.g. on `visibilitychange` returning to `visible`).
  */
 export function connectTabChannel(
   videoKey: string,
-  onEvent: (event: TabChannelServerEvent) => void
+  onEvent: (event: TabChannelServerEvent) => void,
+  options?: ConnectTabChannelOptions
 ): TabChannelHandle {
   let disposed = false;
+  let suspendedForBfcache = false;
   let port: chrome.runtime.Port | null = null;
-  let reconnectTimer: number | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let reconnectAttempt = 0;
+
+  const eventTarget =
+    options?.eventTarget !== undefined
+      ? options.eventTarget
+      : typeof window !== 'undefined'
+        ? window
+        : null;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
 
   const post = (msg: TabChannelClientMessage) => {
     try {
@@ -211,7 +236,7 @@ export function connectTabChannel(
   };
 
   const connect = () => {
-    if (disposed) return;
+    if (disposed || suspendedForBfcache) return;
     try {
       if (!chrome.runtime?.id) return;
       const nextPort = chrome.runtime.connect({ name: 'videosider-tab-channel' });
@@ -224,22 +249,27 @@ export function connectTabChannel(
       });
 
       nextPort.onDisconnect.addListener(() => {
+        // Explicitly read chrome.runtime.lastError so Chrome never logs
+        // "Unchecked runtime.lastError" on bfcache or SW teardown.
+        try {
+          void chrome.runtime?.lastError;
+        } catch {
+          // ignore
+        }
         if (port === nextPort) {
           port = null;
         }
-        if (disposed) return;
+        if (disposed || suspendedForBfcache) return;
         try {
           if (!chrome.runtime?.id) return;
         } catch {
           return;
         }
-        // Bounded exponential backoff; tab visibilitychange also triggers immediate reconnect
+        // Bounded exponential backoff; tab visibilitychange / pageshow also triggers immediate reconnect
         const delayMs = Math.min(10_000, 600 * 2 ** Math.min(reconnectAttempt, 4));
         reconnectAttempt += 1;
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-        }
-        reconnectTimer = window.setTimeout(() => {
+        clearReconnectTimer();
+        reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           connect();
         }, delayMs);
@@ -251,16 +281,52 @@ export function connectTabChannel(
     }
   };
 
+  const handlePageHide = () => {
+    if (disposed) return;
+    suspendedForBfcache = true;
+    clearReconnectTimer();
+    if (port) {
+      const closingPort = port;
+      port = null;
+      try {
+        closingPort.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handlePageShow = (event: Event) => {
+    if (disposed) return;
+    const persisted = Boolean((event as PageTransitionEvent).persisted);
+    if (!persisted && !suspendedForBfcache) return;
+    suspendedForBfcache = false;
+    reconnectAttempt = 0;
+    clearReconnectTimer();
+    if (!port) {
+      connect();
+    } else {
+      post({ type: 'SYNC_STATE', videoKey });
+    }
+  };
+
+  if (eventTarget) {
+    try {
+      eventTarget.addEventListener('pagehide', handlePageHide);
+      eventTarget.addEventListener('pageshow', handlePageShow);
+    } catch {
+      // ignore
+    }
+  }
+
   connect();
 
   return {
     syncNow: () => {
       if (disposed) return;
+      suspendedForBfcache = false;
       if (!port) {
-        if (reconnectTimer !== null) {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
+        clearReconnectTimer();
         reconnectAttempt = 0;
         connect();
       } else {
@@ -269,16 +335,25 @@ export function connectTabChannel(
     },
     dispose: () => {
       disposed = true;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
+      suspendedForBfcache = false;
+      clearReconnectTimer();
+      if (eventTarget) {
+        try {
+          eventTarget.removeEventListener('pagehide', handlePageHide);
+          eventTarget.removeEventListener('pageshow', handlePageShow);
+        } catch {
+          // ignore
+        }
       }
-      try {
-        port?.disconnect();
-      } catch {
-        // ignore
+      if (port) {
+        const closingPort = port;
+        port = null;
+        try {
+          closingPort.disconnect();
+        } catch {
+          // ignore
+        }
       }
-      port = null;
     },
   };
 }
