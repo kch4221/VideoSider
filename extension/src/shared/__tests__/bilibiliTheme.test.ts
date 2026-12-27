@@ -6,6 +6,7 @@ import {
   getBilibiliPresetMeta,
   getBilibiliThemeTokens,
   GLASS_STRENGTH_OPTIONS,
+  GREEN_CARTOON_TOP_SKY_COLOR,
   normalizeBilibiliThemeSettings,
 } from '../bilibiliTheme';
 
@@ -224,6 +225,44 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
 
     // Avoid root :has(:fullscreen) selector invalidation overhead on high-churn DOM
     expect(css).not.toContain(':has(:fullscreen)');
+  });
+
+  it('prevents horizontal edge cropping on <= 16:9 viewports (e.g. 16:10 MacBooks) for green-cartoon while matching top sky color', () => {
+    const greenCartoonCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-green.jpg'
+    );
+
+    // Base rule (> 16:9) uses cover anchored at center bottom and matches sampled top sky color
+    const baseWallpaperMatch = greenCartoonCss.match(
+      /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
+    );
+    expect(baseWallpaperMatch).not.toBeNull();
+    expect(baseWallpaperMatch![1]).toContain(`background-color: ${GREEN_CARTOON_TOP_SKY_COLOR};`);
+    expect(baseWallpaperMatch![1]).toContain('background-size: cover;');
+    expect(baseWallpaperMatch![1]).toContain('background-position: center bottom;');
+
+    // <= 16:9 rule switches to 100% auto anchored at center bottom so far-left/right Pokemon margins never clip
+    const mediaRuleMatch = greenCartoonCss.match(
+      /@media\s*\(max-aspect-ratio:\s*16\/9\)\s*\{\s*html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}\s*\}/
+    );
+    expect(mediaRuleMatch).not.toBeNull();
+    expect(mediaRuleMatch![1]).toContain('background-size: 100% auto;');
+    expect(mediaRuleMatch![1]).toContain('background-position: center bottom;');
+    expect(mediaRuleMatch![1]).toContain('background-repeat: no-repeat;');
+
+    // Other presets do not emit the green-cartoon aspect-ratio override
+    const creamCartoonCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-cream.jpg'
+    );
+    expect(creamCartoonCss).not.toContain('@media (max-aspect-ratio: 16/9)');
+
+    const greenSolidCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-solid', glassStrength: 'standard' },
+      null
+    );
+    expect(greenSolidCss).not.toContain('@media (max-aspect-ratio: 16/9)');
   });
 
   it('sanitizes wallpaper URLs against CSS breakout characters', () => {

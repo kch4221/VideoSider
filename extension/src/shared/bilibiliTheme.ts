@@ -64,6 +64,15 @@ export const BILIBILI_THEME_STORAGE_KEY = 'videosider_bilibili_theme_v1';
 export const BILIBILI_THEME_STYLE_ID = 'videosider-bili-eyecare-theme';
 export const BILIBILI_THEME_CACHE_LS_KEY = '__videosider_bili_theme_cache_v1__';
 
+/**
+ * Sampled from the top sky row of `extension/public/wallpapers/eyecare-green.jpg`
+ * (full-row average `#E0EEDC`, gentle left-to-right sky variation `#DBE9D6` -> `#E3F1DF` -> `#DDEBD9`)
+ * so narrow/16:10 viewports that anchor the 16:9 artwork to the bottom extend the sky seamlessly.
+ */
+export const GREEN_CARTOON_TOP_SKY_COLOR = '#E0EEDC';
+const GREEN_CARTOON_TOP_SKY_GRADIENT =
+  'linear-gradient(90deg, #DBE9D6 0%, #DCEAD8 20%, #E2EFDE 35%, #E3F1DF 65%, #DEECDA 85%, #DDEBD9 100%)';
+
 export const DEFAULT_BILIBILI_THEME: BilibiliThemeSettings = {
   enabled: true,
   preset: 'green-cartoon',
@@ -309,9 +318,27 @@ export function buildBilibiliThemeCss(
       ? wallpaperUrl.replace(/["\\()\n\r]/g, '')
       : null;
 
+  const isGreenCartoon = settings.preset === 'green-cartoon' && Boolean(safeWallpaperUrl);
+  const wallpaperBaseColor = isGreenCartoon ? GREEN_CARTOON_TOP_SKY_COLOR : t.baseColor;
+
   const wallpaperBgImage = safeWallpaperUrl
-    ? `${t.hazeGradient}, url("${safeWallpaperUrl}")`
+    ? isGreenCartoon
+      ? `${t.hazeGradient}, url("${safeWallpaperUrl}"), ${GREEN_CARTOON_TOP_SKY_GRADIENT}`
+      : `${t.hazeGradient}, url("${safeWallpaperUrl}")`
     : t.solidGradient;
+
+  const greenCartoonAspectMediaRule = isGreenCartoon
+    ? `
+/* Prevent horizontal cropping of far-left/far-right side-margin artwork on <= 16:9 viewports (e.g. 16:10 MacBooks) */
+@media (max-aspect-ratio: 16/9) {
+  html[data-videosider-bili-theme="on"]::before {
+    background-size: 100% auto;
+    background-position: center bottom;
+    background-repeat: no-repeat;
+  }
+}
+`
+    : '';
 
   const hasBlur = t.blurPx > 0;
   const headerBlurDecls = hasBlur
@@ -358,7 +385,7 @@ html[data-videosider-bili-theme="on"] {
   --text3: ${t.text3};
   --text_link: ${t.textLink};
 
-  background-color: ${t.baseColor} !important;
+  background-color: ${wallpaperBaseColor} !important;
   min-height: 100%;
 }
 
@@ -369,7 +396,7 @@ html[data-videosider-bili-theme="on"]::before {
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  background-color: ${t.baseColor};
+  background-color: ${wallpaperBaseColor};
   background-image: ${wallpaperBgImage};
   background-size: cover;
   background-position: center bottom;
@@ -377,7 +404,7 @@ html[data-videosider-bili-theme="on"]::before {
   transform: translateZ(0);
   contain: strict;
 }
-
+${greenCartoonAspectMediaRule}
 /* Hide wallpaper backdrop in document fullscreen so native video fullscreen stays pure black */
 html[data-videosider-bili-theme="on"]:fullscreen::before,
 html[data-videosider-bili-theme="on"]:-webkit-full-screen::before {
