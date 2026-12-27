@@ -1933,10 +1933,20 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     if (!hostPlacement) return;
     if (effectiveDisplayMode === 'inline') {
       hostPlacement.attachInline();
-    } else {
+    } else if (
+      !(isBilibiliPage && inlineAnchorPending && (displayModePreference ?? 'inline') === 'inline')
+    ) {
       hostPlacement.attachFloating();
     }
-  }, [effectiveDisplayMode, videoIdentityKey, inlineAnchorAvailable, hostPlacement]);
+  }, [
+    effectiveDisplayMode,
+    videoIdentityKey,
+    inlineAnchorAvailable,
+    inlineAnchorPending,
+    isBilibiliPage,
+    displayModePreference,
+    hostPlacement,
+  ]);
 
   const handlePopOutFloating = useCallback(() => {
     setShowModelMenu(false);

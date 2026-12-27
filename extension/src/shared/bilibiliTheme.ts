@@ -523,12 +523,13 @@ html[data-videosider-bili-theme="on"] bili-comments {
   contain: none !important;
 }
 
-/* While #commentapp awaits lazy hydration, never paint an empty white pill or hide it from IntersectionObserver */
+/* While #commentapp awaits lazy hydration, never paint an empty white pill or collapse it to 0px for IntersectionObserver */
 html[data-videosider-bili-theme="on"] #commentapp:empty {
   background: transparent !important;
   border: none !important;
   box-shadow: none !important;
   padding: 0 !important;
+  min-height: 1px;
 }
 
 /* Keep nested inner wrappers transparent so cards never double-stack borders or shadows */
@@ -545,7 +546,7 @@ html[data-videosider-bili-theme="on"] #commentapp .bili-comment-container {
   box-shadow: none !important;
 }
 
-/* Homepage Feed & Search Repeating Video Cards — Zero-Blur Milky Liquid Glass + CSS Containment */
+/* Homepage Feed & Search Repeating Video Cards — Zero-Blur Milky Liquid Glass + Style Containment */
 html[data-videosider-bili-theme="on"] .bili-video-card__wrap,
 html[data-videosider-bili-theme="on"] .bili-live-card__wrap {
   background: var(--vs-bili-glass-bg) !important;
@@ -556,7 +557,7 @@ html[data-videosider-bili-theme="on"] .bili-live-card__wrap {
     var(--vs-bili-shadow) !important;
   border-radius: 16px !important;
   overflow: hidden;
-  contain: layout style;
+  contain: style;
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
@@ -573,7 +574,7 @@ html[data-videosider-bili-theme="on"] .bili-video-card__info {
   padding: 10px 12px 12px !important;
 }
 
-/* Individual Right-Sidebar Recommendation Cards — Translucent Liquid Glass over Open Wallpaper */
+/* Individual Right-Sidebar Recommendation Cards — Translucent Liquid Glass over Open Wallpaper (zero layout containment so lazy-load observers & popovers stay untouched) */
 html[data-videosider-bili-theme="on"] .video-page-card-small,
 html[data-videosider-bili-theme="on"] .video-page-operator-card-small,
 html[data-videosider-bili-theme="on"] .video-page-game-card-small,
@@ -586,7 +587,6 @@ html[data-videosider-bili-theme="on"] .rec-footer {
   border-radius: 12px !important;
   padding: 7px 8px !important;
   margin-bottom: 8px !important;
-  contain: layout style;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 

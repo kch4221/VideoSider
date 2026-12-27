@@ -113,7 +113,23 @@ export type BackgroundRequest =
       model?: string;
       voice?: string;
       speed?: number;
+    }
+  | {
+      type: 'CHECK_BILIBILI_HYDRATION';
     };
+
+export interface BilibiliHydrationCheckResponse {
+  ok: boolean;
+  /**
+   * - `true`: Vue app + root vnode + right-sidebar Vue bindings verified in MAIN world
+   * - `false`: Vue watch page `#app` detected, but Vue has NOT finished hydrating yet
+   * - `null`: Non-Vue layout (e.g. Next.js Bangumi) or probe unavailable
+   */
+  hydrated: boolean | null;
+  hasVueApp?: boolean;
+  hasRootVnode?: boolean;
+  sidebarBound?: boolean;
+}
 
 export type ContentScriptCommand =
   | { type: 'TOGGLE_FLOATING_CARD' }

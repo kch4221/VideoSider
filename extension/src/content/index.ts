@@ -14,7 +14,10 @@ import {
   type ResolvedBilibiliAnchor,
 } from '../shared/bilibiliAnchor';
 import { isSupportedVideoUrl } from '../shared/floatingCard';
-import type { ContentScriptCommand } from '../shared/messages';
+import type {
+  BilibiliHydrationCheckResponse,
+  ContentScriptCommand,
+} from '../shared/messages';
 import { parseVideoUrl } from '../shared/transcript';
 import type { Platform } from '../shared/types';
 
@@ -44,10 +47,12 @@ if (!win[GLOBAL_FLAG]) {
   let desiredPlacement: CardDisplayMode = 'floating';
   let hasExplicitPlacement = false;
   let latestBilibiliAnchor: ResolvedBilibiliAnchor | null = null;
+  let latestVueHydrated: boolean | null = null;
   let inlineAnchorAvailable = false;
   let inlineAnchorPending = false;
   let anchorWatcher: BoundedAnchorWatcherHandle | null = null;
   let navigationCleanup: (() => void) | null = null;
+  let preNavRecoverTimerId: number | null = null;
 
   function isExtensionContextAlive(): boolean {
     try {
@@ -105,6 +110,50 @@ if (!win[GLOBAL_FLAG]) {
     return true;
   }
 
+  function probeBilibiliMainWorldHydration(): Promise<boolean | null> {
+    if (contextInvalidated || !isExtensionContextAlive()) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          { type: 'CHECK_BILIBILI_HYDRATION' },
+          (resp?: BilibiliHydrationCheckResponse) => {
+            if (chrome.runtime.lastError || !resp || typeof resp !== 'object') {
+              resolve(null);
+              return;
+            }
+            resolve(typeof resp.hydrated === 'boolean' ? resp.hydrated : null);
+          }
+        );
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  function isDifferentVideoHref(nextHref: string): boolean {
+    if (!currentVideoKey) return false;
+    const supported = isSupportedVideoUrl(nextHref);
+    const parsed = supported ? parseVideoUrl(nextHref) : null;
+    const nextKey = parsed ? `${parsed.platform}:${parsed.videoId}` : null;
+    return nextKey !== currentVideoKey;
+  }
+
+  /**
+   * Synchronously rescues `hostEl` back to `document.documentElement` BEFORE Bilibili's
+   * Vue Router begins patching `.right-container-inner` for a new video route.
+   */
+  function detachFromSidebarBeforePatch(): void {
+    if (currentPlatform !== 'bilibili') return;
+    stopAnchorWatcher();
+    latestBilibiliAnchor = null;
+    latestVueHydrated = null;
+    inlineAnchorAvailable = false;
+    inlineAnchorPending = true;
+    placeHostFloating();
+  }
+
   const hostPlacement: HostPlacementController = {
     attachInline: () => {
       desiredPlacement = 'inline';
@@ -113,16 +162,22 @@ if (!win[GLOBAL_FLAG]) {
         placeHostFloating();
         return false;
       }
-      // Never inject into Bilibili's right sidebar before Vue hydration settles!
-      const canResolveFresh =
+      // Strictly respect the hydration watcher: NEVER inject while `inlineAnchorPending` is true
+      // and no watcher-verified anchor exists!
+      let target: ResolvedBilibiliAnchor | null = isAnchorConnected(latestBilibiliAnchor)
+        ? latestBilibiliAnchor
+        : null;
+      if (
+        !target &&
+        !inlineAnchorPending &&
         document.readyState === 'complete' &&
-        (isBilibiliSidebarHydrated(document) || !inlineAnchorPending);
-      const fresh = canResolveFresh ? resolveBilibiliSidebarAnchor(document, hostEl) : null;
-      const target = isAnchorConnected(fresh)
-        ? fresh
-        : isAnchorConnected(latestBilibiliAnchor)
-          ? latestBilibiliAnchor
-          : null;
+        isBilibiliSidebarHydrated(document, { vueHydrated: latestVueHydrated })
+      ) {
+        const fresh = resolveBilibiliSidebarAnchor(document, hostEl);
+        if (isAnchorConnected(fresh)) {
+          target = fresh;
+        }
+      }
       if (target && placeHostAtAnchor(target)) {
         latestBilibiliAnchor = target;
         if (!inlineAnchorAvailable) {
@@ -156,7 +211,11 @@ if (!win[GLOBAL_FLAG]) {
     hasInlineAnchor: () => {
       if (currentPlatform !== 'bilibili') return false;
       if (isAnchorConnected(latestBilibiliAnchor)) return true;
-      if (document.readyState === 'complete' && isBilibiliSidebarHydrated(document)) {
+      if (
+        !inlineAnchorPending &&
+        document.readyState === 'complete' &&
+        isBilibiliSidebarHydrated(document, { vueHydrated: latestVueHydrated })
+      ) {
         const fresh = resolveBilibiliSidebarAnchor(document, hostEl);
         if (fresh) {
           latestBilibiliAnchor = fresh;
@@ -214,9 +273,14 @@ if (!win[GLOBAL_FLAG]) {
     }
   }
 
-  function startBilibiliAnchorDiscovery(): void {
+  function startBilibiliAnchorDiscovery(isSpaNavigation = false): void {
     stopAnchorWatcher();
     latestBilibiliAnchor = null;
+    latestVueHydrated = null;
+    if (preNavRecoverTimerId !== null) {
+      window.clearTimeout(preNavRecoverTimerId);
+      preNavRecoverTimerId = null;
+    }
 
     if (currentPlatform !== 'bilibili') {
       inlineAnchorAvailable = false;
@@ -233,9 +297,14 @@ if (!win[GLOBAL_FLAG]) {
     anchorWatcher = createBoundedBilibiliAnchorWatcher({
       doc: document,
       hostEl,
-      timeoutMs: 9000,
-      settleDelayMs: 350,
-      fallbackHydrationWaitMs: 1800,
+      timeoutMs: 15000,
+      settleDelayMs: 400,
+      minWaitMs: isSpaNavigation ? 650 : 0,
+      fallbackHydrationWaitMs: 2600,
+      probeVueHydration: probeBilibiliMainWorldHydration,
+      onVueHydrationState: (hydrated) => {
+        latestVueHydrated = hydrated;
+      },
       onAnchor: (anchor) => {
         if (contextInvalidated || currentPlatform !== 'bilibili') return;
         latestBilibiliAnchor = anchor;
@@ -309,6 +378,10 @@ if (!win[GLOBAL_FLAG]) {
       window.clearInterval(fallbackTimerId);
       fallbackTimerId = null;
     }
+    if (preNavRecoverTimerId !== null) {
+      window.clearTimeout(preNavRecoverTimerId);
+      preNavRecoverTimerId = null;
+    }
     navigationCleanup?.();
     navigationCleanup = null;
     window.removeEventListener('yt-navigate-finish', handleNavigationEvent);
@@ -349,6 +422,11 @@ if (!win[GLOBAL_FLAG]) {
       return;
     }
 
+    const prevVideoKey = currentVideoKey;
+    const prevPlatform = currentPlatform;
+    const isSpaBilibiliTransition =
+      prevVideoKey !== null && prevPlatform === 'bilibili' && parsed.platform === 'bilibili';
+
     currentVideoKey = nextVideoKey;
     currentPlatform = parsed.platform;
     currentUrl = href;
@@ -359,11 +437,14 @@ if (!win[GLOBAL_FLAG]) {
     }
 
     ensureMountedRoot();
-    startBilibiliAnchorDiscovery();
+    startBilibiliAnchorDiscovery(isSpaBilibiliTransition);
     renderOverlay();
   }
 
   function handleNavigationEvent(): void {
+    if (isDifferentVideoHref(window.location.href)) {
+      detachFromSidebarBeforePatch();
+    }
     window.setTimeout(() => syncRoute(true), 120);
   }
 
@@ -371,6 +452,9 @@ if (!win[GLOBAL_FLAG]) {
     if (!rawMessage || typeof rawMessage !== 'object') return false;
 
     if (rawMessage.type === 'URL_CHANGED') {
+      if (isDifferentVideoHref(rawMessage.url || window.location.href)) {
+        detachFromSidebarBeforePatch();
+      }
       window.setTimeout(() => syncRoute(true), 80);
       return false;
     }
@@ -398,15 +482,39 @@ if (!win[GLOBAL_FLAG]) {
   window.addEventListener('popstate', handleNavigationEvent);
   window.addEventListener('hashchange', handleNavigationEvent);
 
-  // Use Chrome's Navigation API when available for zero-poll SPA detection
+  // Use Chrome's Navigation API when available for zero-poll SPA detection AND pre-patch detach
   const navApi = (
     window as unknown as {
       navigation?: EventTarget;
     }
   ).navigation;
   if (navApi && typeof navApi.addEventListener === 'function') {
+    const handlePreNavigate = (event: Event) => {
+      const destUrl = (event as { destination?: { url?: string } }).destination?.url;
+      if (destUrl && isDifferentVideoHref(destUrl)) {
+        detachFromSidebarBeforePatch();
+        // If the page cancels/aborts the navigation and stays on the same video, re-attach cleanly
+        if (preNavRecoverTimerId !== null) {
+          window.clearTimeout(preNavRecoverTimerId);
+        }
+        preNavRecoverTimerId = window.setTimeout(() => {
+          preNavRecoverTimerId = null;
+          if (
+            !contextInvalidated &&
+            currentPlatform === 'bilibili' &&
+            !isDifferentVideoHref(window.location.href) &&
+            anchorWatcher === null &&
+            inlineAnchorPending
+          ) {
+            startBilibiliAnchorDiscovery(false);
+          }
+        }, 350);
+      }
+    };
+    navApi.addEventListener('navigate', handlePreNavigate);
     navApi.addEventListener('navigatesuccess', handleNavigationEvent);
     navigationCleanup = () => {
+      navApi.removeEventListener('navigate', handlePreNavigate);
       navApi.removeEventListener('navigatesuccess', handleNavigationEvent);
     };
   }

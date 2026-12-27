@@ -463,6 +463,119 @@ async function getBilibiliWbiKeys(): Promise<WbiKeyCache> {
 // Per-Tab Video Metadata Resolution
 // ---------------------------------------------------------------------------
 
+interface MainWorldHydrationResult {
+  hydrated: boolean | null;
+  hasVueApp: boolean;
+  hasRootVnode: boolean;
+  sidebarBound: boolean;
+}
+
+async function readBilibiliHydrationFromTab(
+  tabId: number
+): Promise<MainWorldHydrationResult | null> {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'MAIN',
+      func: () => {
+        const hasVueElementBinding = (el: Element | null): boolean => {
+          if (!el) return false;
+          const rec = el as unknown as Record<string, unknown>;
+          if (
+            rec.__vue_app__ ||
+            rec._vnode ||
+            rec.__vnode ||
+            rec.__vueParentComponent ||
+            rec.__vue__ ||
+            rec._vei
+          ) {
+            return true;
+          }
+          // Vue 3.4+ stores event invokers under Symbol('_vei') in production builds
+          if (typeof Object.getOwnPropertySymbols === 'function') {
+            const syms = Object.getOwnPropertySymbols(el);
+            for (const sym of syms) {
+              const desc = sym.description ?? '';
+              if (desc === '_vei' || desc.includes('vue')) {
+                return true;
+              }
+            }
+          }
+          return false;
+        };
+
+        // Bangumi (/bangumi/play/...) runs on Next.js (#__next) rather than Vue 3 #app
+        const isNextJsLayout = Boolean(document.querySelector('#__next'));
+        const appCandidates = [
+          document.querySelector('#app'),
+          document.querySelector('#mirror-vdcon'),
+          document.querySelector('#i_cecream'),
+        ].filter((el): el is Element => Boolean(el));
+
+        const hasVueRootCandidate = appCandidates.length > 0 && !isNextJsLayout;
+        let hasVueApp = false;
+        let hasRootVnode = false;
+        for (const rootEl of appCandidates) {
+          const rec = rootEl as unknown as Record<string, unknown>;
+          if (rec.__vue_app__ || rec.__vue__) {
+            hasVueApp = true;
+          }
+          if (rec._vnode || rec.__vue__) {
+            hasRootVnode = true;
+          }
+        }
+
+        const sidebar =
+          document.querySelector('.right-container-inner') ||
+          document.querySelector('.right-container') ||
+          document.querySelector('.plp-r');
+        const danmaku = document.querySelector('#danmukuBox');
+        const recoList =
+          document.querySelector('#reco_list') || document.querySelector('.recommend-list-v1');
+
+        let sidebarBound =
+          hasVueElementBinding(sidebar) ||
+          hasVueElementBinding(danmaku) ||
+          hasVueElementBinding(recoList);
+
+        if (!sidebarBound && sidebar) {
+          const nodes = sidebar.querySelectorAll(
+            'button, a, .bui-collapse-header, .video-page-card-small, .up-panel-container, .up-info-container, .follow-btn'
+          );
+          const limit = Math.min(nodes.length, 40);
+          for (let i = 0; i < limit; i++) {
+            if (hasVueElementBinding(nodes[i])) {
+              sidebarBound = true;
+              break;
+            }
+          }
+        }
+
+        if (!hasVueRootCandidate) {
+          return {
+            hydrated: null,
+            hasVueApp,
+            hasRootVnode,
+            sidebarBound,
+          };
+        }
+
+        const hydrated = hasVueApp && hasRootVnode && (sidebar ? sidebarBound : true);
+        return {
+          hydrated,
+          hasVueApp,
+          hasRootVnode,
+          sidebarBound,
+        };
+      },
+    });
+    const res = results?.[0]?.result;
+    return res && typeof res === 'object' ? (res as MainWorldHydrationResult) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readBilibiliInitialStateFromTab(tabId: number): Promise<unknown | null> {
   try {
     const results = await chrome.scripting.executeScript({
@@ -1196,6 +1309,29 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
         });
       }
     })();
+    return true;
+  }
+
+  if (rawMessage.type === 'CHECK_BILIBILI_HYDRATION') {
+    if (senderTabId === undefined) {
+      sendResponse({ ok: false, hydrated: null });
+      return false;
+    }
+    readBilibiliHydrationFromTab(senderTabId)
+      .then((res) => {
+        if (!res) {
+          sendResponse({ ok: true, hydrated: null });
+          return;
+        }
+        sendResponse({
+          ok: true,
+          hydrated: res.hydrated,
+          hasVueApp: res.hasVueApp,
+          hasRootVnode: res.hasRootVnode,
+          sidebarBound: res.sidebarBound,
+        });
+      })
+      .catch(() => sendResponse({ ok: true, hydrated: null }));
     return true;
   }
 

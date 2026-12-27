@@ -190,8 +190,9 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
       expect(hasBlur, `Expected ${forbidden} NOT to have backdrop-filter`).toBe(false);
     }
 
-    // Repeating feed cards use CSS containment for layout/style isolation
-    expect(css).toContain('contain: layout style;');
+    // Repeating homepage feed cards use style containment only (never layout containment)
+    expect(css).toContain('contain: style;');
+    expect(css).not.toContain('contain: layout');
   });
 
   it('emits ZERO backdrop-filter blur rules in fast (极速无模糊) mode', () => {
@@ -351,13 +352,85 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
     expect(commentBlockMatch![1]).toContain('overflow: visible !important;');
     expect(commentBlockMatch![1]).toContain('contain: none !important;');
 
-    // Empty #commentapp must NOT paint a thin white pill AND must NOT set display: none
+    // Empty #commentapp must NOT paint a thin white pill, must NOT set display: none,
+    // and keeps min-height: 1px so IntersectionObserver thresholds still trigger cleanly!
     const emptyCommentMatch = css.match(
       /html\[data-videosider-bili-theme="on"\] #commentapp:empty\s*\{([^}]+)\}/
     );
     expect(emptyCommentMatch).not.toBeNull();
     expect(emptyCommentMatch![1]).toContain('background: transparent !important;');
     expect(emptyCommentMatch![1]).toContain('padding: 0 !important;');
+    expect(emptyCommentMatch![1]).toContain('min-height: 1px;');
     expect(emptyCommentMatch![1]).not.toContain('display: none');
+  });
+
+  it('never applies IntersectionObserver-breaking overflow/contain/height rules or image-hiding rules to recommendation cards & thumbnails', () => {
+    const css = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-green.jpg'
+    );
+
+    // Recommendation card rule must NOT set contain: layout / paint / strict or overflow: hidden
+    const recCardMatch = css.match(
+      /html\[data-videosider-bili-theme="on"\] \.video-page-card-small,\s*[\s\S]*?\{([^}]+)\}/
+    );
+    expect(recCardMatch).not.toBeNull();
+    const recCardBody = recCardMatch![1];
+    expect(recCardBody).not.toMatch(/\bcontain\s*:/);
+    expect(recCardBody).not.toMatch(/\boverflow\s*:/);
+    expect(recCardBody).not.toMatch(/\bheight\s*:/);
+
+    // Zero rules across the entire stylesheet may hide or paint over lazy recommendation thumbnails
+    const thumbnailSelectors = ['.pic-box', '.b-img', '.b-img__inner', 'picture'];
+    for (const sel of thumbnailSelectors) {
+      expect(css, `Expected theme CSS not to override ${sel}`).not.toContain(sel);
+    }
+
+    // Parse every rule block and verify key watch-page layout ancestors never get overflow:hidden,
+    // height:100%, or contain:layout/paint/strict (which break IntersectionObserver lazy-loading)
+    const ruleRegex = /([^{}]+)\{([^{}]+)\}/g;
+    const lazyAncestors = [
+      'html[data-videosider-bili-theme="on"]',
+      'body',
+      '#app',
+      '#mirror-vdcon',
+      '.video-container-v1',
+      '.right-container',
+      '.right-container-inner',
+      '#reco_list',
+      '.recommend-list-v1',
+      '.rec-list',
+      '.video-page-card-small',
+      '#commentapp',
+      'bili-comments',
+    ];
+    let match: RegExpExecArray | null;
+    while ((match = ruleRegex.exec(css)) !== null) {
+      const selectorText = match[1].replace(/\/\*[\s\S]*?\*\//g, '').trim();
+      const body = match[2];
+      // Skip ::before pseudo-element fixed wallpaper layer
+      if (selectorText.includes('::before')) continue;
+
+      const targetsLazyAncestor = lazyAncestors.some((anc) =>
+        selectorText
+          .split(',')
+          .some((s) => {
+            const trimmed = s.trim();
+            return trimmed === anc || trimmed.endsWith(` ${anc}`);
+          })
+      );
+      if (!targetsLazyAncestor) continue;
+
+      expect(body, `Rule "${selectorText}" must not set overflow: hidden`).not.toMatch(
+        /\boverflow(-[xy])?\s*:\s*hidden/i
+      );
+      expect(body, `Rule "${selectorText}" must not set height: 100%`).not.toMatch(
+        /(?<!min-)height\s*:\s*100%/i
+      );
+      expect(
+        body,
+        `Rule "${selectorText}" must not set contain: layout/paint/strict`
+      ).not.toMatch(/\bcontain\s*:\s*[^;]*(layout|paint|strict)/i);
+    }
   });
 });

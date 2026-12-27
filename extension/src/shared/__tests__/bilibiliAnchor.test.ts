@@ -4,6 +4,7 @@ import {
   inspectBilibiliSidebarHydration,
   isBilibiliSidebarHydrated,
   isHostAlreadyAtAnchor,
+  isHydratedThumbnailImage,
   normalizeDisplayMode,
   resolveBilibiliSidebarAnchor,
   resolveEffectiveDisplayMode,
@@ -17,20 +18,46 @@ class MockElement implements AnchorElementLike {
   readonly id: string;
   readonly classes: Set<string>;
   readonly attrs: Record<string, string>;
+  complete?: boolean;
+  naturalWidth?: number;
+  currentSrc?: string;
+  src?: string;
   parentElement: MockElement | null = null;
   children: MockElement[] = [];
 
   constructor(
-    opts: { tagName?: string; id?: string; classes?: string[]; attrs?: Record<string, string> } = {}
+    opts: {
+      tagName?: string;
+      id?: string;
+      classes?: string[];
+      attrs?: Record<string, string>;
+      complete?: boolean;
+      naturalWidth?: number;
+      currentSrc?: string;
+      src?: string;
+    } = {}
   ) {
     this.tagName = (opts.tagName ?? 'div').toLowerCase();
     this.id = opts.id ?? '';
     this.classes = new Set(opts.classes ?? []);
     this.attrs = opts.attrs ?? {};
+    this.complete = opts.complete;
+    this.naturalWidth = opts.naturalWidth;
+    this.currentSrc = opts.currentSrc;
+    this.src = opts.src ?? opts.attrs?.src;
   }
 
   get firstChild(): AnchorNodeLike | null {
     return this.children[0] ?? null;
+  }
+
+  get childElementCount(): number {
+    return this.children.length;
+  }
+
+  getAttribute(name: string): string | null {
+    if (name === 'src' && this.src !== undefined) return this.src;
+    return this.attrs[name] ?? null;
   }
 
   get nextSibling(): AnchorNodeLike | null {
@@ -103,21 +130,31 @@ class MockElement implements AnchorElementLike {
     return this.tagName === part.toLowerCase();
   }
 
-  querySelector(selector: string): AnchorElementLike | null {
+  querySelectorAll(selector: string): AnchorElementLike[] {
     const parts = selector.trim().split(/\s+/);
-    const search = (root: MockElement, idx: number): MockElement | null => {
+    const results: MockElement[] = [];
+    const seen = new Set<MockElement>();
+    const search = (root: MockElement, idx: number): void => {
       for (const child of root.children) {
         if (child.matchesSimple(parts[idx])) {
-          if (idx === parts.length - 1) return child;
-          const nested = search(child, idx + 1);
-          if (nested) return nested;
+          if (idx === parts.length - 1) {
+            if (!seen.has(child)) {
+              seen.add(child);
+              results.push(child);
+            }
+          } else {
+            search(child, idx + 1);
+          }
         }
-        const deeper = search(child, idx);
-        if (deeper) return deeper;
+        search(child, idx);
       }
-      return null;
     };
-    return search(this, 0);
+    search(this, 0);
+    return results;
+  }
+
+  querySelector(selector: string): AnchorElementLike | null {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
 }
 
@@ -130,6 +167,7 @@ function createMockDocument(
       return getReadyState();
     },
     querySelector: (selector) => root.querySelector(selector),
+    querySelectorAll: (selector) => root.querySelectorAll(selector),
   };
 }
 
@@ -290,6 +328,236 @@ describe('Bounded Bilibili Anchor Watcher & Vue 3 Hydration Safety Guard', () =>
     vi.useRealTimers();
   });
 
+  it('isHydratedThumbnailImage strictly rejects SSR placeholders/unloaded images and accepts real decoded remote thumbnails', () => {
+    expect(isHydratedThumbnailImage(null)).toBe(false);
+    expect(isHydratedThumbnailImage(new MockElement({ tagName: 'img', src: '' }))).toBe(false);
+    expect(
+      isHydratedThumbnailImage(
+        new MockElement({
+          tagName: 'img',
+          src: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==',
+          complete: true,
+          naturalWidth: 1,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isHydratedThumbnailImage(
+        new MockElement({
+          tagName: 'img',
+          src: 'https://i0.hdslb.com/bfs/archive/thumb.jpg',
+          complete: false,
+          naturalWidth: 0,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isHydratedThumbnailImage(
+        new MockElement({
+          tagName: 'img',
+          src: 'https://i0.hdslb.com/bfs/archive/tiny-icon.png',
+          complete: true,
+          naturalWidth: 16,
+        })
+      )
+    ).toBe(false);
+    expect(
+      isHydratedThumbnailImage(
+        new MockElement({
+          tagName: 'img',
+          src: '//i0.hdslb.com/bfs/archive/real-cover.jpg',
+          complete: true,
+          naturalWidth: 320,
+        })
+      )
+    ).toBe(true);
+  });
+
+  it('REGRESSION: NEVER fooled by Bilibili raw SSR HTML (#danmukuBox + recommendation <a> links while thumbnails are grey & #commentapp is empty)', () => {
+    vi.useFakeTimers();
+
+    // Build an exact replica of Bilibili's raw SSR HTML BEFORE Vue 3 hydrates:
+    // - document.readyState is ALREADY 'complete'
+    // - #danmukuBox + .bui-collapse-header ALREADY exist in SSR HTML
+    // - .video-page-card-small + a[href*="/video/"] (titles, UP names, view counts) ALREADY exist in SSR HTML
+    // - .pic-box img is an empty/unloaded grey placeholder (no src or naturalWidth=0)
+    // - #commentapp is completely empty (<bili-comments> NOT mounted yet!)
+    // - Even if #bilibili-player <video> boots independently, Vue sidebar has NOT hydrated yet!
+    const body = new MockElement();
+    const player = body.appendChild(new MockElement({ id: 'bilibili-player' }));
+    const commentApp = body.appendChild(new MockElement({ id: 'commentapp' }));
+    const rightContainer = body.appendChild(new MockElement({ classes: ['right-container'] }));
+    const sidebar = rightContainer.appendChild(
+      new MockElement({ classes: ['right-container-inner'] })
+    );
+    sidebar.appendChild(new MockElement({ classes: ['up-panel-container'] }));
+    const danmakuBox = sidebar.appendChild(
+      new MockElement({ id: 'danmukuBox', classes: ['danmaku-box'] })
+    );
+    danmakuBox.appendChild(new MockElement({ classes: ['bui-collapse-header'] }));
+    const recList = sidebar.appendChild(
+      new MockElement({ id: 'reco_list', classes: ['recommend-list-v1'] })
+    );
+    const recCard = recList.appendChild(new MockElement({ classes: ['video-page-card-small'] }));
+    recCard.appendChild(
+      new MockElement({ tagName: 'a', attrs: { href: '/video/BV1SSRLinkOnly' } })
+    );
+    const picBox = recCard.appendChild(new MockElement({ classes: ['pic-box'] }));
+    const greyPlaceholderImg = picBox.appendChild(
+      new MockElement({ tagName: 'img', src: '', complete: false, naturalWidth: 0 })
+    );
+
+    const doc = createMockDocument(body, () => 'complete');
+
+    // Step 1: Raw SSR HTML MUST report hydrated=false despite #danmukuBox and a[href*="/video/"]!
+    const ssrStatus = inspectBilibiliSidebarHydration(doc);
+    expect(ssrStatus.hasHydratedDanmaku).toBe(true);
+    expect(ssrStatus.hasRecommendationCards).toBe(true);
+    expect(ssrStatus.hasHydratedThumbnails).toBe(false);
+    expect(ssrStatus.hasHydratedComments).toBe(false);
+    expect(ssrStatus.hydrated).toBe(false);
+
+    // Step 2: Even if <video> player boots early, SSR grey thumbnails + empty #commentapp STILL report hydrated=false!
+    player.appendChild(new MockElement({ tagName: 'video' }));
+    expect(inspectBilibiliSidebarHydration(doc).hydrated).toBe(false);
+
+    const received: Array<string | null> = [];
+    const watcher = createBoundedBilibiliAnchorWatcher({
+      doc,
+      timeoutMs: 9000,
+      retryDelaysMs: [200, 600, 1200, 2400, 4000, 6000],
+      settleDelayMs: 300,
+      fallbackHydrationWaitMs: 1500,
+      onAnchor: (a) => received.push(a?.kind ?? 'none'),
+    });
+
+    // Step 3: Even well past fallbackHydrationWaitMs (1500ms -> 3500ms), watcher MUST NOT inject
+    // into Vue's unhydrated SSR sidebar!
+    vi.advanceTimersByTime(3500);
+    expect(received).toEqual([]);
+    expect(watcher.isActive()).toBe(true);
+
+    // Step 4: Vue 3 finishes hydrating: b-img lazy loader loads real thumbnail & <bili-comments> mounts!
+    greyPlaceholderImg.src = 'https://i0.hdslb.com/bfs/archive/hydrated-thumb.jpg';
+    greyPlaceholderImg.complete = true;
+    greyPlaceholderImg.naturalWidth = 320;
+    commentApp.appendChild(new MockElement({ tagName: 'bili-comments' }));
+
+    const hydratedStatus = inspectBilibiliSidebarHydration(doc);
+    expect(hydratedStatus.hasHydratedThumbnails).toBe(true);
+    expect(hydratedStatus.hasHydratedComments).toBe(true);
+    expect(hydratedStatus.hydrated).toBe(true);
+
+    // Next retry (at t=4000ms) + settleDelayMs (300ms) -> cleanly emits danmaku and stops!
+    vi.advanceTimersByTime(1000);
+    expect(received).toEqual(['danmaku']);
+    expect(watcher.isActive()).toBe(false);
+  });
+
+  it('stays safely in floating mode (emits null) if SSR recommendation thumbnails NEVER hydrate before timeoutMs', () => {
+    vi.useFakeTimers();
+
+    const body = new MockElement();
+    const sidebar = body.appendChild(new MockElement({ classes: ['right-container-inner'] }));
+    sidebar.appendChild(new MockElement({ id: 'danmukuBox', classes: ['danmaku-box'] }));
+    const recCard = sidebar.appendChild(new MockElement({ classes: ['video-page-card-small'] }));
+    recCard.appendChild(
+      new MockElement({ tagName: 'a', attrs: { href: '/video/BV1StuckSSR' } })
+    );
+    const picBox = recCard.appendChild(new MockElement({ classes: ['pic-box'] }));
+    picBox.appendChild(
+      new MockElement({ tagName: 'img', src: '', complete: false, naturalWidth: 0 })
+    );
+
+    const received: Array<string | null> = [];
+    const settled: boolean[] = [];
+    const watcher = createBoundedBilibiliAnchorWatcher({
+      doc: createMockDocument(body, () => 'complete'),
+      timeoutMs: 4000,
+      retryDelaysMs: [300, 900, 2000],
+      fallbackHydrationWaitMs: 1000,
+      onAnchor: (a) => received.push(a?.kind ?? 'none'),
+      onSettled: (found) => settled.push(found),
+    });
+
+    vi.advanceTimersByTime(4200);
+    // Must NEVER force-inject into unhydrated SSR sidebar; falls back safely to floating ('none')
+    expect(received).toEqual(['none']);
+    expect(settled).toEqual([false]);
+    expect(watcher.isActive()).toBe(false);
+  });
+
+  it('respects MAIN-world Vue hydration probe: blocks while false, unlocks once true (even if thumbnails are ad-blocked)', async () => {
+    vi.useFakeTimers();
+
+    const body = new MockElement();
+    const player = body.appendChild(new MockElement({ id: 'bilibili-player' }));
+    player.appendChild(new MockElement({ tagName: 'video' }));
+    const sidebar = body.appendChild(new MockElement({ classes: ['right-container-inner'] }));
+    sidebar.appendChild(new MockElement({ id: 'danmukuBox', classes: ['danmaku-box'] }));
+    const recCard = sidebar.appendChild(new MockElement({ classes: ['video-page-card-small'] }));
+    recCard.appendChild(new MockElement({ tagName: 'a', attrs: { href: '/video/BV1Probe' } }));
+    const picBox = recCard.appendChild(new MockElement({ classes: ['pic-box'] }));
+    // Even if an image appeared early OR was blocked by an adblocker:
+    picBox.appendChild(
+      new MockElement({ tagName: 'img', src: '', complete: false, naturalWidth: 0 })
+    );
+
+    let vueReady = false;
+    const probeVueHydration = vi.fn(async () => vueReady);
+    const received: Array<string | null> = [];
+
+    const watcher = createBoundedBilibiliAnchorWatcher({
+      doc: createMockDocument(body, () => 'complete'),
+      timeoutMs: 8000,
+      retryDelaysMs: [300, 900, 1800],
+      settleDelayMs: 250,
+      fallbackHydrationWaitMs: 1000,
+      probeVueHydration,
+      onAnchor: (a) => received.push(a?.kind ?? 'none'),
+    });
+
+    // Probe returns false -> strictly blocked even past fallbackHydrationWaitMs!
+    await vi.advanceTimersByTimeAsync(1400);
+    expect(probeVueHydration).toHaveBeenCalled();
+    expect(received).toEqual([]);
+
+    // Vue 3 finishes hydrating (#app.__vue_app__ + _vnode + sidebar _vei) -> unlocks cleanly!
+    vueReady = true;
+    await vi.advanceTimersByTimeAsync(800);
+    expect(received).toEqual(['danmaku']);
+    expect(watcher.isActive()).toBe(false);
+  });
+
+  it('enforces SPA navigation minWaitMs before re-inserting into `.right-container-inner`', () => {
+    vi.useFakeTimers();
+
+    const body = new MockElement();
+    const player = body.appendChild(new MockElement({ id: 'bilibili-player' }));
+    player.appendChild(new MockElement({ tagName: 'video' }));
+    const commentApp = body.appendChild(new MockElement({ id: 'commentapp' }));
+    commentApp.appendChild(new MockElement({ tagName: 'bili-comments' }));
+    const sidebar = body.appendChild(new MockElement({ classes: ['right-container-inner'] }));
+    sidebar.appendChild(new MockElement({ id: 'danmukuBox', classes: ['danmaku-box'] }));
+
+    const received: Array<string | null> = [];
+    const watcher = createBoundedBilibiliAnchorWatcher({
+      doc: createMockDocument(body, () => 'complete'),
+      timeoutMs: 6000,
+      settleDelayMs: 200,
+      minWaitMs: 650,
+      onAnchor: (a) => received.push(a?.kind ?? 'none'),
+    });
+
+    // Even though previous route's CSR DOM is still visible, must wait past minWaitMs (650ms) + settleDelayMs (200ms)
+    vi.advanceTimersByTime(600);
+    expect(received).toEqual([]);
+
+    vi.advanceTimersByTime(350);
+    expect(received).toEqual(['danmaku']);
+    expect(watcher.isActive()).toBe(false);
+  });
+
   it('NEVER injects while document.readyState is interactive or right-sidebar skeletons are still hydrating', () => {
     vi.useFakeTimers();
 
@@ -327,23 +595,32 @@ describe('Bounded Bilibili Anchor Watcher & Vue 3 Hydration Safety Guard', () =>
     vi.advanceTimersByTime(1000);
     expect(received).toEqual([]);
 
-    // Page finishes load, but grey skeletons are STILL showing without real recommendation links
+    // Page finishes load, but grey skeletons are STILL showing without decoded recommendation thumbnails
     readyState = 'complete';
     loadListeners.forEach((fn) => fn());
     vi.advanceTimersByTime(2000);
     expect(received).toEqual([]);
 
-    // Vue finishes hydrating: removes skeleton, mounts danmaku controls + real recommendation link!
+    // Vue finishes hydrating: removes skeleton, mounts danmaku controls + decoded recommendation thumbnail!
     sidebar.removeChild(skeleton);
     danmakuBox.appendChild(new MockElement({ classes: ['bui-collapse-header'] }));
     const recCard = sidebar.appendChild(new MockElement({ classes: ['video-page-card-small'] }));
     recCard.appendChild(
       new MockElement({ tagName: 'a', attrs: { href: '/video/BV1Hydrated123' } })
     );
+    const picBox = recCard.appendChild(new MockElement({ classes: ['pic-box'] }));
+    picBox.appendChild(
+      new MockElement({
+        tagName: 'img',
+        src: 'https://i0.hdslb.com/bfs/archive/hydrated.jpg',
+        complete: true,
+        naturalWidth: 320,
+      })
+    );
 
     const status = inspectBilibiliSidebarHydration(createMockDocument(body, () => readyState));
     expect(status.hydrated).toBe(true);
-    expect(status.hasHydratedRecommendations).toBe(true);
+    expect(status.hasHydratedThumbnails).toBe(true);
 
     // Advance past retry + settleDelayMs -> cleanly emits anchor and disconnects!
     vi.advanceTimersByTime(2200);
@@ -351,8 +628,10 @@ describe('Bounded Bilibili Anchor Watcher & Vue 3 Hydration Safety Guard', () =>
     expect(watcher.isActive()).toBe(false);
   });
 
-  it('disconnects immediately without spawning any observer when hydrated #danmukuBox already exists and settleDelayMs is 0', () => {
+  it('disconnects immediately without spawning any observer when CSR-hydrated #danmukuBox already exists and settleDelayMs is 0', () => {
     const body = new MockElement();
+    const player = body.appendChild(new MockElement({ id: 'bilibili-player' }));
+    player.appendChild(new MockElement({ tagName: 'video' }));
     const sidebar = body.appendChild(new MockElement({ classes: ['right-container-inner'] }));
     const dm = sidebar.appendChild(new MockElement({ id: 'danmukuBox' }));
     dm.appendChild(new MockElement({ classes: ['bui-collapse-header'] }));
@@ -386,6 +665,8 @@ describe('Bounded Bilibili Anchor Watcher & Vue 3 Hydration Safety Guard', () =>
     vi.useFakeTimers();
 
     const body = new MockElement();
+    const player = body.appendChild(new MockElement({ id: 'bilibili-player' }));
+    player.appendChild(new MockElement({ tagName: 'video' }));
     const sidebar = body.appendChild(new MockElement({ classes: ['right-container-inner'] }));
     sidebar.appendChild(new MockElement({ classes: ['up-panel-container'] }));
 
