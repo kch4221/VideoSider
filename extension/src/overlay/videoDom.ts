@@ -182,25 +182,58 @@ export interface VideoPlaybackSubscriptionCallbacks {
   onSeeked?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
 }
 
+export interface VideoPlaybackSubscriptionOptions {
+  /** Minimum interval (ms) between periodic timeupdate emissions (default 1000ms = 1 Hz) */
+  throttleMs?: number;
+  /** Interval (ms) to check for SPA `<video>` element swaps (default 1500ms) */
+  rebindIntervalMs?: number;
+  /** Optional video resolver override for unit tests */
+  resolveVideo?: () => HTMLVideoElement | null;
+}
+
+export function hasPlaybackStateChanged(
+  prev: VideoPlaybackState | null,
+  next: VideoPlaybackState
+): boolean {
+  if (!prev) return true;
+  return (
+    prev.hasVideo !== next.hasVideo ||
+    Math.floor(prev.currentTime) !== Math.floor(next.currentTime) ||
+    Math.floor(prev.duration) !== Math.floor(next.duration) ||
+    prev.paused !== next.paused ||
+    prev.readyState !== next.readyState
+  );
+}
+
 /**
  * Subscribe to live playback state on YouTube/Bilibili, cleanly surviving SPA `<video>` swaps
- * while throttling `timeupdate` notifications to avoid unnecessary React re-renders.
+ * while deduplicating `timeupdate` notifications to whole-second (<= 1 Hz) updates so React
+ * never re-renders 4–6x/sec during normal playback.
  */
 export function subscribeToVideoPlayback(
   callbacks: VideoPlaybackSubscriptionCallbacks,
-  options?: { throttleMs?: number }
+  options?: VideoPlaybackSubscriptionOptions
 ): () => void {
-  const throttleMs = options?.throttleMs ?? 500;
+  const throttleMs = options?.throttleMs ?? 1000;
+  const rebindIntervalMs = options?.rebindIntervalMs ?? 1500;
+  const resolveVideo = options?.resolveVideo ?? findActiveVideoElement;
   let disposed = false;
   let boundVideo: HTMLVideoElement | null = null;
   let lastEmitTs = 0;
+  let lastEmittedState: VideoPlaybackState | null = null;
 
   const emit = (force: boolean) => {
     if (disposed) return;
+    if (!force && typeof document !== 'undefined' && document.hidden) return;
     const now = Date.now();
     if (!force && now - lastEmitTs < throttleMs) return;
+    const nextState = readVideoPlaybackState(boundVideo);
+    if (!force && !hasPlaybackStateChanged(lastEmittedState, nextState)) {
+      return;
+    }
     lastEmitTs = now;
-    callbacks.onUpdate(readVideoPlaybackState(boundVideo));
+    lastEmittedState = nextState;
+    callbacks.onUpdate(nextState);
   };
 
   const handleTimeUpdate = () => emit(false);
@@ -209,6 +242,7 @@ export function subscribeToVideoPlayback(
     if (disposed || !boundVideo) return;
     const st = readVideoPlaybackState(boundVideo);
     lastEmitTs = Date.now();
+    lastEmittedState = st;
     callbacks.onUpdate(st);
     callbacks.onPause?.(st, boundVideo);
   };
@@ -216,6 +250,7 @@ export function subscribeToVideoPlayback(
     if (disposed || !boundVideo) return;
     const st = readVideoPlaybackState(boundVideo);
     lastEmitTs = Date.now();
+    lastEmittedState = st;
     callbacks.onUpdate(st);
     callbacks.onPlay?.(st, boundVideo);
   };
@@ -223,6 +258,7 @@ export function subscribeToVideoPlayback(
     if (disposed || !boundVideo) return;
     const st = readVideoPlaybackState(boundVideo);
     lastEmitTs = Date.now();
+    lastEmittedState = st;
     callbacks.onUpdate(st);
     callbacks.onSeeked?.(st, boundVideo);
   };
@@ -240,11 +276,9 @@ export function subscribeToVideoPlayback(
 
   const rebindIfNeeded = () => {
     if (disposed) return;
-    const active = findActiveVideoElement();
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const active = resolveVideo();
     if (active === boundVideo) {
-      if (boundVideo && !boundVideo.paused) {
-        emit(false);
-      }
       return;
     }
     detach();
@@ -261,11 +295,11 @@ export function subscribeToVideoPlayback(
   };
 
   rebindIfNeeded();
-  const pollTimer = window.setInterval(rebindIfNeeded, Math.max(400, throttleMs));
+  const pollTimer = setInterval(rebindIfNeeded, Math.max(800, rebindIntervalMs));
 
   return () => {
     disposed = true;
-    window.clearInterval(pollTimer);
+    clearInterval(pollTimer);
     detach();
   };
 }

@@ -79,7 +79,8 @@ export type BackgroundRequest =
 
 export type ContentScriptCommand =
   | { type: 'TOGGLE_FLOATING_CARD' }
-  | { type: 'OPEN_FLOATING_CARD' };
+  | { type: 'OPEN_FLOATING_CARD' }
+  | { type: 'URL_CHANGED'; url: string };
 
 export interface SubtitleFetchResponse {
   ok: boolean;

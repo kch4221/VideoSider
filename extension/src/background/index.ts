@@ -68,6 +68,22 @@ chrome.action.onClicked.addListener((tab) => {
   })();
 });
 
+// Event-driven SPA URL change notification (replaces aggressive content-script polling)
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (!changeInfo.url) return;
+  const url = changeInfo.url;
+  if (
+    !url.includes('bilibili.com') &&
+    !url.includes('youtube.com') &&
+    !url.includes('youtu.be')
+  ) {
+    return;
+  }
+  chrome.tabs.sendMessage(tabId, { type: 'URL_CHANGED', url }).catch(() => {
+    // Content script may not be mounted on non-video pages; ignore cleanly
+  });
+});
+
 // ---------------------------------------------------------------------------
 // MV3 Service Worker Keepalive (ONLY active while LLM/STT jobs are running)
 // ---------------------------------------------------------------------------

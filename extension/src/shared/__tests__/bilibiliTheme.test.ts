@@ -9,6 +9,28 @@ import {
   normalizeBilibiliThemeSettings,
 } from '../bilibiliTheme';
 
+/**
+ * Extracts every CSS rule block that contains a positive `backdrop-filter: blur(...)`
+ * declaration (ignoring `backdrop-filter: none` video-protection rules).
+ */
+function extractBlurredRuleBlocks(css: string): Array<{ selectors: string[]; body: string }> {
+  const blocks: Array<{ selectors: string[]; body: string }> = [];
+  const ruleRegex = /([^{}]+)\{([^{}]+)\}/g;
+  let match: RegExpExecArray | null;
+  while ((match = ruleRegex.exec(css)) !== null) {
+    const rawSelector = match[1].replace(/\/\*[\s\S]*?\*\//g, '').trim();
+    const body = match[2];
+    if (/backdrop-filter\s*:\s*blur\(/i.test(body)) {
+      const selectors = rawSelector
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      blocks.push({ selectors, body });
+    }
+  }
+  return blocks;
+}
+
 describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
   it('defaults to enabled green-cartoon preset with standard glass strength', () => {
     expect(DEFAULT_BILIBILI_THEME).toEqual({
@@ -20,7 +42,7 @@ describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
     expect(normalizeBilibiliThemeSettings(null)).toEqual(DEFAULT_BILIBILI_THEME);
   });
 
-  it('normalizes partial or invalid stored values safely', () => {
+  it('normalizes partial or invalid stored values safely including fast zero-blur mode', () => {
     expect(
       normalizeBilibiliThemeSettings({
         enabled: false,
@@ -31,6 +53,18 @@ describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
       enabled: false,
       preset: 'cream-cartoon',
       glassStrength: 'frosted',
+    });
+
+    expect(
+      normalizeBilibiliThemeSettings({
+        enabled: true,
+        preset: 'green-cartoon',
+        glassStrength: 'fast',
+      })
+    ).toEqual({
+      enabled: true,
+      preset: 'green-cartoon',
+      glassStrength: 'fast',
     });
 
     expect(
@@ -60,10 +94,15 @@ describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
     expect(getBilibiliPresetMeta('cream-solid').wallpaperPath).toBeNull();
   });
 
-  it('scales blur and glass card opacity monotonically across airy -> standard -> frosted', () => {
-    const [airy, standard, frosted] = GLASS_STRENGTH_OPTIONS;
+  it('scales blur cleanly across fast (0px) -> airy (8px) -> standard (10px) -> frosted (14px)', () => {
+    const [fast, airy, standard, frosted] = GLASS_STRENGTH_OPTIONS;
+    expect(fast.id).toBe('fast');
+    expect(fast.blurPx).toBe(0);
+    expect(airy.blurPx).toBeGreaterThan(0);
     expect(airy.blurPx).toBeLessThan(standard.blurPx);
     expect(standard.blurPx).toBeLessThan(frosted.blurPx);
+    // Performance cap: blur radius never exceeds 14px
+    expect(frosted.blurPx).toBeLessThanOrEqual(14);
     expect(airy.cardAlpha).toBeLessThan(standard.cardAlpha);
     expect(standard.cardAlpha).toBeLessThan(frosted.cardAlpha);
   });
@@ -88,7 +127,7 @@ describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
   });
 });
 
-describe('Bilibili Theme CSS Generation & Video Player Protection Invariants', () => {
+describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', () => {
   it('returns empty CSS when theme is disabled', () => {
     const css = buildBilibiliThemeCss(
       { enabled: false, preset: 'green-cartoon', glassStrength: 'standard' },
@@ -103,7 +142,7 @@ describe('Bilibili Theme CSS Generation & Video Player Protection Invariants', (
       'chrome-extension://abc123/wallpapers/eyecare-green.jpg'
     );
     expect(cartoonCss).toContain('url("chrome-extension://abc123/wallpapers/eyecare-green.jpg")');
-    expect(cartoonCss).toContain('backdrop-filter: blur(24px) saturate(170%) !important;');
+    expect(cartoonCss).toContain('backdrop-filter: blur(10px) saturate(135%) !important;');
     expect(cartoonCss).toContain('inset 0 1px 0 var(--vs-bili-specular-top)');
 
     const solidCss = buildBilibiliThemeCss(
@@ -112,7 +151,79 @@ describe('Bilibili Theme CSS Generation & Video Player Protection Invariants', (
     );
     expect(solidCss).not.toContain('url(');
     expect(solidCss).toContain('radial-gradient(');
-    expect(solidCss).toContain('blur(30px) saturate(185%)');
+    expect(solidCss).toContain('blur(14px) saturate(145%)');
+  });
+
+  it('strictly bounds backdrop-filter to top-level chrome/popovers and NEVER blurs repeating feed/comment cards', () => {
+    const css = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-green.jpg'
+    );
+
+    const blurredBlocks = extractBlurredRuleBlocks(css);
+    // At most 2 rule blocks (sticky top nav bar + transient popovers/modals)
+    expect(blurredBlocks.length).toBeLessThanOrEqual(2);
+
+    const blurredSelectors = blurredBlocks.flatMap((b) => b.selectors);
+    expect(blurredSelectors.length).toBeLessThanOrEqual(8);
+
+    // Repeating cards, comments, recommendations, and panels near the video player MUST NOT use backdrop-filter
+    const forbiddenBlurTargets = [
+      '.bili-video-card__wrap',
+      '.bili-live-card__wrap',
+      '.bili-video-card',
+      '.recommend-list-v1',
+      '.rec-list',
+      '.video-page-card-small',
+      '#comment',
+      '#commentapp',
+      '.comment-container',
+      '.reply-box',
+      '#danmukuBox',
+      '.danmaku-box',
+      '.video-info-container',
+      '#viewbox_report',
+    ];
+    for (const forbidden of forbiddenBlurTargets) {
+      const hasBlur = blurredSelectors.some((sel) => sel.includes(forbidden));
+      expect(hasBlur, `Expected ${forbidden} NOT to have backdrop-filter`).toBe(false);
+    }
+
+    // Repeating feed cards use CSS containment for layout/style isolation
+    expect(css).toContain('contain: layout style;');
+  });
+
+  it('emits ZERO backdrop-filter blur rules in fast (极速无模糊) mode', () => {
+    const fastCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-cartoon', glassStrength: 'fast' },
+      'chrome-extension://abc/wallpapers/eyecare-green.jpg'
+    );
+
+    const blurredBlocks = extractBlurredRuleBlocks(fastCss);
+    expect(blurredBlocks).toHaveLength(0);
+    // Still renders the eye-care wallpaper and milky glass surfaces
+    expect(fastCss).toContain('url("chrome-extension://abc/wallpapers/eyecare-green.jpg")');
+    expect(fastCss).toContain('var(--vs-bili-glass-bg)');
+  });
+
+  it('uses GPU-promoted fixed wallpaper with contain:strict, zero full-viewport CSS filter, and no root :has()', () => {
+    const css = buildBilibiliThemeCss(
+      { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-cream.jpg'
+    );
+
+    const wallpaperBlockMatch = css.match(
+      /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
+    );
+    expect(wallpaperBlockMatch).not.toBeNull();
+    const wallpaperBody = wallpaperBlockMatch![1];
+    expect(wallpaperBody).toContain('position: fixed;');
+    expect(wallpaperBody).toContain('transform: translateZ(0);');
+    expect(wallpaperBody).toContain('contain: strict;');
+    expect(wallpaperBody).not.toMatch(/\bfilter\s*:/);
+
+    // Avoid root :has(:fullscreen) selector invalidation overhead on high-churn DOM
+    expect(css).not.toContain(':has(:fullscreen)');
   });
 
   it('sanitizes wallpaper URLs against CSS breakout characters', () => {
@@ -129,7 +240,6 @@ describe('Bilibili Theme CSS Generation & Video Player Protection Invariants', (
       'chrome-extension://abc/wallpapers/eyecare-green.jpg'
     );
 
-    // Every critical video playback selector must be explicitly shielded
     const protectedSelectors = [
       '#bilibili-player',
       '.bpx-player-container',
@@ -145,7 +255,6 @@ describe('Bilibili Theme CSS Generation & Video Player Protection Invariants', (
       expect(css).toContain(selector);
     }
 
-    // Shield block guarantees zero blur, zero filter, full opacity on playback elements
     const shieldStart = css.indexOf('CRITICAL VIDEO PLAYER PROTECTION');
     expect(shieldStart).toBeGreaterThan(-1);
     const shieldSection = css.slice(shieldStart);
@@ -153,6 +262,9 @@ describe('Bilibili Theme CSS Generation & Video Player Protection Invariants', (
     expect(shieldSection).toContain('backdrop-filter: none !important;');
     expect(shieldSection).toContain('-webkit-backdrop-filter: none !important;');
     expect(shieldSection).toContain('opacity: 1 !important;');
+    expect(shieldSection).toContain('isolation: isolate;');
+    // No heavy box-shadow repaint around the 60fps video player
+    expect(shieldSection).not.toContain('0 18px 44px');
 
     // Fullscreen hides fixed wallpaper pseudo-element
     expect(css).toContain(':fullscreen::before');

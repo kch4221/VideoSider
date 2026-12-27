@@ -1,4 +1,9 @@
 import {
+  DISPLAY_MODE_STORAGE_KEY,
+  normalizeDisplayMode,
+  type CardDisplayMode,
+} from './bilibiliAnchor';
+import {
   BILIBILI_THEME_STORAGE_KEY,
   DEFAULT_BILIBILI_THEME,
   normalizeBilibiliThemeSettings,
@@ -200,6 +205,23 @@ export async function loadCardOpenPreference(): Promise<boolean | null> {
 export async function saveCardOpenPreference(open: boolean): Promise<void> {
   try {
     await chrome.storage.local.set({ [CARD_OPEN_KEY]: open });
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadDisplayModePreference(): Promise<CardDisplayMode | null> {
+  try {
+    const raw = await chrome.storage.local.get(DISPLAY_MODE_STORAGE_KEY);
+    return normalizeDisplayMode(raw[DISPLAY_MODE_STORAGE_KEY]);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveDisplayModePreference(mode: CardDisplayMode): Promise<void> {
+  try {
+    await chrome.storage.local.set({ [DISPLAY_MODE_STORAGE_KEY]: mode });
   } catch {
     // ignore
   }

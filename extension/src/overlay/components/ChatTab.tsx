@@ -79,6 +79,8 @@ interface ChatTabProps {
   onClear: () => void;
   onSeek: (seconds: number) => void;
   onOpenSettings: () => void;
+  inputValue?: string;
+  onInputChange?: (next: string | ((prev: string) => string)) => void;
 }
 
 export const ChatTab: React.FC<ChatTabProps> = ({
@@ -112,8 +114,12 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   onClear,
   onSeek,
   onOpenSettings,
+  inputValue,
+  onInputChange,
 }) => {
-  const [input, setInput] = useState('');
+  const [localInput, setLocalInput] = useState('');
+  const input = inputValue !== undefined ? inputValue : localInput;
+  const setInput = onInputChange ?? setLocalInput;
   const [lightboxImage, setLightboxImage] = useState<ChatImageAttachment | null>(null);
   const [voiceState, dispatchVoice] = useReducer(voiceInputReducer, INITIAL_VOICE_INPUT_STATE);
 

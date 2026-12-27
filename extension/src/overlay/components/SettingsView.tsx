@@ -21,6 +21,7 @@ import {
   GLASS_STRENGTH_OPTIONS,
   type BilibiliThemeSettings,
 } from '../../shared/bilibiliTheme';
+import type { CardDisplayMode } from '../../shared/bilibiliAnchor';
 import type {
   AppSettings,
   CompanionHealthResponse,
@@ -32,6 +33,9 @@ import { checkCompanionHealth, clearCompanionCache, testLlmProvider } from '../a
 
 interface SettingsViewProps {
   settings: AppSettings;
+  isBilibiliPage?: boolean;
+  displayModePreference?: CardDisplayMode;
+  onChangeDisplayMode?: (mode: CardDisplayMode) => void;
   onSave: (next: AppSettings) => Promise<void>;
   onUpdateBilibiliTheme: (patch: Partial<BilibiliThemeSettings>) => Promise<void>;
   onClearExtensionCache: () => Promise<void>;
@@ -81,6 +85,9 @@ const CLOUD_STT_PRESETS = [
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
+  isBilibiliPage = false,
+  displayModePreference = 'inline',
+  onChangeDisplayMode,
   onSave,
   onUpdateBilibiliTheme,
   onClearExtensionCache,
@@ -898,12 +905,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              {/* Glass Intensity Selector */}
+              {/* Glass Intensity & Performance Selector */}
               <div className="space-y-1.5">
-                <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
-                  液态玻璃强度
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                    液态玻璃强度与性能
+                  </span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {GLASS_STRENGTH_OPTIONS.find(
+                      (o) => o.id === draft.bilibiliTheme.glassStrength
+                    )?.description ?? ''}
+                  </span>
                 </div>
-                <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-xl p-0.5">
+                <div className="vs-liquid-segmented grid grid-cols-4 gap-1 rounded-xl p-0.5">
                   {GLASS_STRENGTH_OPTIONS.map((opt) => {
                     const active = draft.bilibiliTheme.glassStrength === opt.id;
                     return (
@@ -927,6 +941,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Bilibili Display Mode Selector (Inline above Danmaku vs Floating Window) */}
+            {isBilibiliPage && onChangeDisplayMode && (
+              <div className="vs-liquid-card space-y-2 rounded-2xl p-3">
+                <div>
+                  <div className="text-[12px] font-semibold text-slate-800 dark:text-slate-100">
+                    B站页面显示方式
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    默认以折叠卡片嵌入在弹幕列表上方，也可随时一键切换悬浮窗
+                  </div>
+                </div>
+                <div className="vs-liquid-segmented grid grid-cols-2 gap-1 rounded-xl p-0.5">
+                  {(
+                    [
+                      ['inline', '嵌入弹幕列表上方'],
+                      ['floating', '右侧悬浮窗'],
+                    ] as const
+                  ).map(([modeId, label]) => {
+                    const active = displayModePreference === modeId;
+                    return (
+                      <button
+                        key={modeId}
+                        type="button"
+                        onClick={() => onChangeDisplayMode(modeId)}
+                        className={`rounded-lg py-1.5 text-[11.5px] font-medium transition ${
+                          active
+                            ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* General Card Appearance, Geometry & Cache */}
             <div className="vs-liquid-card space-y-3 rounded-2xl p-3">

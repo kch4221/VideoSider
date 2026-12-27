@@ -4,7 +4,7 @@ export type BilibiliThemePreset =
   | 'green-solid'
   | 'cream-solid';
 
-export type GlassStrength = 'airy' | 'standard' | 'frosted';
+export type GlassStrength = 'fast' | 'airy' | 'standard' | 'frosted';
 
 export interface BilibiliThemeSettings {
   enabled: boolean;
@@ -113,39 +113,58 @@ export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   },
 ];
 
+/**
+ * Tuned for silky 60fps on Bilibili:
+ * - 'fast': zero backdrop-filter (native GPU speed, crisp milky translucent glass)
+ * - 'airy': light 8px blur on top chrome/popovers only
+ * - 'standard': balanced 10px blur on top chrome/popovers only (default)
+ * - 'frosted': 14px soft frost on top chrome/popovers only
+ * Repeating feed cards, recommendation items, and comments NEVER use backdrop-filter.
+ */
 export const GLASS_STRENGTH_OPTIONS: GlassStrengthMeta[] = [
+  {
+    id: 'fast',
+    label: '极速',
+    description: '关闭背景模糊，纯透明玻璃质感，原生 60fps 极致流畅',
+    blurPx: 0,
+    saturatePct: 100,
+    cardAlpha: 0.84,
+    cardStrongAlpha: 0.92,
+    popoverAlpha: 0.96,
+    hazeAlpha: 0.28,
+  },
   {
     id: 'airy',
     label: '清透',
-    description: '更通透，壁纸层次更明显',
-    blurPx: 18,
-    saturatePct: 155,
-    cardAlpha: 0.54,
-    cardStrongAlpha: 0.72,
-    popoverAlpha: 0.88,
-    hazeAlpha: 0.24,
+    description: '轻量 8px 顶栏模糊，壁纸通透轻盈',
+    blurPx: 8,
+    saturatePct: 125,
+    cardAlpha: 0.74,
+    cardStrongAlpha: 0.84,
+    popoverAlpha: 0.92,
+    hazeAlpha: 0.22,
   },
   {
     id: 'standard',
     label: '标准',
-    description: '通透与阅读清晰度均衡',
-    blurPx: 24,
-    saturatePct: 170,
-    cardAlpha: 0.64,
-    cardStrongAlpha: 0.8,
-    popoverAlpha: 0.92,
-    hazeAlpha: 0.34,
+    description: '10px 流畅液态玻璃，性能与阅读清晰度均衡',
+    blurPx: 10,
+    saturatePct: 135,
+    cardAlpha: 0.8,
+    cardStrongAlpha: 0.88,
+    popoverAlpha: 0.94,
+    hazeAlpha: 0.3,
   },
   {
     id: 'frosted',
     label: '柔雾',
-    description: '更柔和磨砂，文字对比度最高',
-    blurPx: 30,
-    saturatePct: 185,
-    cardAlpha: 0.75,
-    cardStrongAlpha: 0.87,
-    popoverAlpha: 0.95,
-    hazeAlpha: 0.44,
+    description: '14px 柔和磨砂，文字对比度最高',
+    blurPx: 14,
+    saturatePct: 145,
+    cardAlpha: 0.85,
+    cardStrongAlpha: 0.91,
+    popoverAlpha: 0.96,
+    hazeAlpha: 0.38,
   },
 ];
 
@@ -183,7 +202,8 @@ export function getBilibiliPresetMeta(preset: BilibiliThemePreset): BilibiliThem
 
 export function getGlassStrengthMeta(strength: GlassStrength): GlassStrengthMeta {
   return (
-    GLASS_STRENGTH_OPTIONS.find((g) => g.id === strength) ?? GLASS_STRENGTH_OPTIONS[1]
+    GLASS_STRENGTH_OPTIONS.find((g) => g.id === strength) ??
+    GLASS_STRENGTH_OPTIONS.find((g) => g.id === 'standard')!
   );
 }
 
@@ -193,9 +213,9 @@ export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): Bilibil
   const isCream = presetMeta.tone === 'cream';
 
   const cardA = glassMeta.cardAlpha;
-  const cardTopA = Math.min(0.94, +(cardA + 0.1).toFixed(2));
-  const cardBottomA = Math.max(0.42, +(cardA - 0.06).toFixed(2));
-  const softA = Math.max(0.42, +(cardA - 0.1).toFixed(2));
+  const cardTopA = Math.min(0.95, +(cardA + 0.08).toFixed(2));
+  const cardBottomA = Math.max(0.66, +(cardA - 0.05).toFixed(2));
+  const softA = Math.max(0.56, +(cardA - 0.14).toFixed(2));
   const strongA = glassMeta.cardStrongAlpha;
   const popA = glassMeta.popoverAlpha;
   const hazeTopA = glassMeta.hazeAlpha;
@@ -209,18 +229,18 @@ export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): Bilibil
       solidGradient:
         'radial-gradient(110% 85% at 15% 10%, #FAF5E7 0%, #F4EDDA 48%, #ECE2C6 100%)',
       hazeGradient: `linear-gradient(180deg, rgba(248, 243, 228, ${hazeTopA}) 0%, rgba(244, 237, 217, ${hazeMidA}) 58%, rgba(239, 230, 204, ${hazeBottomA}) 100%)`,
-      glassBg: `linear-gradient(145deg, rgba(255, 253, 246, ${cardTopA}) 0%, rgba(251, 247, 234, ${cardBottomA}) 100%)`,
-      glassBgSoft: `rgba(253, 250, 240, ${softA})`,
-      glassBgStrong: `linear-gradient(180deg, rgba(255, 253, 246, ${strongA}) 0%, rgba(250, 245, 231, ${Math.max(0.68, +(strongA - 0.06).toFixed(2))}) 100%)`,
-      glassPopoverBg: `rgba(254, 251, 242, ${popA})`,
-      glassBorder: 'rgba(255, 252, 244, 0.72)',
-      glassBorderStrong: 'rgba(220, 208, 178, 0.56)',
-      specularTop: 'rgba(255, 255, 255, 0.88)',
-      specularBottom: 'rgba(180, 162, 122, 0.22)',
+      glassBg: `linear-gradient(145deg, rgba(255, 253, 247, ${cardTopA}) 0%, rgba(251, 247, 235, ${cardBottomA}) 100%)`,
+      glassBgSoft: `rgba(253, 250, 241, ${softA})`,
+      glassBgStrong: `linear-gradient(180deg, rgba(255, 253, 247, ${strongA}) 0%, rgba(250, 245, 231, ${Math.max(0.76, +(strongA - 0.05).toFixed(2))}) 100%)`,
+      glassPopoverBg: `rgba(254, 251, 243, ${popA})`,
+      glassBorder: 'rgba(255, 252, 244, 0.8)',
+      glassBorderStrong: 'rgba(216, 202, 168, 0.62)',
+      specularTop: 'rgba(255, 255, 255, 0.92)',
+      specularBottom: 'rgba(180, 162, 122, 0.2)',
       shadow:
-        '0 12px 34px -16px rgba(72, 58, 32, 0.16), 0 2px 8px -2px rgba(72, 58, 32, 0.07)',
+        '0 8px 24px -14px rgba(72, 58, 32, 0.14), 0 1px 4px rgba(72, 58, 32, 0.05)',
       shadowHover:
-        '0 16px 40px -16px rgba(72, 58, 32, 0.22), 0 4px 12px -2px rgba(72, 58, 32, 0.10)',
+        '0 12px 28px -14px rgba(72, 58, 32, 0.19), 0 2px 8px rgba(72, 58, 32, 0.08)',
       text1: '#2A261E',
       text2: '#4F4739',
       text3: '#746A58',
@@ -240,16 +260,16 @@ export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): Bilibil
     hazeGradient: `linear-gradient(180deg, rgba(235, 245, 237, ${hazeTopA}) 0%, rgba(227, 240, 230, ${hazeMidA}) 58%, rgba(219, 235, 223, ${hazeBottomA}) 100%)`,
     glassBg: `linear-gradient(145deg, rgba(255, 255, 255, ${cardTopA}) 0%, rgba(242, 250, 244, ${cardBottomA}) 100%)`,
     glassBgSoft: `rgba(246, 252, 247, ${softA})`,
-    glassBgStrong: `linear-gradient(180deg, rgba(255, 255, 255, ${strongA}) 0%, rgba(240, 249, 243, ${Math.max(0.68, +(strongA - 0.06).toFixed(2))}) 100%)`,
+    glassBgStrong: `linear-gradient(180deg, rgba(255, 255, 255, ${strongA}) 0%, rgba(240, 249, 243, ${Math.max(0.76, +(strongA - 0.05).toFixed(2))}) 100%)`,
     glassPopoverBg: `rgba(249, 253, 250, ${popA})`,
-    glassBorder: 'rgba(255, 255, 255, 0.68)',
-    glassBorderStrong: 'rgba(176, 205, 184, 0.54)',
-    specularTop: 'rgba(255, 255, 255, 0.88)',
-    specularBottom: 'rgba(104, 146, 118, 0.22)',
+    glassBorder: 'rgba(255, 255, 255, 0.78)',
+    glassBorderStrong: 'rgba(168, 198, 176, 0.58)',
+    specularTop: 'rgba(255, 255, 255, 0.92)',
+    specularBottom: 'rgba(104, 146, 118, 0.2)',
     shadow:
-      '0 12px 34px -16px rgba(26, 54, 38, 0.16), 0 2px 8px -2px rgba(26, 54, 38, 0.07)',
+      '0 8px 24px -14px rgba(26, 54, 38, 0.14), 0 1px 4px rgba(26, 54, 38, 0.05)',
     shadowHover:
-      '0 16px 40px -16px rgba(26, 54, 38, 0.22), 0 4px 12px -2px rgba(26, 54, 38, 0.10)',
+      '0 12px 28px -14px rgba(26, 54, 38, 0.19), 0 2px 8px rgba(26, 54, 38, 0.08)',
     text1: '#1E2A22',
     text2: '#3E5044',
     text3: '#617467',
@@ -262,12 +282,16 @@ export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): Bilibil
 }
 
 /**
- * Generates the scoped CSS injected onto https://*.bilibili.com/* pages.
- * - Renders fixed eye-care wallpaper/gradient behind all content with zero layout shift
- * - Applies Apple Liquid Glass (translucent frosted glass + specular rim + ambient shadow)
- *   to Bilibili cards, header, UP info, comments, recommendations, feed & search cards
- * - Strictly protects video playback elements (#bilibili-player, .bpx-player-video-wrap,
- *   <video>, danmaku overlay, controls, and fullscreen mode) from any blur, tint, or opacity loss.
+ * Generates high-performance scoped CSS injected onto https://*.bilibili.com/* pages.
+ *
+ * Performance invariants:
+ * - Fixed wallpaper uses pre-baked JPEG + GPU-promoted `contain: strict` with ZERO CSS `filter`.
+ * - Real `backdrop-filter` is strictly limited to at most 2 coarse top-level chrome rules
+ *   (sticky top nav header + transient popovers/modals), and completely omitted in `fast` mode.
+ * - Repeating feed cards, recommendation items, comments, and video info panels achieve
+ *   the Apple Liquid Glass look via translucent milky gradients + specular rim highlights
+ *   with ZERO `backdrop-filter` GPU pass overhead and `contain: layout style` isolation.
+ * - Video player, <video>, danmaku canvas, controls, and fullscreen stay 100% untouched.
  */
 export function buildBilibiliThemeCss(
   settings: BilibiliThemeSettings,
@@ -289,8 +313,14 @@ export function buildBilibiliThemeCss(
     ? `${t.hazeGradient}, url("${safeWallpaperUrl}")`
     : t.solidGradient;
 
-  const glassBlur = `blur(${t.blurPx}px) saturate(${t.saturatePct}%)`;
-  const popoverBlur = `blur(${Math.min(34, t.blurPx + 4)}px) saturate(${Math.min(200, t.saturatePct + 12)}%)`;
+  const hasBlur = t.blurPx > 0;
+  const headerBlurDecls = hasBlur
+    ? `  backdrop-filter: blur(${t.blurPx}px) saturate(${t.saturatePct}%) !important;\n  -webkit-backdrop-filter: blur(${t.blurPx}px) saturate(${t.saturatePct}%) !important;`
+    : '';
+  const popoverBlurPx = Math.min(14, t.blurPx);
+  const popoverBlurDecls = hasBlur
+    ? `  backdrop-filter: blur(${popoverBlurPx}px) saturate(${t.saturatePct}%) !important;\n  -webkit-backdrop-filter: blur(${popoverBlurPx}px) saturate(${t.saturatePct}%) !important;`
+    : '';
 
   return `
 /* VideoSider Bilibili Eye-Care + Apple Liquid Glass Theme (${settings.preset} / ${settings.glassStrength}) */
@@ -332,7 +362,7 @@ html[data-videosider-bili-theme="on"] {
   min-height: 100%;
 }
 
-/* Fixed Eye-Care Cartoon Wallpaper / Soft Gradient Layer (sits behind body, never blocks pointer events) */
+/* Fixed Eye-Care Cartoon Wallpaper / Soft Gradient Layer (GPU-promoted, zero CSS filter) */
 html[data-videosider-bili-theme="on"]::before {
   content: "";
   position: fixed;
@@ -345,13 +375,12 @@ html[data-videosider-bili-theme="on"]::before {
   background-position: center bottom;
   background-repeat: no-repeat;
   transform: translateZ(0);
-  will-change: transform;
+  contain: strict;
 }
 
-/* Hide wallpaper backdrop in fullscreen mode so native video fullscreen stays 100% black & clean */
+/* Hide wallpaper backdrop in document fullscreen so native video fullscreen stays pure black */
 html[data-videosider-bili-theme="on"]:fullscreen::before,
-html[data-videosider-bili-theme="on"]:-webkit-full-screen::before,
-html[data-videosider-bili-theme="on"]:has(:fullscreen)::before {
+html[data-videosider-bili-theme="on"]:-webkit-full-screen::before {
   display: none !important;
 }
 
@@ -383,59 +412,53 @@ html[data-videosider-bili-theme="on"] .bili-header {
   background-image: none !important;
 }
 
-/* Top Navigation Header & Channel Bar — Apple Liquid Glass */
+/* Top Sticky Navigation Bar — Single Top-Level Frosted Liquid Glass Surface */
 html[data-videosider-bili-theme="on"] .bili-header .bili-header__bar.slide-down,
 html[data-videosider-bili-theme="on"] .bili-header .bili-header__bar.fixed-header,
-html[data-videosider-bili-theme="on"] .bili-header .mini-header,
-html[data-videosider-bili-theme="on"] #biliMainHeader .bili-header__bar,
-html[data-videosider-bili-theme="on"] .bili-header .bili-header__channel,
-html[data-videosider-bili-theme="on"] .header-channel-fixed,
-html[data-videosider-bili-theme="on"] .search-header {
+html[data-videosider-bili-theme="on"] #biliMainHeader .bili-header__bar {
   background: var(--vs-bili-glass-strong) !important;
-  backdrop-filter: ${glassBlur} !important;
-  -webkit-backdrop-filter: ${glassBlur} !important;
+${headerBlurDecls}
   border-bottom: 1px solid var(--vs-bili-glass-border) !important;
   box-shadow:
     inset 0 1px 0 var(--vs-bili-specular-top),
     inset 0 -1px 0 var(--vs-bili-specular-bottom),
-    0 8px 24px -14px rgba(24, 42, 30, 0.16) !important;
+    0 6px 20px -12px rgba(24, 42, 30, 0.14) !important;
 }
 
-/* Video Page Info, Toolbar, Description, Tags, UP Card, Danmaku Box, Multi-P & Recommendations — Apple Liquid Glass */
+/* Channel Bar & Search Header — Translucent Milky Glass (Zero backdrop-filter overhead) */
+html[data-videosider-bili-theme="on"] .bili-header .bili-header__channel,
+html[data-videosider-bili-theme="on"] .header-channel-fixed,
+html[data-videosider-bili-theme="on"] .search-header {
+  background: var(--vs-bili-glass-strong) !important;
+  border-bottom: 1px solid var(--vs-bili-glass-border) !important;
+  box-shadow: inset 0 1px 0 var(--vs-bili-specular-top) !important;
+}
+
+/* Video Page Panels, UP Card, Danmaku Box, Multi-P, Recommendations & Comments — Zero-Blur Milky Liquid Glass */
 html[data-videosider-bili-theme="on"] #viewbox_report,
 html[data-videosider-bili-theme="on"] .video-info-container,
 html[data-videosider-bili-theme="on"] .video-toolbar-container,
 html[data-videosider-bili-theme="on"] .video-desc-container,
 html[data-videosider-bili-theme="on"] .video-tag-container,
 html[data-videosider-bili-theme="on"] .up-panel-container,
-html[data-videosider-bili-theme="on"] .up-info-container,
 html[data-videosider-bili-theme="on"] .members-info-container,
-html[data-videosider-bili-theme="on"] .danmaku-box,
-html[data-videosider-bili-theme="on"] .bui-collapse,
+html[data-videosider-bili-theme="on"] #danmukuBox,
 html[data-videosider-bili-theme="on"] .multi-page-v1,
 html[data-videosider-bili-theme="on"] .video-pod,
 html[data-videosider-bili-theme="on"] .base-video-sections-v1,
 html[data-videosider-bili-theme="on"] .video-sections-v1,
 html[data-videosider-bili-theme="on"] .recommend-list-v1,
-html[data-videosider-bili-theme="on"] .rec-list,
-html[data-videosider-bili-theme="on"] .next-play,
-html[data-videosider-bili-theme="on"] #comment,
 html[data-videosider-bili-theme="on"] #commentapp,
-html[data-videosider-bili-theme="on"] .comment-container,
-html[data-videosider-bili-theme="on"] .bili-comment-container,
-html[data-videosider-bili-theme="on"] .reply-box,
 html[data-videosider-bili-theme="on"] .search-conditions,
 html[data-videosider-bili-theme="on"] .search-input-wrap,
 html[data-videosider-bili-theme="on"] .nav-search-content {
   background: var(--vs-bili-glass-bg) !important;
-  backdrop-filter: ${glassBlur} !important;
-  -webkit-backdrop-filter: ${glassBlur} !important;
   border: 1px solid var(--vs-bili-glass-border) !important;
   box-shadow:
     inset 0 1px 0 var(--vs-bili-specular-top),
     inset 0 -1px 0 var(--vs-bili-specular-bottom),
     var(--vs-bili-shadow) !important;
-  border-radius: 18px !important;
+  border-radius: 16px !important;
   color: ${t.text1};
 }
 
@@ -445,23 +468,30 @@ html[data-videosider-bili-theme="on"] .video-toolbar-container,
 html[data-videosider-bili-theme="on"] .video-desc-container,
 html[data-videosider-bili-theme="on"] .video-tag-container,
 html[data-videosider-bili-theme="on"] .up-panel-container,
-html[data-videosider-bili-theme="on"] .danmaku-box,
+html[data-videosider-bili-theme="on"] #danmukuBox,
 html[data-videosider-bili-theme="on"] .multi-page-v1,
 html[data-videosider-bili-theme="on"] .video-pod,
 html[data-videosider-bili-theme="on"] .recommend-list-v1,
 html[data-videosider-bili-theme="on"] #commentapp {
-  padding: 14px 16px !important;
-  margin-bottom: 14px !important;
+  padding: 12px 14px !important;
+  margin-bottom: 12px !important;
 }
 
-/* Homepage Feed & Search Video Cards — Apple Liquid Glass */
+/* Keep nested inner wrappers transparent so cards never double-stack borders or shadows */
+html[data-videosider-bili-theme="on"] #danmukuBox .danmaku-box,
+html[data-videosider-bili-theme="on"] #danmukuBox .bui-collapse,
+html[data-videosider-bili-theme="on"] .up-panel-container .up-info-container,
+html[data-videosider-bili-theme="on"] #commentapp .comment-container,
+html[data-videosider-bili-theme="on"] #commentapp .bili-comment-container {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+/* Homepage Feed & Search Repeating Video Cards — Zero-Blur Milky Liquid Glass + CSS Containment */
 html[data-videosider-bili-theme="on"] .bili-video-card__wrap,
-html[data-videosider-bili-theme="on"] .bili-live-card__wrap,
-html[data-videosider-bili-theme="on"] .feed-card .bili-video-card,
-html[data-videosider-bili-theme="on"] .video-list-item .bili-video-card {
+html[data-videosider-bili-theme="on"] .bili-live-card__wrap {
   background: var(--vs-bili-glass-bg) !important;
-  backdrop-filter: ${glassBlur} !important;
-  -webkit-backdrop-filter: ${glassBlur} !important;
   border: 1px solid var(--vs-bili-glass-border) !important;
   box-shadow:
     inset 0 1px 0 var(--vs-bili-specular-top),
@@ -469,7 +499,8 @@ html[data-videosider-bili-theme="on"] .video-list-item .bili-video-card {
     var(--vs-bili-shadow) !important;
   border-radius: 16px !important;
   overflow: hidden;
-  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+  contain: layout style;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 html[data-videosider-bili-theme="on"] .bili-video-card__wrap:hover,
@@ -488,18 +519,12 @@ html[data-videosider-bili-theme="on"] .bili-video-card__info {
 html[data-videosider-bili-theme="on"] .video-page-card-small {
   border-radius: 12px !important;
   padding: 6px !important;
-  transition: background-color 0.18s ease;
+  contain: layout style;
+  transition: background-color 0.15s ease;
 }
 
 html[data-videosider-bili-theme="on"] .video-page-card-small:hover {
   background: var(--vs-bili-glass-soft) !important;
-}
-
-/* Inner comment / nested card wrappers stay clean so glass doesn't double-muddy */
-html[data-videosider-bili-theme="on"] #commentapp .comment-container,
-html[data-videosider-bili-theme="on"] #commentapp .bili-comment-container,
-html[data-videosider-bili-theme="on"] .bili-video-card .bili-video-card__wrap {
-  box-shadow: none !important;
 }
 
 html[data-videosider-bili-theme="on"] .bili-header__channel .channel-link,
@@ -510,23 +535,17 @@ html[data-videosider-bili-theme="on"] .tag-panel .tag-link {
   color: ${t.text2} !important;
 }
 
-/* Popovers, Dropdown Menus, Search Suggestions & Login Modals — Higher-Opacity Crisp Glass */
+/* Transient Popovers, Search Dropdown & Modals — Crisp Frosted Glass (0 active when idle) */
 html[data-videosider-bili-theme="on"] .v-popover-content,
 html[data-videosider-bili-theme="on"] .bili-popover,
-html[data-videosider-bili-theme="on"] .van-popover,
 html[data-videosider-bili-theme="on"] .search-panel,
-html[data-videosider-bili-theme="on"] .bili-header .search-panel,
-html[data-videosider-bili-theme="on"] .bili-mini-login,
-html[data-videosider-bili-theme="on"] .bili-modal,
-html[data-videosider-bili-theme="on"] .header-entry-mini-popover,
-html[data-videosider-bili-theme="on"] .nav-search-form.is-focus {
+html[data-videosider-bili-theme="on"] .bili-modal {
   background: var(--vs-bili-glass-popover) !important;
-  backdrop-filter: ${popoverBlur} !important;
-  -webkit-backdrop-filter: ${popoverBlur} !important;
+${popoverBlurDecls}
   border: 1px solid var(--vs-bili-glass-border) !important;
   box-shadow:
     inset 0 1px 0 var(--vs-bili-specular-top),
-    0 20px 48px -18px rgba(24, 42, 30, 0.28) !important;
+    0 16px 40px -16px rgba(24, 42, 30, 0.24) !important;
   border-radius: 16px !important;
   color: ${t.text1} !important;
 }
@@ -552,11 +571,12 @@ html[data-videosider-bili-theme="on"] .video-page-card-small .upname {
    CRITICAL VIDEO PLAYER PROTECTION
    Never blur, tint, wash out, or alter opacity on the video player, <video>,
    danmaku overlay, player controls, or fullscreen mode!
+   Zero box-shadow repaints around the 60fps video + danmaku canvas.
    ============================================================================ */
 html[data-videosider-bili-theme="on"] #bilibili-player:not(:fullscreen):not(:-webkit-full-screen) {
-  border-radius: 14px;
+  border-radius: 12px;
   overflow: hidden;
-  box-shadow: 0 18px 44px -18px rgba(20, 36, 26, 0.28);
+  isolation: isolate;
 }
 
 html[data-videosider-bili-theme="on"] #bilibili-player,

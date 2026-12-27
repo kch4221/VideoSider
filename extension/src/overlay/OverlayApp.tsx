@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
+  ChevronUp,
+  ExternalLink,
   FileText,
   GripHorizontal,
+  LayoutPanelTop,
   MessageSquare,
   Minus,
   Moon,
@@ -14,6 +17,12 @@ import {
   Sparkles,
   Sun,
 } from 'lucide-react';
+import {
+  DISPLAY_MODE_STORAGE_KEY,
+  normalizeDisplayMode,
+  resolveEffectiveDisplayMode,
+  type CardDisplayMode,
+} from '../shared/bilibiliAnchor';
 import {
   BILIBILI_THEME_PRESETS,
   BILIBILI_THEME_STORAGE_KEY,
@@ -40,10 +49,12 @@ import {
   clearCardGeometry,
   DEFAULT_SETTINGS,
   loadCardGeometry,
+  loadDisplayModePreference,
   loadDockLauncherTop,
   loadSettings,
   loadVideoCache,
   saveCardGeometry,
+  saveDisplayModePreference,
   saveDockLauncherTop,
   saveSettings,
   saveVideoCache,
@@ -90,6 +101,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { FloatingCardShell, type OverlaySurfaceTone } from './components/FloatingCardShell';
 import { SettingsView } from './components/SettingsView';
 import { TranscriptTab } from './components/TranscriptTab';
+import type { HostPlacementController } from './hostPlacement';
 import {
   captureCurrentVideoFrame,
   extractVideoInfoFromDom,
@@ -157,6 +169,8 @@ export interface OverlayAppProps {
   videoIdentityKey: string;
   openSignal: number;
   toggleSignal: number;
+  inlineAnchorAvailable?: boolean;
+  hostPlacement?: HostPlacementController;
 }
 
 export const OverlayApp: React.FC<OverlayAppProps> = ({
@@ -164,12 +178,16 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   videoIdentityKey,
   openSignal,
   toggleSignal,
+  inlineAnchorAvailable = false,
+  hostPlacement,
 }) => {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [isDark, setIsDark] = useState(false);
 
+  const [displayModePreference, setDisplayModePreference] = useState<CardDisplayMode | null>(null);
   const [cardOpen, setCardOpen] = useState(false);
+  const [chatInputDraft, setChatInputDraft] = useState('');
   const [viewport, setViewport] = useState(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -253,15 +271,22 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     if (openSignal !== prevOpenSignalRef.current) {
       prevOpenSignalRef.current = openSignal;
       setCardOpen(true);
+      window.requestAnimationFrame(() => hostPlacement?.scrollIntoView());
     }
-  }, [openSignal]);
+  }, [openSignal, hostPlacement]);
 
   useEffect(() => {
     if (toggleSignal !== prevToggleSignalRef.current) {
       prevToggleSignalRef.current = toggleSignal;
-      setCardOpen((prev) => !prev);
+      setCardOpen((prev) => {
+        const next = !prev;
+        if (next) {
+          window.requestAnimationFrame(() => hostPlacement?.scrollIntoView());
+        }
+        return next;
+      });
     }
-  }, [toggleSignal]);
+  }, [toggleSignal, hostPlacement]);
 
   const showToast = useCallback((message: string, durationMs = 2200) => {
     setToastMessage(message);
@@ -298,17 +323,19 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     return () => window.removeEventListener('resize', onResize);
   }, []);
 
-  // Load settings, card geometry, dock launcher top, and quiet Magpie model auto-discovery
+  // Load settings, display mode preference, card geometry, dock launcher top, and quiet Magpie model auto-discovery
   useEffect(() => {
     void (async () => {
-      const [loadedSettings, savedGeom, savedDockTop] = await Promise.all([
+      const [loadedSettings, savedGeom, savedDockTop, savedDisplayMode] = await Promise.all([
         loadSettings(),
         loadCardGeometry(),
         loadDockLauncherTop(),
+        loadDisplayModePreference(),
       ]);
       if (!mountedRef.current) return;
 
       setSettings(loadedSettings);
+      setDisplayModePreference(savedDisplayMode);
       setSettingsLoaded(true);
 
       if (savedGeom) {
@@ -361,6 +388,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           changes[BILIBILI_THEME_STORAGE_KEY].newValue
         );
         setSettings((prev) => ({ ...prev, bilibiliTheme: nextTheme }));
+      }
+      if (changes[DISPLAY_MODE_STORAGE_KEY]) {
+        setDisplayModePreference(
+          normalizeDisplayMode(changes[DISPLAY_MODE_STORAGE_KEY].newValue)
+        );
       }
     };
     chrome.storage.onChanged.addListener(onStorageChange);
@@ -576,6 +608,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     setTranscriptHint(null);
     setTranscriptError(null);
     setChatHistory([]);
+    setChatInputDraft('');
     setLlmJob(null);
     setSttJob(null);
     setChatError(null);
@@ -790,24 +823,24 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     [showToast]
   );
 
-  // Real-time playback awareness + auto frame capture on pause / seek-while-paused / play clear
+  // Real-time playback awareness + auto frame capture ONLY while card is expanded!
+  // Zero timeupdate listeners, zero 500ms video polling, and zero frame captures while collapsed.
   useEffect(() => {
+    if (!cardOpen) return;
+
+    // Immediately snapshot playback state and lazily capture paused frame upon expanding
+    const initialVideo = findActiveVideoElement();
+    const initialState = readVideoPlaybackState(initialVideo);
+    setPlaybackState(initialState);
+    if (initialVideo && initialState.paused && !stagedFrameRef.current) {
+      void captureAndStageFrame('auto_pause', initialVideo);
+    }
+
     return subscribeToVideoPlayback(
       {
         onUpdate: (state) => {
           if (!mountedRef.current) return;
-          setPlaybackState((prev) => {
-            if (
-              prev.hasVideo === state.hasVideo &&
-              Math.floor(prev.currentTime) === Math.floor(state.currentTime) &&
-              Math.floor(prev.duration) === Math.floor(state.duration) &&
-              prev.paused === state.paused &&
-              prev.readyState === state.readyState
-            ) {
-              return prev;
-            }
-            return state;
-          });
+          setPlaybackState(state);
         },
         onPause: (_state, videoEl) => {
           if (!mountedRef.current || !cardOpenRef.current) return;
@@ -824,19 +857,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           setStagedFrame((prev) => (prev?.source === 'auto_pause' ? null : prev));
         },
       },
-      { throttleMs: 500 }
+      { throttleMs: 1000, rebindIntervalMs: 1500 }
     );
-  }, [captureAndStageFrame]);
-
-  // If user opens the floating card while video is already paused, auto-stage the current frame
-  useEffect(() => {
-    if (!cardOpen) return;
-    const videoEl = findActiveVideoElement();
-    const st = readVideoPlaybackState(videoEl);
-    setPlaybackState(st);
-    if (videoEl && st.paused && !stagedFrameRef.current) {
-      void captureAndStageFrame('auto_pause', videoEl);
-    }
   }, [cardOpen, videoIdentityKey, captureAndStageFrame]);
 
   const handleSeek = useCallback(
@@ -1373,9 +1395,75 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
   const isBilibiliPage =
     video?.platform === 'bilibili' ||
+    videoIdentityKey.startsWith('bilibili:') ||
     (typeof window !== 'undefined' && window.location.hostname.endsWith('bilibili.com'));
 
+  const currentPlatform = isBilibiliPage ? 'bilibili' : video?.platform ?? 'youtube';
+
+  const effectiveDisplayMode: CardDisplayMode = useMemo(
+    () =>
+      resolveEffectiveDisplayMode({
+        platform: currentPlatform,
+        savedPreference: displayModePreference,
+        hasInlineAnchor: inlineAnchorAvailable,
+      }),
+    [currentPlatform, displayModePreference, inlineAnchorAvailable]
+  );
+
+  // Sync Shadow DOM host placement (inline above Danmaku vs floating on documentElement)
+  // without ever unmounting React or losing chat/STT/draft state!
+  useEffect(() => {
+    if (!hostPlacement) return;
+    if (effectiveDisplayMode === 'inline') {
+      hostPlacement.attachInline();
+    } else {
+      hostPlacement.attachFloating();
+    }
+  }, [effectiveDisplayMode, videoIdentityKey, inlineAnchorAvailable, hostPlacement]);
+
+  const handlePopOutFloating = useCallback(() => {
+    setShowModelMenu(false);
+    setShowThemeMenu(false);
+    setDisplayModePreference('floating');
+    hostPlacement?.attachFloating();
+    setCardOpen(true);
+    void saveDisplayModePreference('floating');
+    showToast('已弹出为悬浮窗，可自由拖拽调整');
+  }, [hostPlacement, showToast]);
+
+  const handleDockInline = useCallback(() => {
+    setShowModelMenu(false);
+    setShowThemeMenu(false);
+    if (!isBilibiliPage) return;
+    const attached = hostPlacement ? hostPlacement.attachInline() : inlineAnchorAvailable;
+    if (!attached) {
+      showToast('当前页面布局未检测到侧栏，保持浮窗模式');
+      return;
+    }
+    setDisplayModePreference('inline');
+    setCardOpen(true);
+    void saveDisplayModePreference('inline');
+    window.requestAnimationFrame(() => hostPlacement?.scrollIntoView());
+    showToast('已嵌入至弹幕列表上方');
+  }, [isBilibiliPage, hostPlacement, inlineAnchorAvailable, showToast]);
+
+  const handleChangeDisplayModeFromSettings = useCallback(
+    (nextMode: CardDisplayMode) => {
+      if (nextMode === 'floating') {
+        handlePopOutFloating();
+      } else {
+        handleDockInline();
+      }
+    },
+    [handlePopOutFloating, handleDockInline]
+  );
+
   const activeBiliPresetMeta = getBilibiliPresetMeta(settings.bilibiliTheme.preset);
+
+  const disableGlassBlur =
+    isBilibiliPage &&
+    settings.bilibiliTheme.enabled &&
+    settings.bilibiliTheme.glassStrength === 'fast';
 
   const surfaceTone: OverlaySurfaceTone = useMemo(() => {
     if (!isBilibiliPage || !settings.bilibiliTheme.enabled) {
@@ -1388,6 +1476,16 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     () => isCardDockedAtSiderPosition(geometry, viewport),
     [geometry, viewport]
   );
+
+  const inlineStatusLabel = useMemo(() => {
+    if (transcript && transcript.segments.length > 0) {
+      return `字幕就绪 · ${transcript.segments.length}条`;
+    }
+    if (transcriptLoading) {
+      return '检测字幕…';
+    }
+    return 'AI 总结与对话';
+  }, [transcript, transcriptLoading]);
 
   const handleRefreshVideoMetadata = useCallback(async () => {
     const domFallback = extractVideoInfoFromDom();
@@ -1415,6 +1513,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     return null;
   }, [sttRunning, sttJob, llmRunning]);
 
+  const isInlineMode = effectiveDisplayMode === 'inline';
+
   const headerBar = (
     <header className="vs-liquid-header relative flex items-center justify-between px-3 py-2.5">
       <div className="flex min-w-0 items-center gap-1.5">
@@ -1424,15 +1524,43 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         <span className="truncate text-[13.5px] font-bold tracking-tight text-slate-900 dark:text-white">
           VideoSider
         </span>
-        <GripHorizontal
-          className="ml-0.5 h-3.5 w-3.5 shrink-0 text-slate-400/70 dark:text-slate-500"
-          aria-hidden="true"
-        />
+        {!isInlineMode && (
+          <GripHorizontal
+            className="ml-0.5 h-3.5 w-3.5 shrink-0 text-slate-400/70 dark:text-slate-500"
+            aria-hidden="true"
+          />
+        )}
       </div>
 
       <div className="flex shrink-0 items-center gap-1" data-no-drag="true">
-        {/* One-click Snap Back to Sider Right-Edge Position whenever dragged/resized away */}
-        {!isDockedAtSider && (
+        {/* Seamless Inline <-> Floating Mode Toggle on Bilibili */}
+        {isBilibiliPage &&
+          (isInlineMode ? (
+            <button
+              type="button"
+              onClick={handlePopOutFloating}
+              className="vs-liquid-pill inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-medium text-slate-700 transition hover:text-slate-950 dark:text-slate-200 dark:hover:text-white"
+              title="弹出为可拖拽悬浮窗（保留当前对话与进度）"
+              aria-label="弹出浮窗"
+            >
+              <ExternalLink className="h-3 w-3 shrink-0" />
+              <span>浮窗</span>
+            </button>
+          ) : inlineAnchorAvailable ? (
+            <button
+              type="button"
+              onClick={handleDockInline}
+              className="vs-liquid-pill inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+              title="嵌入回 B站弹幕列表上方（保留当前对话与进度）"
+              aria-label="嵌入侧栏"
+            >
+              <LayoutPanelTop className="h-3 w-3 shrink-0" />
+              <span>嵌入侧栏</span>
+            </button>
+          ) : null)}
+
+        {/* One-click Snap Back to Sider Right-Edge Position whenever dragged/resized away (Floating mode only) */}
+        {!isInlineMode && !isDockedAtSider && (
           <button
             type="button"
             onClick={() => void handleSnapBackToSider()}
@@ -1440,7 +1568,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             title="一键归位右侧 Sider 停靠位置"
           >
             <PanelRight className="h-3 w-3 shrink-0" />
-            <span>归位右侧</span>
+            <span>归位</span>
           </button>
         )}
 
@@ -1451,7 +1579,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             setShowThemeMenu(false);
             setShowModelMenu((v) => !v);
           }}
-          className="vs-liquid-pill inline-flex max-w-[118px] items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200"
+          className="vs-liquid-pill inline-flex max-w-[96px] items-center gap-1 rounded-full px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-200"
           title={`${activeProvider.name}: ${activeProvider.model || '未选择模型'}`}
         >
           <span className="truncate">{activeProvider.model || activeProvider.name}</span>
@@ -1520,10 +1648,18 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             setCardOpen(false);
           }}
           className="rounded-full p-1.5 text-slate-600 transition hover:bg-white/60 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
-          title="收起至右侧停靠栏（后台任务不会中断）"
-          aria-label="收起悬浮卡片"
+          title={
+            isInlineMode
+              ? '折叠为紧凑卡片（后台任务不会中断）'
+              : '收起至右侧停靠栏（后台任务不会中断）'
+          }
+          aria-label={isInlineMode ? '折叠嵌入卡片' : '收起悬浮卡片'}
         >
-          <Minus className="h-3.5 w-3.5" />
+          {isInlineMode ? (
+            <ChevronUp className="h-3.5 w-3.5" />
+          ) : (
+            <Minus className="h-3.5 w-3.5" />
+          )}
         </button>
       </div>
 
@@ -1645,9 +1781,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
           <div className="mt-2.5">
             <div className="mb-1 text-[10.5px] font-medium text-slate-500 dark:text-slate-400">
-              液态玻璃通透度
+              液态玻璃强度与性能（极速关闭模糊）
             </div>
-            <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-xl p-0.5">
+            <div className="vs-liquid-segmented grid grid-cols-4 gap-1 rounded-xl p-0.5">
               {GLASS_STRENGTH_OPTIONS.map((opt) => {
                 const active = settings.bilibiliTheme.glassStrength === opt.id;
                 return (
@@ -1657,6 +1793,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                     onClick={() =>
                       void handleUpdateBilibiliTheme({ enabled: true, glassStrength: opt.id })
                     }
+                    title={opt.description}
                     className={`rounded-lg py-1 text-[11px] font-medium transition ${
                       active
                         ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
@@ -1677,14 +1814,18 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   return (
     <ErrorBoundary>
       <FloatingCardShell
+        mode={effectiveDisplayMode}
         open={cardOpen}
         isDark={isDark}
         surfaceTone={surfaceTone}
+        disableBlur={disableGlassBlur}
         geometry={geometry}
         dockLauncherTop={dockLauncherTop}
         toastMessage={toastMessage}
         backgroundActivityLabel={backgroundActivityLabel}
+        inlineStatusLabel={inlineStatusLabel}
         onOpen={() => setCardOpen(true)}
+        onPopOutFloating={isBilibiliPage ? handlePopOutFloating : undefined}
         onGeometryChange={handleGeometryChange}
         onDockLauncherTopChange={handleDockLauncherTopChange}
         header={headerBar}
@@ -1692,6 +1833,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         {showSettings ? (
           <SettingsView
             settings={settings}
+            isBilibiliPage={isBilibiliPage}
+            displayModePreference={displayModePreference ?? 'inline'}
+            onChangeDisplayMode={handleChangeDisplayModeFromSettings}
             onSave={handleSaveSettings}
             onUpdateBilibiliTheme={handleUpdateBilibiliTheme}
             onClearExtensionCache={async () => {
@@ -1842,6 +1986,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   }}
                   onSeek={handleSeek}
                   onOpenSettings={() => setShowSettings(true)}
+                  inputValue={chatInputDraft}
+                  onInputChange={setChatInputDraft}
                 />
               ) : (
                 <TranscriptTab
