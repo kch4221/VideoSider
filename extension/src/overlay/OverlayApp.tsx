@@ -50,10 +50,16 @@ import { getVisibleImageAttachments } from '../shared/frameCapture';
 import {
   buildCompanionCueCacheKey,
   buildFallbackCompanionCues,
+  ensureOutroCue,
   planCompanionCues,
   planSubtitleCompanionCues,
   type CompanionCue,
 } from '../shared/companionPlanner';
+import {
+  buildCompactMemoryForCompanionPrompt,
+  loadCompanionMemory,
+  shouldTriggerCompanionMemoryUpdate,
+} from '../shared/companionMemory';
 import {
   selectPeakWindowsFromHistogram,
   type DanmakuHighlight,
@@ -109,6 +115,11 @@ import {
 } from '../shared/types';
 import { shouldApplyAsyncVideoResult } from '../shared/videoResolver';
 import {
+  ActiveWatchTimeTracker,
+  loadWatchHistory,
+  recordLocalWatchProgress,
+} from '../shared/watchHistory';
+import {
   cancelBackgroundLlmJob,
   cancelBackgroundSttJob,
   clearSettledTabJobs,
@@ -125,6 +136,7 @@ import {
   synthesizeCompanionTts,
   testLlmProvider,
   transcribeVoiceAudio,
+  triggerCompanionMemoryUpdate,
   type TabChannelHandle,
 } from './api';
 import { ChatTab } from './components/ChatTab';
@@ -142,6 +154,7 @@ import type { HostPlacementController } from './hostPlacement';
 import {
   captureCurrentVideoFrame,
   extractVideoInfoFromDom,
+  extractYouTubeDomComments,
   findActiveVideoElement,
   getPlaybackTimeFromDom,
   pauseVideoInDom,
@@ -309,8 +322,12 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     videoKey: string;
     danmaku: DanmakuHighlight[];
     hotComments: HotCommentItem[];
+    description?: string;
   } | null>(null);
   const companionNoteTimerRef = useRef<number | null>(null);
+  const watchTrackerRef = useRef<ActiveWatchTimeTracker>(new ActiveWatchTimeTracker());
+  const lastWatchFlushAtRef = useRef<number>(0);
+  const memoryTriggeredKeysRef = useRef<Set<string>>(new Set());
   const settingsRef = useRef<AppSettings>(settings);
   const videoRef = useRef<VideoInfo | null>(video);
   const transcriptRef = useRef<TranscriptData | null>(transcript);
@@ -753,6 +770,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       const resolved = await resolveTabVideo(videoUrl, {
         title: domFallback?.title,
         author: domFallback?.author,
+        description: domFallback?.description,
         duration: domFallback?.duration,
         totalPages: domFallback?.totalPages,
       }).catch(() => domFallback);
@@ -1008,8 +1026,13 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         },
         onPause: (_state, videoEl) => {
           if (!mountedRef.current || !cardOpenRef.current) return;
+          if (videoEl.ended) return;
           if (readingMessageIdRef.current !== null) return;
           void captureAndStageFrame('auto_pause', videoEl);
+        },
+        onEnded: () => {
+          if (!mountedRef.current) return;
+          companionCtrlRef.current?.onVideoEnded();
         },
         onSeeked: (state, videoEl) => {
           if (!mountedRef.current) return;
@@ -1698,25 +1721,44 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           companionMaterialsRef.current?.videoKey === targetKey
             ? companionMaterialsRef.current
             : null;
+        const enrichedVideo: VideoInfo =
+          !activeVideo.description && cachedMats?.description
+            ? { ...activeVideo, description: cachedMats.description }
+            : activeVideo;
+        const [rawMemory, rawHistory] = await Promise.all([
+          loadCompanionMemory().catch(() => ''),
+          loadWatchHistory().catch(() => []),
+        ]);
+        const compactMem = buildCompactMemoryForCompanionPrompt({
+          memoryMarkdown: rawMemory,
+          recentHistory: rawHistory,
+          currentVideoKey: targetKey,
+          memoryEnabled: settingsRef.current.companionMemoryEnabled !== false,
+        });
         const provider = activeProviderRef.current;
         const cues = await planSubtitleCompanionCues({
-          video: activeVideo,
+          video: enrichedVideo,
           persona,
           density,
           segments,
           hotComments: cachedMats?.hotComments ?? [],
+          companionMemory: compactMem.memorySnippet,
+          recentWatchHistory: compactMem.recentWatchHistory,
           durationSec,
           generateCues: provider?.model.trim()
             ? async (windows) => {
                 const res = await generateCompanionScript({
-                  video: activeVideo,
+                  video: enrichedVideo,
                   provider,
                   persona,
                   density,
                   mode: 'subtitle',
+                  description: enrichedVideo.description,
                   danmakuHighlights: [],
                   hotComments: cachedMats?.hotComments ?? [],
                   transcriptHighlights: windows,
+                  companionMemory: compactMem.memorySnippet,
+                  recentWatchHistory: compactMem.recentWatchHistory,
                   durationSec,
                 }).catch(() => null);
                 return res?.ok && res.cues && res.cues.length > 0 ? res.cues : null;
@@ -1727,7 +1769,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         if (cues.length > 0) {
           setCompanionCueCount(cues.length);
           const cacheKey = buildCompanionCueCacheKey(
-            activeVideo.platform,
+            enrichedVideo.platform,
             targetKey,
             persona,
             density
@@ -1881,6 +1923,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
     void (async () => {
       try {
+        const liveElForCache = findActiveVideoElement();
+        const durationForCache =
+          (liveElForCache && Number.isFinite(liveElForCache.duration) && liveElForCache.duration > 0
+            ? liveElForCache.duration
+            : undefined) ?? activeVideo.duration;
         const cached = await loadCompanionCueCache(cacheKey);
         if (gen !== companionGenRef.current || !mountedRef.current) return;
         if (cached && cached.length > 0) {
@@ -1888,13 +1935,22 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             activeVideo.platform === 'bilibili' &&
             cached.length >= 2 &&
             cached.some((c) => c.basis === '高能瞬间' || c.basis === '名场面');
-          setCompanionCueCount(cached.length);
-          ctrl?.setCues(cached, { fromRichDanmaku: looksLikeRichDanmaku });
+          const ensuredCached = ensureOutroCue(cached, {
+            video: activeVideo,
+            persona,
+            durationSec: durationForCache,
+            isSubtitleContext: !looksLikeRichDanmaku,
+          });
+          setCompanionCueCount(ensuredCached.length);
+          ctrl?.setCues(ensuredCached, {
+            fromRichDanmaku: looksLikeRichDanmaku,
+            videoSessionKey: targetVideoKey,
+          });
           setCompanionLoadingScript(false);
           return;
         }
 
-        const liveEl = findActiveVideoElement();
+        const liveEl = liveElForCache ?? findActiveVideoElement();
         const durationSec =
           (liveEl && Number.isFinite(liveEl.duration) && liveEl.duration > 0
             ? liveEl.duration
@@ -1903,6 +1959,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
         let danmakuItems: DanmakuItem[] = [];
         let hotComments: HotCommentItem[] = [];
+        let enrichedDesc = activeVideo.description;
 
         if (activeVideo.platform === 'bilibili') {
           const mats = await fetchCompanionMaterials(activeVideo).catch(() => null);
@@ -1910,16 +1967,40 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           if (mats?.ok) {
             danmakuItems = mats.danmakuItems ?? [];
             hotComments = mats.hotComments ?? [];
+            if (!enrichedDesc && mats.description) {
+              enrichedDesc = mats.description;
+            }
           }
+        } else if (activeVideo.platform === 'youtube') {
+          hotComments = extractYouTubeDomComments(document, 10);
         }
+
+        const videoForPlan: VideoInfo =
+          enrichedDesc && enrichedDesc !== activeVideo.description
+            ? { ...activeVideo, description: enrichedDesc }
+            : activeVideo;
+
+        const [rawMemory, rawHistory] = await Promise.all([
+          loadCompanionMemory().catch(() => ''),
+          loadWatchHistory().catch(() => []),
+        ]);
+        if (gen !== companionGenRef.current || !mountedRef.current) return;
+        const compactMem = buildCompactMemoryForCompanionPrompt({
+          memoryMarkdown: rawMemory,
+          recentHistory: rawHistory,
+          currentVideoKey: targetVideoKey,
+          memoryEnabled: settingsRef.current.companionMemoryEnabled !== false,
+        });
 
         const provider = activeProviderRef.current;
         const plan = await planCompanionCues({
-          video: activeVideo,
+          video: videoForPlan,
           persona,
           density,
           danmakuItems,
           hotComments,
+          companionMemory: compactMem.memorySnippet,
+          recentWatchHistory: compactMem.recentWatchHistory,
           durationSec,
           resolveTranscriptSegments: async () => {
             let currentTranscript =
@@ -1928,21 +2009,24 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                 : null;
             if (!currentTranscript && !transcriptCheckedRef.current) {
               // Proactively fetch official platform subtitles in background (never auto-starts Cloud STT)
-              currentTranscript = await loadPlatformSubtitlesForVideo(activeVideo);
+              currentTranscript = await loadPlatformSubtitlesForVideo(videoForPlan);
             }
             return currentTranscript?.segments ?? [];
           },
           generateDanmakuCues: provider?.model.trim()
             ? async (danmakuHighlights) => {
                 const res = await generateCompanionScript({
-                  video: activeVideo,
+                  video: videoForPlan,
                   provider,
                   persona,
                   density,
                   mode: 'danmaku',
+                  description: videoForPlan.description,
                   danmakuHighlights,
                   hotComments,
                   transcriptHighlights: [],
+                  companionMemory: compactMem.memorySnippet,
+                  recentWatchHistory: compactMem.recentWatchHistory,
                   durationSec,
                 }).catch(() => null);
                 return res?.ok && res.cues && res.cues.length > 0 ? res.cues : null;
@@ -1951,14 +2035,17 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           generateSubtitleCues: provider?.model.trim()
             ? async (subtitleWindows) => {
                 const res = await generateCompanionScript({
-                  video: activeVideo,
+                  video: videoForPlan,
                   provider,
                   persona,
                   density,
                   mode: 'subtitle',
+                  description: videoForPlan.description,
                   danmakuHighlights: [],
                   hotComments,
                   transcriptHighlights: subtitleWindows,
+                  companionMemory: compactMem.memorySnippet,
+                  recentWatchHistory: compactMem.recentWatchHistory,
                   durationSec,
                 }).catch(() => null);
                 return res?.ok && res.cues && res.cues.length > 0 ? res.cues : null;
@@ -1976,10 +2063,14 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             extremeSpikeMinGapSec: budget.extremeSpikeMinGapSec,
           }),
           hotComments,
+          ...(enrichedDesc ? { description: enrichedDesc } : {}),
         };
 
         setCompanionCueCount(plan.cues.length);
-        ctrl?.setCues(plan.cues, { fromRichDanmaku: plan.source === 'danmaku' });
+        ctrl?.setCues(plan.cues, {
+          fromRichDanmaku: plan.source === 'danmaku',
+          videoSessionKey: targetVideoKey,
+        });
         await saveCompanionCueCache(cacheKey, plan.cues);
       } catch (err) {
         if (gen === companionGenRef.current && mountedRef.current) {
@@ -2004,6 +2095,154 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     loadPlatformSubtitlesForVideo,
     showCompanionNote,
   ]);
+
+  // Real active playback watch history tracking & threshold-triggered background memory updater.
+  // Runs cleanly even when the floating card is collapsed, with zero React re-renders per tick.
+  useEffect(() => {
+    if (!settingsLoaded || !videoIdentityKey) return;
+
+    const tracker = watchTrackerRef.current;
+    tracker.reset(0);
+    lastWatchFlushAtRef.current = Date.now();
+    let boundVideoEl: HTMLVideoElement | null = null;
+
+    const flushWatchProgress = (
+      reason: 'interval' | 'pause' | 'ended' | 'pagehide' | 'switch'
+    ) => {
+      const targetVideo = videoRef.current;
+      if (!targetVideo || getVideoKey(targetVideo) !== videoIdentityKey) return;
+      const delta = tracker.consumePendingDelta();
+      if (reason === 'interval' && delta <= 0) return;
+      if (reason !== 'interval' && delta < 0.5) return;
+
+      lastWatchFlushAtRef.current = Date.now();
+      const liveEl = findActiveVideoElement();
+      const lastPos =
+        liveEl && Number.isFinite(liveEl.currentTime)
+          ? liveEl.currentTime
+          : tracker.getLastPositionSec();
+      const durationSec =
+        liveEl && Number.isFinite(liveEl.duration) && liveEl.duration > 0
+          ? liveEl.duration
+          : targetVideo.duration;
+      const mats =
+        companionMaterialsRef.current?.videoKey === videoIdentityKey
+          ? companionMaterialsRef.current
+          : null;
+      const enrichedVideo: VideoInfo =
+        !targetVideo.description && mats?.description
+          ? { ...targetVideo, description: mats.description }
+          : targetVideo;
+
+      void recordLocalWatchProgress({
+        video: enrichedVideo,
+        activeDeltaSec: delta,
+        lastPositionSec: lastPos,
+        durationSec,
+      })
+        .then((entry) => {
+          const s = settingsRef.current;
+          const provider = activeProviderRef.current;
+          const shouldRun = shouldTriggerCompanionMemoryUpdate({
+            enabled: s.companionMemoryEnabled,
+            thresholdMinutes: s.memoryWatchThresholdMinutes,
+            watchedActiveSec: entry.watchedActiveSec,
+            memorySummarized: entry.memorySummarized,
+            hasLlmModel: Boolean(provider && provider.model.trim()),
+            inFlight: memoryTriggeredKeysRef.current.has(entry.videoKey),
+          });
+          if (!shouldRun) return;
+
+          memoryTriggeredKeysRef.current.add(entry.videoKey);
+          const transcriptSegs =
+            transcriptRef.current && transcriptRef.current.videoKey === entry.videoKey
+              ? transcriptRef.current.segments
+              : undefined;
+          const ytComments =
+            enrichedVideo.platform === 'youtube' && !(mats?.hotComments?.length)
+              ? extractYouTubeDomComments(document, 10)
+              : undefined;
+          void triggerCompanionMemoryUpdate({
+            video: enrichedVideo,
+            watchedActiveSec: entry.watchedActiveSec,
+            hotComments: mats?.hotComments?.length ? mats.hotComments : ytComments,
+            danmakuHighlights: mats?.danmaku,
+            transcriptSegments: transcriptSegs,
+          }).then((resp) => {
+            if (!resp?.ok && !resp?.skipped) {
+              memoryTriggeredKeysRef.current.delete(entry.videoKey);
+            }
+          });
+        })
+        .catch(() => {});
+    };
+
+    const onPause = () => {
+      tracker.onPause();
+      flushWatchProgress('pause');
+    };
+    const onEnded = () => {
+      tracker.onPause();
+      flushWatchProgress('ended');
+      companionCtrlRef.current?.onVideoEnded();
+    };
+    const onSeeked = () => {
+      tracker.onSeek();
+    };
+    const onPageHide = () => {
+      tracker.onPause();
+      flushWatchProgress('pagehide');
+    };
+
+    const detachVideo = () => {
+      if (!boundVideoEl) return;
+      boundVideoEl.removeEventListener('pause', onPause);
+      boundVideoEl.removeEventListener('ended', onEnded);
+      boundVideoEl.removeEventListener('seeked', onSeeked);
+      boundVideoEl = null;
+    };
+
+    const ensureBoundVideo = (): HTMLVideoElement | null => {
+      const current = findActiveVideoElement();
+      if (current !== boundVideoEl) {
+        detachVideo();
+        boundVideoEl = current;
+        if (boundVideoEl) {
+          boundVideoEl.addEventListener('pause', onPause);
+          boundVideoEl.addEventListener('ended', onEnded);
+          boundVideoEl.addEventListener('seeked', onSeeked);
+        }
+      }
+      return boundVideoEl;
+    };
+
+    ensureBoundVideo();
+    window.addEventListener('pagehide', onPageHide);
+
+    const tickTimer = window.setInterval(() => {
+      const el = ensureBoundVideo();
+      if (!el) return;
+      tracker.onTick({
+        currentTime: Number.isFinite(el.currentTime) ? el.currentTime : 0,
+        paused: Boolean(el.paused),
+        nowMs: Date.now(),
+      });
+      if (
+        tracker.getPendingDelta() >= 10 &&
+        Date.now() - lastWatchFlushAtRef.current >= 15_000
+      ) {
+        flushWatchProgress('interval');
+      }
+    }, 2000);
+
+    return () => {
+      window.clearInterval(tickTimer);
+      window.removeEventListener('pagehide', onPageHide);
+      detachVideo();
+      tracker.onPause();
+      flushWatchProgress('switch');
+    };
+  }, [settingsLoaded, videoIdentityKey]);
 
   const handleToggleCompanion = useCallback(() => {
     const nextEnabled = !settingsRef.current.live2dCompanion.enabled;
@@ -2073,6 +2312,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           persona,
           density: settingsRef.current.live2dCompanion.density,
           mode: 'danmaku',
+          description: activeVideo.description,
           danmakuHighlights: cachedMats?.danmaku ?? [],
           hotComments: cachedMats?.hotComments ?? [],
           transcriptHighlights,
@@ -2214,6 +2454,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     const resolved = await resolveTabVideo(window.location.href, {
       title: domFallback?.title,
       author: domFallback?.author,
+      description: domFallback?.description,
       duration: domFallback?.duration,
       totalPages: domFallback?.totalPages,
     }).catch(() => domFallback);

@@ -21,8 +21,10 @@ import type {
   SubtitleTrack,
   TabJobsState,
   TranscriptData,
+  TranscriptSegment,
   VideoInfo,
 } from './types';
+import type { RecentWatchHistoryItem } from './watchHistory';
 
 export type BackgroundRequest =
   | {
@@ -31,6 +33,7 @@ export type BackgroundRequest =
       domFallback?: {
         title?: string;
         author?: string;
+        description?: string;
         duration?: number;
         totalPages?: number;
       };
@@ -99,11 +102,26 @@ export type BackgroundRequest =
       persona: CompanionPersona;
       density?: CompanionDensity;
       mode?: 'danmaku' | 'subtitle';
+      description?: string;
       danmakuHighlights: DanmakuHighlight[];
       hotComments: HotCommentItem[];
       transcriptHighlights: TranscriptHighlightWindow[];
+      companionMemory?: string;
+      recentWatchHistory?: RecentWatchHistoryItem[];
       durationSec?: number;
       singleAdHocAtSec?: number;
+    }
+  | {
+      type: 'SYNC_BILIBILI_HISTORY';
+      force?: boolean;
+    }
+  | {
+      type: 'TRIGGER_COMPANION_MEMORY_UPDATE';
+      video: VideoInfo;
+      watchedActiveSec: number;
+      hotComments?: HotCommentItem[];
+      danmakuHighlights?: DanmakuHighlight[];
+      transcriptSegments?: TranscriptSegment[];
     }
   | {
       type: 'SYNTHESIZE_COMPANION_TTS';
@@ -195,6 +213,23 @@ export interface CompanionMaterialsResponse {
   ok: boolean;
   danmakuItems?: DanmakuItem[];
   hotComments?: HotCommentItem[];
+  description?: string;
+  error?: string;
+}
+
+export interface SyncBilibiliHistoryResponse {
+  ok: boolean;
+  syncedCount: number;
+  totalCount: number;
+  skipped?: 'disabled' | 'recent' | 'not_logged_in' | 'in_flight';
+  lastSyncAt: number | null;
+  error?: string;
+}
+
+export interface TriggerCompanionMemoryUpdateResponse {
+  ok: boolean;
+  updated?: boolean;
+  skipped?: string;
   error?: string;
 }
 

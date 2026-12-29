@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import {
   ArrowLeft,
+  BookOpenText,
   Cat,
   Check,
   CheckCircle2,
   Cpu,
+  Download,
   Eye,
   EyeOff,
   Loader2,
@@ -13,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Save,
   Server,
   Sparkles,
   Square,
@@ -52,10 +55,23 @@ import {
   VOLCENGINE_ARK_PROVIDER_ID,
 } from '../../shared/llm';
 import {
+  clearCompanionMemory,
+  COMPANION_MEMORY_STORAGE_KEY,
+  formatCompanionMemoryForExport,
+  loadCompanionMemory,
+  MAX_COMPANION_MEMORY_CHARS,
+  MEMORY_WATCH_THRESHOLD_OPTIONS,
+  saveCompanionMemory,
+} from '../../shared/companionMemory';
+import {
   applyVolcengineArkToAll,
   DEFAULT_VOLCENGINE_ARK_CONFIG,
   updateUnifiedVolcengineArkKey,
 } from '../../shared/storage';
+import {
+  loadWatchHistory,
+  WATCH_HISTORY_STORAGE_KEY,
+} from '../../shared/watchHistory';
 import type {
   AppSettings,
   CompanionHealthResponse,
@@ -66,6 +82,7 @@ import type {
 import {
   checkCompanionHealth,
   clearCompanionCache,
+  syncBilibiliHistory,
   synthesizeCompanionTts,
   testLlmProvider,
 } from '../api';
@@ -156,6 +173,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [health, setHealth] = useState<CompanionHealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [savedFlash, setSavedFlash] = useState(false);
+
+  const [memoryDraft, setMemoryDraft] = useState('');
+  const [memoryDirty, setMemoryDirty] = useState(false);
+  const [memoryStatus, setMemoryStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [historyCount, setHistoryCount] = useState(0);
+  const [lastSyncAt, setLastSyncAt] = useState<number | null>(settings.lastHistorySyncAt ?? null);
+  const [syncingHistory, setSyncingHistory] = useState(false);
+  const [historySyncResult, setHistorySyncResult] = useState<{ ok: boolean; msg: string } | null>(
+    null
+  );
+  const memoryDirtyRef = React.useRef(false);
+  memoryDirtyRef.current = memoryDirty;
 
   const selectedProvider =
     draft.providers.find((p) => p.id === selectedId) ?? draft.providers[0];
@@ -374,6 +403,111 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   React.useEffect(() => () => stopTtsPreview(), []);
+
+  React.useEffect(() => {
+    let active = true;
+    void (async () => {
+      const [mem, hist] = await Promise.all([
+        loadCompanionMemory().catch(() => ''),
+        loadWatchHistory().catch(() => []),
+      ]);
+      if (!active) return;
+      setMemoryDraft(mem);
+      setHistoryCount(hist.length);
+    })();
+
+    const onStorageChange = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      area: string
+    ) => {
+      if (area !== 'local' || !active) return;
+      if (changes[WATCH_HISTORY_STORAGE_KEY]) {
+        const list = changes[WATCH_HISTORY_STORAGE_KEY].newValue;
+        setHistoryCount(Array.isArray(list) ? list.length : 0);
+      }
+      if (changes[COMPANION_MEMORY_STORAGE_KEY] && !memoryDirtyRef.current) {
+        const nextMem = changes[COMPANION_MEMORY_STORAGE_KEY].newValue;
+        setMemoryDraft(typeof nextMem === 'string' ? nextMem : '');
+      }
+    };
+    chrome.storage?.onChanged?.addListener?.(onStorageChange);
+    return () => {
+      active = false;
+      chrome.storage?.onChanged?.removeListener?.(onStorageChange);
+    };
+  }, []);
+
+  const handleSaveMemory = async () => {
+    try {
+      const saved = await saveCompanionMemory(memoryDraft);
+      setMemoryDraft(saved);
+      setMemoryDirty(false);
+      setMemoryStatus({ ok: true, msg: '已保存 companion_memory.md' });
+    } catch (err) {
+      setMemoryStatus({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleExportMemory = () => {
+    const content = formatCompanionMemoryForExport(memoryDraft);
+    const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'companion_memory.md';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setMemoryStatus({ ok: true, msg: '已导出 companion_memory.md' });
+  };
+
+  const handleClearMemory = async () => {
+    try {
+      await clearCompanionMemory();
+      setMemoryDraft('');
+      setMemoryDirty(false);
+      setMemoryStatus({ ok: true, msg: '已清空伴侣记忆档案' });
+    } catch (err) {
+      setMemoryStatus({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleSyncBilibiliHistory = async () => {
+    setSyncingHistory(true);
+    setHistorySyncResult(null);
+    try {
+      const res = await syncBilibiliHistory(true);
+      setHistoryCount(res.totalCount);
+      if (res.lastSyncAt) {
+        setLastSyncAt(res.lastSyncAt);
+        updateDraft((prev) => ({ ...prev, lastHistorySyncAt: res.lastSyncAt }));
+      }
+      if (!res.ok) {
+        setHistorySyncResult({ ok: false, msg: res.error || '同步 B 站云端历史失败' });
+      } else if (res.skipped === 'not_logged_in') {
+        setHistorySyncResult({ ok: false, msg: '未检测到 B 站登录态，请先登录 B 站后重试' });
+      } else {
+        setHistorySyncResult({
+          ok: true,
+          msg: `同步完成：拉取 ${res.syncedCount} 条，本地共 ${res.totalCount} 条`,
+        });
+      }
+    } catch (err) {
+      setHistorySyncResult({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setSyncingHistory(false);
+    }
+  };
+
+  const formattedLastSync = lastSyncAt
+    ? new Date(lastSyncAt).toLocaleString('zh-CN', {
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '尚未同步';
 
   const handlePreviewTts = async () => {
     if (ttsPreviewPlaying) {
@@ -1559,6 +1693,196 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     )}
                     <span className="break-words">{ttsTestResult.msg}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Companion Memory & Watch History */}
+            <div className="vs-liquid-card space-y-3 rounded-2xl p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-sm">
+                    <BookOpenText className="h-3.5 w-3.5" />
+                  </div>
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                      陪看记忆与观看历史
+                    </div>
+                    <div className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                      达到真实观看时长后静默浓缩进 companion_memory.md，并周期性同步 B 站云端历史（保留本地精确计时）
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={draft.companionMemoryEnabled}
+                  aria-label="自动更新陪看记忆"
+                  onClick={() =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      companionMemoryEnabled: !prev.companionMemoryEnabled,
+                    }))
+                  }
+                  className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
+                    draft.companionMemoryEnabled
+                      ? 'bg-emerald-600'
+                      : 'bg-slate-300 dark:bg-slate-600'
+                  }`}
+                  title={draft.companionMemoryEnabled ? '关闭自动记忆更新' : '开启自动记忆更新'}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition ${
+                      draft.companionMemoryEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  <span>深度观看触发阈值</span>
+                  <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                    当前：{draft.memoryWatchThresholdMinutes} 分钟
+                  </span>
+                </div>
+                <div className="vs-liquid-segmented grid grid-cols-4 gap-1 rounded-xl p-0.5">
+                  {MEMORY_WATCH_THRESHOLD_OPTIONS.map((mins) => {
+                    const active = draft.memoryWatchThresholdMinutes === mins;
+                    return (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            memoryWatchThresholdMinutes: mins,
+                          }))
+                        }
+                        className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
+                          active
+                            ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                        }`}
+                      >
+                        {mins} 分钟
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-2 rounded-xl bg-slate-50/90 p-2.5 dark:bg-slate-800/60">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="inline-flex cursor-pointer items-center gap-2 text-[11.5px] font-medium text-slate-700 dark:text-slate-200">
+                    <input
+                      type="checkbox"
+                      checked={draft.syncBilibiliHistory}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          syncBilibiliHistory: e.target.checked,
+                        }))
+                      }
+                      className="accent-emerald-600"
+                    />
+                    <span>自动同步 B 站云端历史（每 6 小时）</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handleSyncBilibiliHistory()}
+                    disabled={syncingHistory}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-300/70 bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/35 dark:bg-emerald-500/20 dark:text-emerald-200"
+                  >
+                    {syncingHistory ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    <span>立即同步</span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400">
+                  <span>已记录 {historyCount} 条观看历史</span>
+                  <span>上次同步：{formattedLastSync}</span>
+                </div>
+                {historySyncResult && (
+                  <div
+                    className={`flex items-start gap-1.5 rounded-lg p-1.5 text-[11px] ${
+                      historySyncResult.ok
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                        : 'bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
+                    }`}
+                  >
+                    {historySyncResult.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="break-words">{historySyncResult.msg}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
+                  <span className="font-mono font-semibold">companion_memory.md</span>
+                  <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                    {memoryDraft.length} / {MAX_COMPANION_MEMORY_CHARS} 字
+                  </span>
+                </div>
+                <textarea
+                  value={memoryDraft}
+                  onChange={(e) => {
+                    setMemoryDraft(e.target.value);
+                    setMemoryDirty(true);
+                    setMemoryStatus(null);
+                  }}
+                  rows={6}
+                  placeholder={`## 兴趣偏好\n- \n\n## 常看 UP 主与风格\n- \n\n## 近期深度观看\n- \n\n## 陪看互动风格\n- `}
+                  className="vs-scroll w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-800 outline-none focus:border-emerald-500 focus:bg-white dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveMemory()}
+                    className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11.5px] font-semibold text-white transition hover:bg-emerald-700"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    <span>保存记忆</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportMemory}
+                    className="vs-liquid-pill inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 dark:text-slate-200"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>导出 .md</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleClearMemory()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-300/60 bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] font-medium text-rose-700 transition hover:bg-rose-500/20 dark:border-rose-500/30 dark:text-rose-200"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>清空记忆</span>
+                  </button>
+                </div>
+                {memoryStatus && (
+                  <div
+                    className={`flex items-start gap-1.5 rounded-lg p-1.5 text-[11px] ${
+                      memoryStatus.ok
+                        ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                        : 'bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
+                    }`}
+                  >
+                    {memoryStatus.ok ? (
+                      <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span className="break-words">{memoryStatus.msg}</span>
                   </div>
                 )}
               </div>

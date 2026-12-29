@@ -1,12 +1,20 @@
 import {
   buildCompanionScriptMessages,
   buildSubtitleCompanionScriptMessages,
+  ensureOutroCue,
   parseCompanionScriptResponse,
   type CompanionCue,
 } from '../shared/companionPlanner';
 import {
+  buildCompactMemoryForCompanionPrompt,
+  loadCompanionMemory,
+  saveCompanionMemory,
+} from '../shared/companionMemory';
+import {
+  DEFAULT_TOP_COMMENTS_LIMIT,
   extractBilibiliHotComments,
   parseBilibiliDanmakuXml,
+  sanitizeVideoDescription,
   type DanmakuHighlight,
   type DanmakuItem,
   type HotCommentItem,
@@ -26,7 +34,12 @@ import type {
   TabChannelClientMessage,
   TabChannelServerEvent,
 } from '../shared/messages';
-import { loadSettings, loadVideoCache, saveVideoCache } from '../shared/storage';
+import {
+  loadSettings,
+  loadVideoCache,
+  saveVideoCache,
+  updateLastHistorySyncAt,
+} from '../shared/storage';
 import {
   extractWbiKeyFromUrl,
   parseBilibiliSubtitleBody,
@@ -55,10 +68,18 @@ import {
   resolveBilibiliVideoMetadata,
 } from '../shared/videoResolver';
 import {
+  loadWatchHistory,
+  markWatchHistoryMemorySummarized,
+  mergeAndSaveCloudHistory,
+  type RecentWatchHistoryItem,
+} from '../shared/watchHistory';
+import {
   fetchYouTubeSubtitlesWithFallback,
   fetchYouTubeTrackSegmentsWithFallback,
 } from '../shared/youtubeSubtitles';
 import { base64ToUint8Array, extensionFromAudioMimeType } from '../shared/voiceInput';
+import { BilibiliHistorySynchronizer } from './historySync';
+import { CompanionMemoryUpdater } from './memoryUpdater';
 import { BackgroundTaskManager, type PortEmitter } from './taskManager';
 import { synthesizeCloudTts } from './ttsClient';
 
@@ -118,6 +139,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 // ---------------------------------------------------------------------------
 
 let keepaliveInterval: ReturnType<typeof setInterval> | null = null;
+let taskManagerActiveCount = 0;
+let memoryUpdaterActiveCount = 0;
 
 function updateKeepalive(activeCount: number): void {
   if (activeCount > 0 && keepaliveInterval === null) {
@@ -135,6 +158,10 @@ function updateKeepalive(activeCount: number): void {
     clearInterval(keepaliveInterval);
     keepaliveInterval = null;
   }
+}
+
+function refreshKeepalive(): void {
+  updateKeepalive(taskManagerActiveCount + memoryUpdaterActiveCount);
 }
 
 // ---------------------------------------------------------------------------
@@ -401,7 +428,39 @@ const taskManager = new BackgroundTaskManager({
   persistTranscript: persistCachedTranscript,
   persistAssistantMessage: upsertCachedChatMessage,
   persistSttProgressMessage: upsertCachedChatMessage,
-  onActiveCountChange: updateKeepalive,
+  onActiveCountChange: (count) => {
+    taskManagerActiveCount = count;
+    refreshKeepalive();
+  },
+});
+
+const historySynchronizer = new BilibiliHistorySynchronizer({
+  loadSettings,
+  updateLastHistorySyncAt,
+  loadWatchHistory,
+  mergeAndSaveCloudHistory,
+});
+
+const memoryUpdater = new CompanionMemoryUpdater({
+  loadSettings,
+  loadVideoCache,
+  loadWatchHistory,
+  markWatchHistoryMemorySummarized,
+  loadCompanionMemory,
+  saveCompanionMemory,
+  fetchPlatformSubtitles: (video) =>
+    video.platform === 'youtube' ? fetchYouTubeSubtitles(video) : fetchBilibiliSubtitles(video),
+  fetchBilibiliMaterials: (video) => fetchBilibiliDanmakuAndComments(video),
+  streamLlm: streamChatCompletion,
+  onActiveCountChange: (count) => {
+    memoryUpdaterActiveCount = count;
+    refreshKeepalive();
+  },
+});
+
+// Trigger periodic Bilibili cloud history sync on browser startup (never eagerly on module import)
+chrome.runtime?.onStartup?.addListener?.(() => {
+  void historySynchronizer.sync({ force: false });
 });
 
 // Clean up ONLY when a tab is actually closed (never on tab switch!)
@@ -595,6 +654,8 @@ async function readBilibiliInitialStateFromTab(tabId: number): Promise<unknown |
               aid?: number | string;
               cid?: number;
               title?: string;
+              desc?: string;
+              desc_v2?: Array<{ raw_text?: string }>;
               duration?: number;
               owner?: { name?: string };
               pages?: Array<{ cid?: number; page?: number; part?: string; duration?: number }>;
@@ -615,6 +676,10 @@ async function readBilibiliInitialStateFromTab(tabId: number): Promise<unknown |
                 aid: vd.aid,
                 cid: vd.cid,
                 title: vd.title,
+                desc: vd.desc,
+                desc_v2: Array.isArray(vd.desc_v2)
+                  ? vd.desc_v2.map((d) => ({ raw_text: d?.raw_text }))
+                  : undefined,
                 duration: vd.duration,
                 owner: vd.owner ? { name: vd.owner.name } : undefined,
                 pages: Array.isArray(vd.pages)
@@ -647,6 +712,7 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
             videoId?: string;
             title?: string;
             author?: string;
+            shortDescription?: string;
             lengthSeconds?: string;
           };
           captions?: {
@@ -699,6 +765,7 @@ async function readYouTubePlayerResponseFromTab(tabId: number): Promise<unknown 
                 videoId: raw.videoDetails.videoId,
                 title: raw.videoDetails.title,
                 author: raw.videoDetails.author,
+                shortDescription: raw.videoDetails.shortDescription,
                 lengthSeconds: raw.videoDetails.lengthSeconds,
               }
             : undefined,
@@ -756,6 +823,7 @@ async function resolveVideoInfoForTab(
   domFallback?: {
     title?: string;
     author?: string;
+    description?: string;
     duration?: number;
     totalPages?: number;
   }
@@ -763,7 +831,9 @@ async function resolveVideoInfoForTab(
   const parsed = parseVideoUrl(url);
   if (!parsed) return null;
 
+  // Periodically sync Bilibili cloud history in background (rate-limited to once per 6h)
   if (parsed.platform === 'bilibili') {
+    void historySynchronizer.sync({ force: false });
     const initialState = await readBilibiliInitialStateFromTab(tabId);
     return resolveBilibiliVideoMetadata(parsed, {
       initialState,
@@ -776,6 +846,7 @@ async function resolveVideoInfoForTab(
   const verifiedYt = pageResp
     ? extractVerifiedYouTubePlayerResponse(pageResp, parsed.rawId)
     : null;
+  const description = sanitizeVideoDescription(verifiedYt?.description || domFallback?.description);
 
   return {
     platform: 'youtube',
@@ -783,6 +854,7 @@ async function resolveVideoInfoForTab(
     rawId: parsed.rawId,
     title: verifiedYt?.title?.trim() || domFallback?.title || parsed.rawId,
     author: verifiedYt?.author?.trim() || domFallback?.author || '',
+    ...(description ? { description } : {}),
     url: buildCanonicalVideoUrl(parsed),
     duration: verifiedYt?.duration ?? domFallback?.duration,
     tabId,
@@ -1012,13 +1084,14 @@ async function decodeBilibiliDanmakuBuffer(buffer: ArrayBuffer): Promise<string>
 
 async function fetchBilibiliDanmakuAndComments(
   video: VideoInfo
-): Promise<{ danmakuItems: DanmakuItem[]; hotComments: HotCommentItem[] }> {
+): Promise<{ danmakuItems: DanmakuItem[]; hotComments: HotCommentItem[]; description?: string }> {
   if (video.platform !== 'bilibili') {
     return { danmakuItems: [], hotComments: [] };
   }
 
   let cid = video.cid;
   let aid = video.aid;
+  let description = sanitizeVideoDescription(video.description);
   if (!cid || !aid) {
     try {
       const resolved = await resolveBilibiliCid(video);
@@ -1029,16 +1102,33 @@ async function fetchBilibiliDanmakuAndComments(
     }
   }
 
-  if (!aid && video.bvid) {
+  if ((!aid || !description) && (video.bvid || aid)) {
     try {
+      const query = video.bvid
+        ? `bvid=${encodeURIComponent(video.bvid)}`
+        : `aid=${encodeURIComponent(aid!)}`;
       const viewResp = await fetch(
-        `https://api.bilibili.com/x/web-interface/view?bvid=${encodeURIComponent(video.bvid)}`,
+        `https://api.bilibili.com/x/web-interface/view?${query}`,
         { credentials: 'include' }
       );
       if (viewResp.ok) {
-        const viewJson = (await viewResp.json()) as { data?: { aid?: number; cid?: number } };
+        const viewJson = (await viewResp.json()) as {
+          data?: {
+            aid?: number;
+            cid?: number;
+            desc?: string;
+            desc_v2?: Array<{ raw_text?: string }>;
+          };
+        };
         if (viewJson.data?.aid) aid = String(viewJson.data.aid);
         if (!cid && viewJson.data?.cid) cid = viewJson.data.cid;
+        if (!description) {
+          const descRaw =
+            viewJson.data?.desc ||
+            viewJson.data?.desc_v2?.map((d) => d?.raw_text || '').join(' ') ||
+            '';
+          description = sanitizeVideoDescription(descRaw);
+        }
       }
     } catch {
       // Best-effort
@@ -1070,31 +1160,42 @@ async function fetchBilibiliDanmakuAndComments(
 
   let hotComments: HotCommentItem[] = [];
   if (aid) {
-    try {
-      const cmtController = new AbortController();
-      const cmtTimer = setTimeout(() => cmtController.abort(), 5000);
+    const replyUrls = [
+      `https://api.bilibili.com/x/v2/reply/main?type=1&oid=${encodeURIComponent(aid)}&mode=3&ps=20`,
+      `https://api.bilibili.com/x/v2/reply?type=1&oid=${encodeURIComponent(aid)}&sort=2&ps=20`,
+    ];
+    for (const url of replyUrls) {
       try {
-        const resp = await fetch(
-          `https://api.bilibili.com/x/v2/reply/main?type=1&oid=${encodeURIComponent(aid)}&mode=3&ps=12`,
-          {
+        const cmtController = new AbortController();
+        const cmtTimer = setTimeout(() => cmtController.abort(), 5000);
+        try {
+          const resp = await fetch(url, {
             credentials: 'include',
             headers: { Accept: 'application/json' },
             signal: cmtController.signal,
+          });
+          if (resp.ok) {
+            const json = await resp.json();
+            const extracted = extractBilibiliHotComments(json, DEFAULT_TOP_COMMENTS_LIMIT);
+            if (extracted.length > 0) {
+              hotComments = extracted;
+              break;
+            }
           }
-        );
-        if (resp.ok) {
-          const json = await resp.json();
-          hotComments = extractBilibiliHotComments(json, 8);
+        } finally {
+          clearTimeout(cmtTimer);
         }
-      } finally {
-        clearTimeout(cmtTimer);
+      } catch {
+        // Try fallback reply endpoint
       }
-    } catch {
-      // Best-effort; never fail danmaku if hot comments are unavailable
     }
   }
 
-  return { danmakuItems, hotComments };
+  return {
+    danmakuItems,
+    hotComments,
+    ...(description ? { description } : {}),
+  };
 }
 
 async function generateCompanionScriptViaLlm(params: {
@@ -1103,9 +1204,12 @@ async function generateCompanionScriptViaLlm(params: {
   persona: CompanionPersona;
   density?: CompanionDensity;
   mode?: 'danmaku' | 'subtitle';
+  description?: string;
   danmakuHighlights: DanmakuHighlight[];
   hotComments: HotCommentItem[];
   transcriptHighlights: TranscriptHighlightWindow[];
+  companionMemory?: string;
+  recentWatchHistory?: RecentWatchHistoryItem[];
   durationSec?: number;
   singleAdHocAtSec?: number;
 }): Promise<CompanionCue[]> {
@@ -1122,22 +1226,48 @@ async function generateCompanionScriptViaLlm(params: {
     durationSec: effDuration,
   });
 
+  // Enrich prompt with persistent companion memory & recent watch history when not provided
+  let companionMemory = params.companionMemory;
+  let recentWatchHistory = params.recentWatchHistory;
+  if (companionMemory === undefined || recentWatchHistory === undefined) {
+    const [settings, rawMemory, rawHistory] = await Promise.all([
+      loadSettings().catch(() => null),
+      loadCompanionMemory().catch(() => ''),
+      loadWatchHistory().catch(() => []),
+    ]);
+    const compact = buildCompactMemoryForCompanionPrompt({
+      memoryMarkdown: rawMemory,
+      recentHistory: rawHistory,
+      currentVideoKey: getVideoKey(params.video),
+      memoryEnabled: settings?.companionMemoryEnabled !== false,
+    });
+    if (companionMemory === undefined) companionMemory = compact.memorySnippet;
+    if (recentWatchHistory === undefined) recentWatchHistory = compact.recentWatchHistory;
+  }
+
+  const description = params.description ?? params.video.description;
   const messages = isSubtitleMode
     ? buildSubtitleCompanionScriptMessages({
         video: params.video,
         persona: params.persona,
         density,
+        description,
         subtitleWindows: params.transcriptHighlights,
         hotComments: params.hotComments,
+        companionMemory,
+        recentWatchHistory,
         durationSec: effDuration,
       })
     : buildCompanionScriptMessages({
         video: params.video,
         persona: params.persona,
         density,
+        description,
         danmakuHighlights: params.danmakuHighlights,
         hotComments: params.hotComments,
         transcriptHighlights: params.transcriptHighlights,
+        companionMemory,
+        recentWatchHistory,
         durationSec: effDuration,
         singleAdHocAtSec: params.singleAdHocAtSec,
       });
@@ -1183,12 +1313,21 @@ async function generateCompanionScriptViaLlm(params: {
         ? `sub_cue_${params.persona}`
         : `cue_${params.persona}`,
     isSubtitleContext: isSubtitleMode,
+    videoTitle: params.video.title,
   });
 
   if (cues.length === 0) {
     throw new Error('模型未能生成有效的陪看台词 JSON');
   }
-  return cues;
+  if (isAdHoc) {
+    return cues;
+  }
+  return ensureOutroCue(cues, {
+    video: { ...params.video, description },
+    persona: params.persona,
+    durationSec: effDuration,
+    isSubtitleContext: isSubtitleMode,
+  });
 }
 
 async function synthesizeCompanionTtsDirect(params: {
@@ -1513,6 +1652,7 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
           ok: true,
           danmakuItems: res.danmakuItems,
           hotComments: res.hotComments,
+          description: res.description,
         })
       )
       .catch((err) =>
@@ -1531,9 +1671,12 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
       persona: rawMessage.persona,
       density: rawMessage.density,
       mode: rawMessage.mode,
+      description: rawMessage.description,
       danmakuHighlights: rawMessage.danmakuHighlights,
       hotComments: rawMessage.hotComments,
       transcriptHighlights: rawMessage.transcriptHighlights,
+      companionMemory: rawMessage.companionMemory,
+      recentWatchHistory: rawMessage.recentWatchHistory,
       durationSec: rawMessage.durationSec,
       singleAdHocAtSec: rawMessage.singleAdHocAtSec,
     })
@@ -1541,6 +1684,42 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
       .catch((err) =>
         sendResponse({
           ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    return true;
+  }
+
+  if (rawMessage.type === 'SYNC_BILIBILI_HISTORY') {
+    historySynchronizer
+      .sync({ force: rawMessage.force })
+      .then((res) => sendResponse(res))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          syncedCount: 0,
+          totalCount: 0,
+          lastSyncAt: null,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    return true;
+  }
+
+  if (rawMessage.type === 'TRIGGER_COMPANION_MEMORY_UPDATE') {
+    memoryUpdater
+      .triggerUpdate({
+        video: rawMessage.video,
+        watchedActiveSec: rawMessage.watchedActiveSec,
+        hotComments: rawMessage.hotComments,
+        danmakuHighlights: rawMessage.danmakuHighlights,
+        transcriptSegments: rawMessage.transcriptSegments,
+      })
+      .then((res) => sendResponse(res))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          updated: false,
           error: err instanceof Error ? err.message : String(err),
         })
       );

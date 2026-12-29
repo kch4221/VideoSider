@@ -8,11 +8,13 @@ import type {
   StartLlmJobResponse,
   StartSttJobResponse,
   SubtitleFetchResponse,
+  SyncBilibiliHistoryResponse,
   TabChannelClientMessage,
   TabChannelServerEvent,
   TabJobStateResponse,
   TestProviderResponse,
   TranscribeVoiceAudioResponse,
+  TriggerCompanionMemoryUpdateResponse,
 } from '../shared/messages';
 import type {
   DanmakuHighlight,
@@ -27,8 +29,10 @@ import type {
   SttAutoFollowUp,
   SttSettings,
   SubtitleTrack,
+  TranscriptSegment,
   VideoInfo,
 } from '../shared/types';
+import type { RecentWatchHistoryItem } from '../shared/watchHistory';
 
 function sendBg<T>(message: BackgroundRequest): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -48,7 +52,13 @@ function sendBg<T>(message: BackgroundRequest): Promise<T> {
 
 export async function resolveTabVideo(
   url: string,
-  domFallback?: { title?: string; author?: string; duration?: number; totalPages?: number }
+  domFallback?: {
+    title?: string;
+    author?: string;
+    description?: string;
+    duration?: number;
+    totalPages?: number;
+  }
 ): Promise<VideoInfo | null> {
   const resp = await sendBg<{ ok: boolean; video?: VideoInfo | null }>({
     type: 'RESOLVE_TAB_VIDEO',
@@ -208,14 +218,37 @@ export async function generateCompanionScript(params: {
   persona: CompanionPersona;
   density?: CompanionDensity;
   mode?: 'danmaku' | 'subtitle';
+  description?: string;
   danmakuHighlights: DanmakuHighlight[];
   hotComments: HotCommentItem[];
   transcriptHighlights: TranscriptHighlightWindow[];
+  companionMemory?: string;
+  recentWatchHistory?: RecentWatchHistoryItem[];
   durationSec?: number;
   singleAdHocAtSec?: number;
 }): Promise<CompanionScriptResponse> {
   return sendBg<CompanionScriptResponse>({
     type: 'GENERATE_COMPANION_SCRIPT',
+    ...params,
+  });
+}
+
+export async function syncBilibiliHistory(force = false): Promise<SyncBilibiliHistoryResponse> {
+  return sendBg<SyncBilibiliHistoryResponse>({
+    type: 'SYNC_BILIBILI_HISTORY',
+    force,
+  });
+}
+
+export async function triggerCompanionMemoryUpdate(params: {
+  video: VideoInfo;
+  watchedActiveSec: number;
+  hotComments?: HotCommentItem[];
+  danmakuHighlights?: DanmakuHighlight[];
+  transcriptSegments?: TranscriptSegment[];
+}): Promise<TriggerCompanionMemoryUpdateResponse> {
+  return sendBg<TriggerCompanionMemoryUpdateResponse>({
+    type: 'TRIGGER_COMPANION_MEMORY_UPDATE',
     ...params,
   });
 }
