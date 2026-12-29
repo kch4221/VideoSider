@@ -169,9 +169,10 @@ describe('BackgroundTaskManager — Tab-Switch & Port-Disconnect Resilience', ()
             job_id: 'job_stt_99',
             status: 'transcribing',
             progress: 65,
-            message: '云端转写中：第 2/3 段…',
+            message: '云端并行转写中：已完成 2/3 段（4 并发）…',
             chunk_current: 2,
             chunk_total: 3,
+            concurrency: 4,
             engine: 'cloud',
             elapsed_sec: 14,
           };
@@ -234,6 +235,7 @@ describe('BackgroundTaskManager — Tab-Switch & Port-Disconnect Resilience', ()
     expect(midState.sttJob?.progress).toBe(65);
     expect(midState.sttJob?.chunkCurrent).toBe(2);
     expect(midState.sttJob?.chunkTotal).toBe(3);
+    expect(midState.sttJob?.concurrency).toBe(4);
 
     // Advance poll 2 -> STT completes AND autoFollowUp LLM runs in background!
     pollGate2.resolve();

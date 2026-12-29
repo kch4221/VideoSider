@@ -497,13 +497,12 @@ def test_volcengine_cloud_stt_long_audio_chunking_offsets_and_progress(
         (120.8, 124.5, "第三段结尾"),
     ]
     assert [msg for _, msg in progress_events] == [
-        "云端转写中：第 1/3 段 (36%)…",
-        "云端转写中：已完成 1/3 段 (56%)…",
-        "云端转写中：第 2/3 段 (56%)…",
-        "云端转写中：已完成 2/3 段 (76%)…",
-        "云端转写中：第 3/3 段 (76%)…",
-        "云端转写中：已完成 3/3 段 (96%)…",
+        "云端并行转写中：已完成 0/3 段（3 并发）…",
+        "云端并行转写中：已完成 1/3 段（3 并发 · 56%）…",
+        "云端并行转写中：已完成 2/3 段（3 并发 · 76%）…",
+        "云端并行转写中：已完成 3/3 段（3 并发 · 96%）…",
     ]
+    assert [pct for pct, _ in progress_events] == [36, 56, 76, 96]
 
 
 @pytest.mark.asyncio
@@ -1380,6 +1379,336 @@ def test_direct_audio_stt_validation_and_invalid_audio_cleanup(tmp_path: Path) -
 
     assert len(failed_temp_dirs) == 1
     assert not failed_temp_dirs[0].exists()
+
+
+def test_parallel_volcengine_sauc_4worker_ordering_and_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from videosider_companion.engines import DEFAULT_CLOUD_STT_CONCURRENCY
+
+    assert DEFAULT_CLOUD_STT_CONCURRENCY == 4
+
+    chunks = []
+    for i in range(6):
+        p = tmp_path / f"chunk_{i:04d}.mp3"
+        p.write_bytes(b"mp3")
+        chunks.append(AudioChunk(path=p, offset_seconds=float(i * 60), duration_seconds=60.0))
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.split_audio_if_needed",
+        lambda *args, **kwargs: chunks,
+    )
+
+    state_lock = threading.Lock()
+    active_count = 0
+    peak_active = 0
+    barrier = threading.Barrier(4, timeout=3.0)
+
+    def fake_sauc_chunk(audio_path: Path, cancel_event=None, **kwargs):
+        nonlocal active_count, peak_active
+        idx = int(audio_path.stem.split("_")[1])
+        with state_lock:
+            active_count += 1
+            peak_active = max(peak_active, active_count)
+        try:
+            if idx < 4:
+                # Guarantee first 4 chunks genuinely execute concurrently
+                barrier.wait()
+            # Reverse sleep so chunks complete out-of-order relative to index 0..5
+            time.sleep((5 - idx) * 0.01)
+            return [TranscriptSegment(start=1.0, end=3.5, text=f"第{idx}段内容")], "zh"
+        finally:
+            with state_lock:
+                active_count -= 1
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.transcribe_volcengine_sauc_chunk",
+        fake_sauc_chunk,
+    )
+
+    progress_log: list[tuple[int, str, int | None, int | None, int | None]] = []
+    cfg = CloudSttConfig(
+        base_url="https://ark.cn-beijing.volces.com/api/plan/v3",
+        api_key="test-ark-key",
+        model="doubao-seed-asr-2.0",
+    )
+    segs, lang = transcribe_cloud_stt(
+        chunks[0].path,
+        tmp_path,
+        cfg,
+        language="zh",
+        progress_callback=lambda pct, msg, cur, tot, conc: progress_log.append(
+            (pct, msg, cur, tot, conc)
+        ),
+    )
+
+    assert peak_active == 4
+    assert lang == "zh"
+    # Strictly deterministic index-slot ordering 0..5 with exact offset alignment
+    assert [(s.start, s.end, s.text) for s in segs] == [
+        (i * 60.0 + 1.0, i * 60.0 + 3.5, f"第{i}段内容") for i in range(6)
+    ]
+    assert progress_log[0][2:] == (0, 6, 4)
+    assert progress_log[-1][2:] == (6, 6, 4)
+    assert progress_log[-1][0] == 96
+
+
+def test_parallel_openai_http_retry_and_deterministic_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    chunks = []
+    for i in range(4):
+        p = tmp_path / f"h_{i}.mp3"
+        p.write_bytes(b"mp3")
+        chunks.append(AudioChunk(path=p, offset_seconds=float(i * 30), duration_seconds=30.0))
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.split_audio_if_needed",
+        lambda *args, **kwargs: chunks,
+    )
+
+    lock = threading.Lock()
+    attempts: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body_text = request.content.decode("latin1")
+        for i in range(4):
+            name = f"h_{i}.mp3"
+            if name in body_text:
+                with lock:
+                    attempts[name] = attempts.get(name, 0) + 1
+                    cur_attempt = attempts[name]
+                # Simulate transient 429 on h_1 and 503 on h_2 first attempt
+                if i == 1 and cur_attempt == 1:
+                    return httpx.Response(429, json={"error": "rate limited"})
+                if i == 2 and cur_attempt == 1:
+                    return httpx.Response(503, json={"error": "temporary outage"})
+                time.sleep((3 - i) * 0.008)
+                return httpx.Response(
+                    200,
+                    json={
+                        "language": "zh",
+                        "segments": [{"start": 0.5, "end": 2.0, "text": f"HTTP段{i}"}],
+                    },
+                )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    cfg = CloudSttConfig(
+        base_url="https://api.openai.com/v1",
+        api_key="test-openai-key",
+        model="whisper-1",
+    )
+    try:
+        segs, lang = transcribe_cloud_stt(
+            chunks[0].path,
+            tmp_path,
+            cfg,
+            http_client=client,
+            retry_base_delay=0.0,
+        )
+    finally:
+        client.close()
+
+    assert lang == "zh"
+    assert attempts["h_1.mp3"] == 2
+    assert attempts["h_2.mp3"] == 2
+    assert [(s.start, s.end, s.text) for s in segs] == [
+        (i * 30.0 + 0.5, i * 30.0 + 2.0, f"HTTP段{i}") for i in range(4)
+    ]
+
+
+def test_parallel_cloud_stt_auth_401_403_fail_fast_and_cancels_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from videosider_companion.engines import CloudSttAuthError
+    from videosider_companion.volcengine_asr import SaucClientError
+
+    chunks = []
+    for i in range(6):
+        p = tmp_path / f"a_{i}.mp3"
+        p.write_bytes(b"mp3")
+        chunks.append(AudioChunk(path=p, offset_seconds=float(i * 60), duration_seconds=60.0))
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.split_audio_if_needed",
+        lambda *args, **kwargs: chunks,
+    )
+
+    # 1. OpenAI HTTP 401 fails immediately with zero retries and prevents queued chunks from running
+    lock = threading.Lock()
+    http_calls = {"n": 0}
+
+    def auth_fail_handler(request: httpx.Request) -> httpx.Response:
+        with lock:
+            http_calls["n"] += 1
+        return httpx.Response(401, json={"error": "invalid api key"})
+
+    client = httpx.Client(transport=httpx.MockTransport(auth_fail_handler))
+    try:
+        with pytest.raises(CloudSttAuthError, match="401"):
+            transcribe_cloud_stt(
+                chunks[0].path,
+                tmp_path,
+                CloudSttConfig(
+                    base_url="https://api.openai.com/v1",
+                    api_key="bad-key",
+                    model="whisper-1",
+                ),
+                http_client=client,
+                max_concurrency=2,
+                retry_base_delay=0.0,
+            )
+    finally:
+        client.close()
+    assert http_calls["n"] <= 2
+
+    # 2. Volcengine SAUC SaucClientError (403/invalid key) cancels sibling workers cleanly
+    sauc_calls = {"n": 0}
+    sibling_entered = threading.Event()
+    sibling_cancelled = threading.Event()
+
+    def fake_sauc_auth_fail(audio_path: Path, cancel_event=None, **kwargs):
+        with lock:
+            sauc_calls["n"] += 1
+            call_id = sauc_calls["n"]
+        if call_id == 1:
+            assert sibling_entered.wait(timeout=2.0)
+            raise SaucClientError("火山方舟语音识别认证或请求失败 (HTTP 403)")
+        sibling_entered.set()
+        for _ in range(100):
+            if cancel_event is not None and cancel_event.is_set():
+                sibling_cancelled.set()
+                raise RuntimeError("cancelled")
+            time.sleep(0.01)
+        return [], "zh"
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.transcribe_volcengine_sauc_chunk",
+        fake_sauc_auth_fail,
+    )
+    with pytest.raises(SaucClientError, match="403"):
+        transcribe_cloud_stt(
+            chunks[0].path,
+            tmp_path,
+            CloudSttConfig(
+                base_url="https://ark.cn-beijing.volces.com/api/plan/v3",
+                api_key="bad-ark-key",
+                model="doubao-seed-asr-2.0",
+            ),
+            max_concurrency=2,
+        )
+    assert sibling_cancelled.is_set()
+    assert sauc_calls["n"] == 2
+
+
+def test_parallel_cloud_stt_cooperative_cancellation_leaves_cache_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from videosider_companion.audio import JobCancelledError
+
+    chunks = []
+    for i in range(6):
+        p = tmp_path / f"c_{i}.mp3"
+        p.write_bytes(b"mp3")
+        chunks.append(AudioChunk(path=p, offset_seconds=float(i * 60), duration_seconds=60.0))
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.split_audio_if_needed",
+        lambda *args, **kwargs: chunks,
+    )
+
+    cancel_ev = threading.Event()
+    started = threading.Event()
+
+    def slow_sauc(audio_path: Path, cancel_event=None, **kwargs):
+        started.set()
+        for _ in range(100):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("任务已取消")
+            time.sleep(0.01)
+        return [TranscriptSegment(start=0.0, end=1.0, text="should not finish")], "zh"
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.transcribe_volcengine_sauc_chunk",
+        slow_sauc,
+    )
+
+    timer = threading.Timer(0.05, cancel_ev.set)
+    timer.start()
+    try:
+        with pytest.raises(JobCancelledError):
+            transcribe_cloud_stt(
+                chunks[0].path,
+                tmp_path,
+                CloudSttConfig(
+                    base_url="https://ark.cn-beijing.volces.com/api/plan/v3",
+                    api_key="test-key",
+                    model="doubao-seed-asr-2.0",
+                ),
+                cancel_event=cancel_ev,
+                max_concurrency=4,
+            )
+    finally:
+        timer.cancel()
+    assert started.is_set()
+
+
+def test_local_mlx_stays_strictly_sequential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    chunks = []
+    for i in range(3):
+        p = tmp_path / f"local_{i}.mp3"
+        p.write_bytes(b"mp3")
+        chunks.append(AudioChunk(path=p, offset_seconds=float(i * 120), duration_seconds=120.0))
+
+    monkeypatch.setattr(
+        "videosider_companion.engines.split_audio_if_needed",
+        lambda *args, **kwargs: chunks,
+    )
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    fake_mod = types.ModuleType("mlx_whisper")
+
+    def fake_transcribe(path: str, **kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.015)
+            return {"language": "zh", "segments": [{"start": 0.0, "end": 2.0, "text": Path(path).stem}]}
+        finally:
+            with lock:
+                active -= 1
+
+    fake_mod.transcribe = fake_transcribe  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mlx_whisper", fake_mod)
+
+    progress_log: list[tuple[int, str, int | None, int | None, int | None]] = []
+    segs, _ = transcribe_local_mlx(
+        chunks[0].path,
+        model_name="mlx-community/whisper-small-mlx",
+        language="zh",
+        work_dir=tmp_path,
+        progress_callback=lambda pct, msg, cur, tot, conc: progress_log.append(
+            (pct, msg, cur, tot, conc)
+        ),
+    )
+
+    assert peak == 1
+    assert [s.text for s in segs] == ["local_0", "local_1", "local_2"]
+    assert all(item[4] == 1 for item in progress_log)
 
 
 

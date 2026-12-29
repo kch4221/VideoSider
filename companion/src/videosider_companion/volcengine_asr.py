@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import random
 import struct
 import subprocess
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .audio import JobCancelledError
 from .models import TranscriptSegment
 
 VOLCENGINE_PLAN_SAUC_NOSTREAM_URL = (
@@ -49,6 +52,31 @@ class SaucClientError(RuntimeError):
 
 class SaucTransientError(RuntimeError):
     """Retryable Volcengine SAUC error (e.g., network drop, timeout, server busy)."""
+
+
+def compute_retry_backoff(attempt: int, base_delay: float) -> float:
+    """Computes exponential retry backoff with gentle multiplicative jitter."""
+    if base_delay <= 0:
+        return 0.0
+    factor = 1 << max(0, min(5, attempt - 1))
+    capped = min(10.0, base_delay * factor)
+    return capped * random.uniform(0.75, 1.25)
+
+
+async def _cancellable_async_sleep(delay: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("任务已取消")
+    if delay <= 0:
+        return
+    remaining = delay
+    while remaining > 0:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已取消")
+        step = min(0.05, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("任务已取消")
 
 
 @dataclass
@@ -312,12 +340,16 @@ async def _transcribe_wav_via_sauc_once(
     recv_timeout: float = VOLCENGINE_SAUC_RECV_TIMEOUT,
     chunk_timeout: float = VOLCENGINE_SAUC_CHUNK_TIMEOUT,
     slice_delay: float = 0.01,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str | None]:
     try:
         import websockets  # type: ignore
         from websockets.exceptions import ConnectionClosedOK  # type: ignore
     except ImportError as exc:
         raise RuntimeError("缺少 websockets 依赖，请在 companion 目录运行 uv sync") from exc
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("任务已取消")
 
     # Skip empty WAV (header-only or empty payload)
     if len(wav_bytes) <= 44:
@@ -399,14 +431,37 @@ async def _transcribe_wav_via_sauc_once(
 
             send_task = asyncio.create_task(sender())
             recv_task = asyncio.create_task(receiver())
+            cancel_task: asyncio.Task[None] | None = None
+
+            async def _watch_cancel() -> None:
+                assert cancel_event is not None
+                while not cancel_event.is_set():
+                    await asyncio.sleep(0.05)
+                raise JobCancelledError("任务已取消")
+
+            if cancel_event is not None:
+                cancel_task = asyncio.create_task(_watch_cancel())
+
+            tasks: set[asyncio.Task[Any]] = {send_task, recv_task}
+            if cancel_task is not None:
+                tasks.add(cancel_task)
+
             try:
                 done, _ = await asyncio.wait(
-                    {send_task, recv_task},
+                    tasks,
                     return_when=asyncio.FIRST_EXCEPTION,
                 )
+                if cancel_task is not None and cancel_task in done:
+                    for t in (send_task, recv_task):
+                        if not t.done():
+                            t.cancel()
+                    return cancel_task.result()  # type: ignore[return-value]
+
                 if recv_task in done:
                     if not send_task.done():
                         send_task.cancel()
+                    if cancel_task is not None and not cancel_task.done():
+                        cancel_task.cancel()
                     try:
                         await send_task
                     except (asyncio.CancelledError, Exception):
@@ -416,6 +471,8 @@ async def _transcribe_wav_via_sauc_once(
                 send_exc = send_task.exception() if not send_task.cancelled() else None
                 if send_exc is not None:
                     recv_task.cancel()
+                    if cancel_task is not None and not cancel_task.done():
+                        cancel_task.cancel()
                     try:
                         await recv_task
                     except (asyncio.CancelledError, Exception):
@@ -424,10 +481,10 @@ async def _transcribe_wav_via_sauc_once(
 
                 return await recv_task
             finally:
-                for task in (send_task, recv_task):
+                for task in tasks:
                     if not task.done():
                         task.cancel()
-                for task in (send_task, recv_task):
+                for task in tasks:
                     try:
                         await task
                     except (asyncio.CancelledError, Exception):
@@ -453,6 +510,7 @@ async def _transcribe_wav_via_sauc_async(
     recv_timeout: float = VOLCENGINE_SAUC_RECV_TIMEOUT,
     chunk_timeout: float = VOLCENGINE_SAUC_CHUNK_TIMEOUT,
     slice_delay: float = 0.01,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str | None]:
     try:
         from websockets.exceptions import WebSocketException  # type: ignore
@@ -463,6 +521,8 @@ async def _transcribe_wav_via_sauc_async(
     last_error: Exception | None = None
 
     for attempt in range(1, attempts + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("任务已取消")
         try:
             return await _transcribe_wav_via_sauc_once(
                 wav_bytes=wav_bytes,
@@ -476,8 +536,9 @@ async def _transcribe_wav_via_sauc_async(
                 recv_timeout=recv_timeout,
                 chunk_timeout=chunk_timeout,
                 slice_delay=slice_delay,
+                cancel_event=cancel_event,
             )
-        except SaucClientError:
+        except (JobCancelledError, SaucClientError):
             raise
         except (SaucTransientError, TimeoutError, asyncio.TimeoutError, OSError, WebSocketException) as exc:
             http_status = _extract_ws_http_status(exc)
@@ -491,9 +552,8 @@ async def _transcribe_wav_via_sauc_async(
                 break
             if on_retry is not None:
                 on_retry(attempt, attempts, exc)
-            delay = retry_base_delay * attempt
-            if delay > 0:
-                await asyncio.sleep(delay)
+            delay = compute_retry_backoff(attempt, retry_base_delay)
+            await _cancellable_async_sleep(delay, cancel_event)
 
     detail = str(last_error) if last_error else "未知连接错误"
     if isinstance(last_error, (TimeoutError, asyncio.TimeoutError)) and not detail:
@@ -511,8 +571,13 @@ def transcribe_volcengine_sauc_chunk(
     max_retries: int = VOLCENGINE_SAUC_MAX_RETRIES,
     retry_base_delay: float = VOLCENGINE_SAUC_RETRY_BASE_DELAY,
     on_retry: Callable[[int, int, Exception], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> tuple[list[TranscriptSegment], str | None]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("任务已取消")
     wav_bytes = convert_audio_to_16k_wav_bytes(audio_path)
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("任务已取消")
     ws_url = resolve_volcengine_sauc_url(base_url)
     resource_id = resolve_volcengine_resource_id(model)
     return asyncio.run(
@@ -526,5 +591,6 @@ def transcribe_volcengine_sauc_chunk(
             max_retries=max_retries,
             retry_base_delay=retry_base_delay,
             on_retry=on_retry,
+            cancel_event=cancel_event,
         )
     )

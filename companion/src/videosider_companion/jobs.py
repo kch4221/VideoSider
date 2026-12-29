@@ -53,6 +53,7 @@ class JobRecord:
     result: TranscriptionResult | None = None
     chunk_current: int | None = None
     chunk_total: int | None = None
+    concurrency: int | None = None
     engine: SttEngineType = "local"
     platform: str = ""
     video_id: str = ""
@@ -77,6 +78,7 @@ class JobRecord:
             result=self.result,
             chunk_current=self.chunk_current,
             chunk_total=self.chunk_total,
+            concurrency=self.concurrency,
             elapsed_sec=elapsed,
             engine=self.engine,
         )
@@ -217,6 +219,7 @@ class JobManager:
                 msg: str,
                 chunk_current: int | None = None,
                 chunk_total: int | None = None,
+                concurrency: int | None = None,
             ) -> None:
                 if rec.cancel_event.is_set():
                     raise JobCancelledError("任务已取消")
@@ -227,6 +230,8 @@ class JobManager:
                     rec.chunk_current = chunk_current
                 if chunk_total is not None:
                     rec.chunk_total = chunk_total
+                if concurrency is not None:
+                    rec.concurrency = concurrency
 
             if req.engine == "local":
                 rec.message = f"正在使用本地 mlx-whisper ({req.local_model}) 转写…"
@@ -235,6 +240,8 @@ class JobManager:
                     local_kwargs["work_dir"] = temp_dir
                 if _supports_kwarg(self.local_transcriber, "progress_callback"):
                     local_kwargs["progress_callback"] = on_transcribe_progress
+                if _supports_kwarg(self.local_transcriber, "cancel_event"):
+                    local_kwargs["cancel_event"] = rec.cancel_event
 
                 segments, language = await asyncio.to_thread(
                     self.local_transcriber,
@@ -250,6 +257,8 @@ class JobManager:
                 cloud_kwargs: dict[str, object] = {}
                 if _supports_kwarg(self.cloud_transcriber, "progress_callback"):
                     cloud_kwargs["progress_callback"] = on_transcribe_progress
+                if _supports_kwarg(self.cloud_transcriber, "cancel_event"):
+                    cloud_kwargs["cancel_event"] = rec.cancel_event
 
                 segments, language = await asyncio.to_thread(
                     self.cloud_transcriber,

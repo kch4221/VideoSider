@@ -492,6 +492,7 @@ export class BackgroundTaskManager {
       snapshot.error = resp.error ?? null;
       if (resp.chunk_current !== undefined) snapshot.chunkCurrent = resp.chunk_current;
       if (resp.chunk_total !== undefined) snapshot.chunkTotal = resp.chunk_total;
+      if (resp.concurrency !== undefined) snapshot.concurrency = resp.concurrency;
       const localElapsed = Math.max(0, Math.floor((this.now() - snapshot.startedAt) / 1000));
       const serverElapsed =
         typeof resp.elapsed_sec === 'number' && Number.isFinite(resp.elapsed_sec)
@@ -602,6 +603,7 @@ export class BackgroundTaskManager {
             engine: snapshot.engine,
             chunkCurrent: snapshot.chunkCurrent,
             chunkTotal: snapshot.chunkTotal,
+            concurrency: snapshot.concurrency,
             elapsedSec: snapshot.elapsedSec,
             segmentCount: transcript.segments.length,
             sourceLabel: transcript.sourceLabel,

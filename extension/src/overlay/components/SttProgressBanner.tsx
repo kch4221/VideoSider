@@ -8,6 +8,7 @@ export interface SttProgressBannerProps {
   message: string | null;
   chunkCurrent?: number | null;
   chunkTotal?: number | null;
+  concurrency?: number | null;
   elapsedSec: number;
   engineLabel: string;
   engine: SttEngine;
@@ -40,6 +41,7 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
   message,
   chunkCurrent,
   chunkTotal,
+  concurrency,
   elapsedSec,
   engineLabel,
   engine,
@@ -47,7 +49,15 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
 }) => {
   const clampedPct = Math.max(2, Math.min(100, Math.round(progress)));
   const stageLabel = STT_STAGE_LABELS[status] ?? '处理中';
-  const showChunks = Boolean(chunkTotal && chunkTotal > 1 && chunkCurrent && chunkCurrent > 0);
+  const showChunks = Boolean(
+    chunkTotal && chunkTotal > 1 && chunkCurrent !== null && chunkCurrent !== undefined
+  );
+  const chunkBadgeText =
+    concurrency && concurrency > 1
+      ? `已完成 ${chunkCurrent}/${chunkTotal} 段 · ${concurrency}并发`
+      : chunkCurrent && chunkCurrent > 0
+        ? `第 ${chunkCurrent}/${chunkTotal} 段`
+        : '';
 
   return (
     <div
@@ -70,9 +80,9 @@ export const SttProgressBanner: React.FC<SttProgressBannerProps> = ({
           <span className="shrink-0 rounded bg-white/80 px-1.5 py-0.5 text-[10px] font-medium text-brand-700 ring-1 ring-inset ring-brand-200/80 dark:bg-slate-800/90 dark:text-brand-200 dark:ring-brand-500/30">
             {stageLabel}
           </span>
-          {showChunks && (
+          {showChunks && chunkBadgeText && (
             <span className="shrink-0 rounded bg-brand-600/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-700 dark:bg-brand-400/15 dark:text-brand-200">
-              第 {chunkCurrent}/{chunkTotal} 段
+              {chunkBadgeText}
             </span>
           )}
         </div>

@@ -775,8 +775,17 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             // Live running in-chat STT progress bar
             const stageLabel = STT_STAGE_LABELS[p.status] ?? '处理中';
             const showChunks = Boolean(
-              p.chunkTotal && p.chunkTotal > 1 && p.chunkCurrent && p.chunkCurrent > 0
+              p.chunkTotal &&
+                p.chunkTotal > 1 &&
+                p.chunkCurrent !== null &&
+                p.chunkCurrent !== undefined
             );
+            const chunkBadgeText =
+              p.concurrency && p.concurrency > 1
+                ? `已完成 ${p.chunkCurrent}/${p.chunkTotal} 段 · ${p.concurrency}并发`
+                : p.chunkCurrent && p.chunkCurrent > 0
+                  ? `第 ${p.chunkCurrent}/${p.chunkTotal} 段`
+                  : '';
 
             return (
               <div key={msg.id} className="flex justify-start" role="status" aria-live="polite">
@@ -796,9 +805,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                       <span className="shrink-0 rounded bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-brand-700 ring-1 ring-inset ring-brand-200 dark:bg-slate-800 dark:text-brand-200 dark:ring-brand-500/30">
                         {stageLabel}
                       </span>
-                      {showChunks && (
+                      {showChunks && chunkBadgeText && (
                         <span className="shrink-0 rounded bg-brand-600/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand-700 dark:bg-brand-400/15 dark:text-brand-200">
-                          第 {p.chunkCurrent}/{p.chunkTotal} 段
+                          {chunkBadgeText}
                         </span>
                       )}
                     </div>

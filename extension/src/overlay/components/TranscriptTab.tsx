@@ -122,6 +122,7 @@ export const TranscriptTab: React.FC<TranscriptTabProps> = ({
           message={sttJob.message}
           chunkCurrent={sttJob.chunkCurrent}
           chunkTotal={sttJob.chunkTotal}
+          concurrency={sttJob.concurrency}
           elapsedSec={sttJob.elapsedSec}
           engine={sttJob.engine}
           engineLabel={getSttEngineDisplayLabel(sttSettings, sttJob.engine)}

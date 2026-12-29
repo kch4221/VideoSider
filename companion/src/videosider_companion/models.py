@@ -76,6 +76,7 @@ class JobStateResponse(BaseModel):
     result: TranscriptionResult | None = None
     chunk_current: int | None = None
     chunk_total: int | None = None
+    concurrency: int | None = None
     elapsed_sec: float = 0.0
     engine: SttEngineType | None = None
 

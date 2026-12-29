@@ -104,6 +104,7 @@ export interface SttProgressPayload {
   engine: SttEngine;
   chunkCurrent?: number | null;
   chunkTotal?: number | null;
+  concurrency?: number | null;
   elapsedSec: number;
   error?: string | null;
   segmentCount?: number;
@@ -221,6 +222,7 @@ export interface CompanionJobResponse {
   error?: string | null;
   chunk_current?: number | null;
   chunk_total?: number | null;
+  concurrency?: number | null;
   elapsed_sec?: number;
   engine?: SttEngine | null;
   result?: {
@@ -270,6 +272,7 @@ export interface SttJobSnapshot {
   error?: string | null;
   chunkCurrent?: number | null;
   chunkTotal?: number | null;
+  concurrency?: number | null;
   elapsedSec: number;
   engine: SttEngine;
   startedAt: number;

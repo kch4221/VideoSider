@@ -173,6 +173,7 @@ function buildSttProgressChatMessage(job: SttJobSnapshot): ChatMessage {
       engine: job.engine,
       chunkCurrent: job.chunkCurrent,
       chunkTotal: job.chunkTotal,
+      concurrency: job.concurrency,
       elapsedSec: job.elapsedSec,
       error: job.error,
       segmentCount: job.transcript?.segments.length,
