@@ -1,8 +1,27 @@
+import { sanitizeVideoDescription } from './danmaku';
 import {
   extractTracksFromYtPlayerResponse,
   type ParsedVideoUrl,
 } from './transcript';
 import type { SubtitleTrack, VideoInfo } from './types';
+
+function extractBilibiliDescription(data?: {
+  desc?: string;
+  desc_v2?: Array<{ raw_text?: string }>;
+}): string {
+  if (!data) return '';
+  const direct = sanitizeVideoDescription(data.desc);
+  if (direct && direct !== '-') return direct;
+  if (Array.isArray(data.desc_v2) && data.desc_v2.length > 0) {
+    const joined = data.desc_v2
+      .map((item) => (typeof item?.raw_text === 'string' ? item.raw_text : ''))
+      .filter(Boolean)
+      .join(' ');
+    const cleaned = sanitizeVideoDescription(joined);
+    if (cleaned && cleaned !== '-') return cleaned;
+  }
+  return '';
+}
 
 export interface BilibiliInitialStateSlice {
   bvid?: string;
@@ -14,6 +33,8 @@ export interface BilibiliInitialStateSlice {
     aid?: number | string;
     cid?: number;
     title?: string;
+    desc?: string;
+    desc_v2?: Array<{ raw_text?: string }>;
     duration?: number;
     owner?: { name?: string };
     pages?: Array<{ cid?: number; page?: number; part?: string; duration?: number }>;
@@ -26,6 +47,7 @@ export interface VerifiedBilibiliMetadata {
   cid?: number;
   title: string;
   author: string;
+  description?: string;
   duration?: number;
   totalPages?: number;
 }
@@ -121,12 +143,15 @@ export function extractVerifiedBilibiliInitialState(
     return null;
   }
 
+  const description = extractBilibiliDescription(vd);
+
   return {
     bvid: stateBvid || parsed.bvid,
     aid: stateAid || parsed.aid,
     cid,
     title,
     author: (vd?.owner?.name || '').trim(),
+    ...(description ? { description } : {}),
     duration: pageDuration ?? (typeof vd?.duration === 'number' && vd.duration > 0 ? vd.duration : undefined),
     totalPages: pages.length > 1 ? pages.length : undefined,
   };
@@ -140,7 +165,13 @@ export async function resolveBilibiliVideoMetadata(
   parsed: ParsedVideoUrl,
   options?: {
     initialState?: unknown;
-    domFallback?: { title?: string; author?: string; duration?: number; totalPages?: number };
+    domFallback?: {
+      title?: string;
+      author?: string;
+      description?: string;
+      duration?: number;
+      totalPages?: number;
+    };
     tabId?: number;
     fetchImpl?: typeof fetch;
   }
@@ -153,6 +184,8 @@ export async function resolveBilibiliVideoMetadata(
   if (fromState) {
     const canonicalBvid = fromState.bvid ?? parsed.bvid;
     const canonicalAid = fromState.aid ?? parsed.aid;
+    const description =
+      fromState.description || sanitizeVideoDescription(options?.domFallback?.description);
     return {
       platform: 'bilibili',
       videoId: parsed.videoId,
@@ -164,6 +197,7 @@ export async function resolveBilibiliVideoMetadata(
       totalPages: fromState.totalPages,
       title: fromState.title,
       author: fromState.author,
+      ...(description ? { description } : {}),
       url: buildCanonicalVideoUrl({
         platform: 'bilibili',
         rawId: parsed.rawId,
@@ -194,6 +228,8 @@ export async function resolveBilibiliVideoMetadata(
             aid?: number;
             cid?: number;
             title?: string;
+            desc?: string;
+            desc_v2?: Array<{ raw_text?: string }>;
             duration?: number;
             owner?: { name?: string };
             pages?: Array<{ cid?: number; page?: number; part?: string; duration?: number }>;
@@ -237,6 +273,10 @@ export async function resolveBilibiliVideoMetadata(
               : undefined) ??
             (typeof data.duration === 'number' && data.duration > 0 ? data.duration : undefined);
 
+          const description =
+            extractBilibiliDescription(data) ||
+            sanitizeVideoDescription(options?.domFallback?.description);
+
           return {
             platform: 'bilibili',
             videoId: parsed.videoId,
@@ -248,6 +288,7 @@ export async function resolveBilibiliVideoMetadata(
             totalPages: pages.length > 1 ? pages.length : undefined,
             title: (data.title || '').trim() || parsed.rawId,
             author: (data.owner?.name || '').trim(),
+            ...(description ? { description } : {}),
             url: buildCanonicalVideoUrl({
               platform: 'bilibili',
               rawId: parsed.rawId,
@@ -271,6 +312,7 @@ export async function resolveBilibiliVideoMetadata(
           code?: number;
           result?: {
             season_title?: string;
+            evaluate?: string;
             episodes?: Array<{
               id?: number;
               cid?: number;
@@ -287,6 +329,9 @@ export async function resolveBilibiliVideoMetadata(
           const title =
             (ep.share_copy || ep.long_title || json.result?.season_title || '').trim() ||
             parsed.rawId;
+          const description = sanitizeVideoDescription(
+            json.result?.evaluate || options?.domFallback?.description
+          );
           return {
             platform: 'bilibili',
             videoId: parsed.videoId,
@@ -297,6 +342,7 @@ export async function resolveBilibiliVideoMetadata(
             page: 1,
             title,
             author: (json.result?.season_title || '').trim(),
+            ...(description ? { description } : {}),
             url: buildCanonicalVideoUrl(parsed),
             duration: typeof ep.duration === 'number' && ep.duration > 0 ? ep.duration / 1000 : undefined,
             tabId: options?.tabId,
@@ -309,6 +355,7 @@ export async function resolveBilibiliVideoMetadata(
   }
 
   // 3. Fallback when network is unavailable (no unverified cid!)
+  const fallbackDesc = sanitizeVideoDescription(options?.domFallback?.description);
   return {
     platform: 'bilibili',
     videoId: parsed.videoId,
@@ -319,6 +366,7 @@ export async function resolveBilibiliVideoMetadata(
     totalPages: options?.domFallback?.totalPages,
     title: options?.domFallback?.title?.trim() || parsed.rawId,
     author: options?.domFallback?.author?.trim() || '',
+    ...(fallbackDesc ? { description: fallbackDesc } : {}),
     url: buildCanonicalVideoUrl(parsed),
     duration: options?.domFallback?.duration,
     tabId: options?.tabId,
@@ -337,6 +385,7 @@ export function extractVerifiedYouTubePlayerResponse(
   videoId: string;
   title?: string;
   author?: string;
+  description?: string;
   duration?: number;
 } | null {
   const extracted = extractTracksFromYtPlayerResponse(playerResponse);
@@ -348,6 +397,7 @@ export function extractVerifiedYouTubePlayerResponse(
     videoId: extracted.videoId,
     title: extracted.title,
     author: extracted.author,
+    ...(extracted.description ? { description: extracted.description } : {}),
     duration: extracted.duration,
   };
 }

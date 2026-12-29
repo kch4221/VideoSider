@@ -61,6 +61,9 @@ export interface TranscriptHighlightWindow {
 
 export const MIN_USABLE_DANMAKU_COUNT = 5;
 export const MIN_DANMAKU_WINDOWS = 2;
+export const MAX_VIDEO_DESCRIPTION_CHARS = 480;
+export const DEFAULT_TOP_COMMENTS_LIMIT = 10;
+export const MAX_HOT_COMMENT_CHARS = 100;
 
 const DANMAKU_TAG_RE = /<d\s+[^>]*p="([^"]+)"[^>]*>([\s\S]*?)<\/d>/gi;
 const URL_RE = /(?:https?:\/\/|www\.|\b[a-z0-9-]+\.(?:com|cn|tv|net|org)\b)/i;
@@ -459,13 +462,110 @@ interface BilibiliReplyNode {
   member?: { uname?: string };
 }
 
-export function extractBilibiliHotComments(apiJson: unknown, limit = 8): HotCommentItem[] {
+export function sanitizeVideoDescription(
+  raw?: string | null,
+  maxLen = MAX_VIDEO_DESCRIPTION_CHARS
+): string {
+  if (!raw || typeof raw !== 'string') return '';
+  const safeMax = Math.max(0, Math.floor(maxLen));
+  if (safeMax === 0) return '';
+
+  const cleanedRaw = raw
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u200b-\u200f\ufeff]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n');
+
+  const rawLines = cleanedRaw
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter((line) => line.length > 0);
+  if (rawLines.length === 0) return '';
+
+  const nonUrlLines = rawLines.filter((line) => !/^(?:https?:\/\/|www\.)\S+$/i.test(line));
+  const chosenLines = nonUrlLines.length > 0 ? nonUrlLines : rawLines;
+  const joined = chosenLines.join('\n').replace(/\n{2,}/g, '\n').trim();
+  if (joined.length <= safeMax) return joined;
+
+  const limit = Math.max(1, safeMax - 3);
+  const window = joined.slice(0, limit);
+  const cut = Math.max(
+    window.lastIndexOf('\n'),
+    window.lastIndexOf('。'),
+    window.lastIndexOf('！'),
+    window.lastIndexOf('？'),
+    window.lastIndexOf('；'),
+    window.lastIndexOf('，'),
+    window.lastIndexOf('. '),
+    window.lastIndexOf('! '),
+    window.lastIndexOf('? ')
+  );
+  const base = cut >= Math.floor(limit * 0.6) ? window.slice(0, cut + 1).trim() : window.trim();
+  return `${base}...`;
+}
+
+export function parseYouTubeLikeCount(raw?: string | null): number {
+  if (!raw || typeof raw !== 'string') return 0;
+  const normalized = raw.replace(/[\s,]+/g, '').trim();
+  if (!normalized) return 0;
+  const match = normalized.match(/^([\d]+(?:\.[\d]+)?)([kKmMbB万亿])?/);
+  if (!match) return 0;
+  const value = Number.parseFloat(match[1]);
+  if (!Number.isFinite(value) || value < 0) return 0;
+  const unit = match[2];
+  let mult = 1;
+  if (unit === 'k' || unit === 'K') mult = 1_000;
+  else if (unit === 'm' || unit === 'M') mult = 1_000_000;
+  else if (unit === 'b' || unit === 'B') mult = 1_000_000_000;
+  else if (unit === '万') mult = 10_000;
+  else if (unit === '亿') mult = 100_000_000;
+  return Math.round(value * mult);
+}
+
+function trimCommentText(raw: string, maxLen = MAX_HOT_COMMENT_CHARS): string {
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (clean.length <= maxLen) return clean;
+  const cutLen = Math.max(1, maxLen - 3);
+  return `${clean.slice(0, cutLen).trim()}...`;
+}
+
+export function normalizeHotComments(
+  items: HotCommentItem[],
+  limit = DEFAULT_TOP_COMMENTS_LIMIT
+): HotCommentItem[] {
+  if (!Array.isArray(items) || items.length === 0 || limit <= 0) return [];
+  const seen = new Set<string>();
+  const out: HotCommentItem[] = [];
+  for (const item of items) {
+    if (!item || typeof item.text !== 'string') continue;
+    const rawTrimmed = item.text.replace(/\s+/g, ' ').trim();
+    if (rawTrimmed.length < 3) continue;
+    const text = trimCommentText(rawTrimmed, MAX_HOT_COMMENT_CHARS);
+    const dedupeKey = text.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const likes =
+      typeof item.likes === 'number' && Number.isFinite(item.likes) ? Math.max(0, Math.round(item.likes)) : 0;
+    const author =
+      typeof item.author === 'string' && item.author.trim() ? item.author.trim() : undefined;
+    out.push({ text, likes, ...(author ? { author } : {}) });
+  }
+  out.sort((a, b) => b.likes - a.likes);
+  return out.slice(0, Math.max(0, limit));
+}
+
+export function extractBilibiliHotComments(
+  apiJson: unknown,
+  limit = DEFAULT_TOP_COMMENTS_LIMIT
+): HotCommentItem[] {
   if (!apiJson || typeof apiJson !== 'object') return [];
   const data = (apiJson as { data?: Record<string, unknown> }).data;
   if (!data || typeof data !== 'object') return [];
 
   const buckets = [data.top_replies, data.hots, data.replies];
-  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
   const comments: HotCommentItem[] = [];
 
   for (const list of buckets) {
@@ -477,22 +577,20 @@ export function extractBilibiliHotComments(apiJson: unknown, limit = 8): HotComm
         typeof node.content?.message === 'string'
           ? node.content.message.replace(/\s+/g, ' ').trim()
           : '';
-      if (msg.length < 4) continue;
-      const truncated = msg.length > 120 ? `${msg.slice(0, 117)}...` : msg;
-      const dedupeKey = node.rpid !== undefined ? `id:${node.rpid}` : `tx:${truncated}`;
-      if (seenKeys.has(dedupeKey) || seenKeys.has(`tx:${truncated}`)) continue;
-      seenKeys.add(dedupeKey);
-      seenKeys.add(`tx:${truncated}`);
-
+      if (msg.length < 3) continue;
+      if (node.rpid !== undefined) {
+        const idKey = `id:${node.rpid}`;
+        if (seenIds.has(idKey)) continue;
+        seenIds.add(idKey);
+      }
       const likes =
         typeof node.like === 'number' && Number.isFinite(node.like) ? Math.max(0, node.like) : 0;
       const author = typeof node.member?.uname === 'string' ? node.member.uname.trim() : undefined;
-      comments.push({ text: truncated, likes, author });
+      comments.push({ text: msg, likes, author });
     }
   }
 
-  comments.sort((a, b) => b.likes - a.likes);
-  return comments.slice(0, Math.max(0, limit));
+  return normalizeHotComments(comments, limit);
 }
 
 export interface SelectTranscriptHighlightsOptions {

@@ -32,6 +32,7 @@
     "https://*.youtube.com/*",
     "https://youtu.be/*",
     "https://*.bilibili.com/*",
+    "https://api.bilibili.com/*",
     "https://comment.bilibili.com/*",
     "https://*.hdslb.com/*",
     "https://ark.cn-beijing.volces.com/*",

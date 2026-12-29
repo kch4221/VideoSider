@@ -1,3 +1,4 @@
+import { sanitizeVideoDescription } from './danmaku';
 import { md5 } from './md5';
 import { formatTimestamp } from './timestamps';
 import type { Platform, SubtitleTrack, TranscriptSegment, TranscriptSource } from './types';
@@ -325,6 +326,7 @@ interface RawYtPlayerResponse {
     videoId?: string;
     title?: string;
     author?: string;
+    shortDescription?: string;
     lengthSeconds?: string;
   };
   captions?: {
@@ -339,6 +341,7 @@ export function extractTracksFromYtPlayerResponse(playerResponse: unknown): {
   videoId?: string;
   title?: string;
   author?: string;
+  description?: string;
   duration?: number;
 } {
   if (!playerResponse || typeof playerResponse !== 'object') {
@@ -376,11 +379,14 @@ export function extractTracksFromYtPlayerResponse(playerResponse: unknown): {
     ? Number.parseFloat(resp.videoDetails.lengthSeconds)
     : undefined;
 
+  const description = sanitizeVideoDescription(resp.videoDetails?.shortDescription);
+
   return {
     tracks,
     videoId: resp.videoDetails?.videoId,
     title: resp.videoDetails?.title,
     author: resp.videoDetails?.author,
+    ...(description ? { description } : {}),
     duration: Number.isFinite(lengthSeconds) ? lengthSeconds : undefined,
   };
 }

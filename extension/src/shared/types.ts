@@ -36,6 +36,7 @@ export interface VideoInfo {
   totalPages?: number;
   title: string;
   author: string;
+  description?: string;
   url: string;
   duration?: number;
   tabId?: number;
@@ -177,6 +178,10 @@ export interface AppSettings {
   bilibiliTheme: BilibiliThemeSettings;
   live2dCompanion: Live2DCompanionSettings;
   volcengineArk?: VolcengineArkUnifiedConfig;
+  companionMemoryEnabled: boolean;
+  memoryWatchThresholdMinutes: number;
+  syncBilibiliHistory: boolean;
+  lastHistorySyncAt?: number | null;
 }
 
 export interface FloatingCardGeometry {

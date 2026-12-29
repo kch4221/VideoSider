@@ -1,4 +1,11 @@
 import {
+  DEFAULT_TOP_COMMENTS_LIMIT,
+  normalizeHotComments,
+  parseYouTubeLikeCount,
+  sanitizeVideoDescription,
+  type HotCommentItem,
+} from '../shared/danmaku';
+import {
   captureVideoFrameWithFallback,
   type CapturedFrameResult,
   type VideoLikeElement,
@@ -68,6 +75,7 @@ export function extractVideoInfoFromDom(): VideoInfo | null {
 
   let title = '';
   let author = '';
+  let description = '';
   let totalPages: number | undefined;
 
   if (parsed.platform === 'youtube') {
@@ -82,6 +90,13 @@ export function extractVideoInfoFromDom(): VideoInfo | null {
       document.querySelector('#owner #channel-name a') ||
       document.querySelector('ytd-reel-video-renderer[is-active] ytd-channel-name a');
     author = authorEl?.textContent?.trim() || '';
+
+    const descEl =
+      document.querySelector('ytd-watch-metadata #description-inline-expander yt-attributed-string') ||
+      document.querySelector('#description-inline-expander') ||
+      document.querySelector('ytd-text-inline-expander #snippet-text');
+    const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+    description = sanitizeVideoDescription(descEl?.textContent || metaDesc);
   } else {
     const titleEl =
       document.querySelector('h1.video-title') ||
@@ -95,6 +110,13 @@ export function extractVideoInfoFromDom(): VideoInfo | null {
       document.querySelector('a.up-name') ||
       document.querySelector('.membersinfo-upcard .staff-name');
     author = authorEl?.textContent?.trim() || '';
+
+    const descEl =
+      document.querySelector('.basic-desc-info .desc-info-text') ||
+      document.querySelector('#v_desc .desc-info-text') ||
+      document.querySelector('.video-desc-container .desc-info-text') ||
+      document.querySelector('.desc-info-text');
+    description = sanitizeVideoDescription(descEl?.textContent || '');
 
     const partItems = document.querySelectorAll('.video-pod__list .pod-item, .list-box li');
     if (partItems.length > 1) {
@@ -118,9 +140,40 @@ export function extractVideoInfoFromDom(): VideoInfo | null {
     totalPages,
     title: title || parsed.rawId,
     author,
+    ...(description ? { description } : {}),
     url: buildCanonicalVideoUrl(parsed),
     duration,
   };
+}
+
+/**
+ * Opportunistically collect already-rendered YouTube comments from the page DOM.
+ * Never scrolls, fetches, or blocks if the comment section has not loaded yet.
+ */
+export function extractYouTubeDomComments(
+  doc: Document = document,
+  limit = DEFAULT_TOP_COMMENTS_LIMIT
+): HotCommentItem[] {
+  try {
+    const nodes = Array.from(
+      doc.querySelectorAll('ytd-comment-thread-renderer, ytd-comment-view-model')
+    );
+    if (nodes.length === 0) return [];
+    const collected: HotCommentItem[] = [];
+    for (const node of nodes.slice(0, Math.max(limit * 3, 24))) {
+      const textEl = node.querySelector('#content-text, .yt-core-attributed-string');
+      const text = textEl?.textContent?.replace(/\s+/g, ' ').trim() || '';
+      if (!text) continue;
+      const likeEl = node.querySelector('#vote-count-middle, #vote-count-left');
+      const likes = parseYouTubeLikeCount(likeEl?.textContent || '');
+      const authorEl = node.querySelector('#author-text, a#author-text span');
+      const author = authorEl?.textContent?.trim() || undefined;
+      collected.push({ text, likes, author });
+    }
+    return normalizeHotComments(collected, limit);
+  } catch {
+    return [];
+  }
 }
 
 export function readVideoPlaybackState(video: HTMLVideoElement | null): VideoPlaybackState {
@@ -180,6 +233,7 @@ export interface VideoPlaybackSubscriptionCallbacks {
   onPause?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
   onPlay?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
   onSeeked?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
+  onEnded?: (state: VideoPlaybackState, video: HTMLVideoElement) => void;
 }
 
 export interface VideoPlaybackSubscriptionOptions {
@@ -262,6 +316,14 @@ export function subscribeToVideoPlayback(
     callbacks.onUpdate(st);
     callbacks.onSeeked?.(st, boundVideo);
   };
+  const handleEnded = () => {
+    if (disposed || !boundVideo) return;
+    const st = readVideoPlaybackState(boundVideo);
+    lastEmitTs = Date.now();
+    lastEmittedState = st;
+    callbacks.onUpdate(st);
+    callbacks.onEnded?.(st, boundVideo);
+  };
 
   const detach = () => {
     if (!boundVideo) return;
@@ -269,6 +331,7 @@ export function subscribeToVideoPlayback(
     boundVideo.removeEventListener('pause', handlePause);
     boundVideo.removeEventListener('play', handlePlay);
     boundVideo.removeEventListener('seeked', handleSeeked);
+    boundVideo.removeEventListener('ended', handleEnded);
     boundVideo.removeEventListener('loadeddata', handleLoaded);
     boundVideo.removeEventListener('loadedmetadata', handleLoaded);
     boundVideo = null;
@@ -288,6 +351,7 @@ export function subscribeToVideoPlayback(
       boundVideo.addEventListener('pause', handlePause);
       boundVideo.addEventListener('play', handlePlay);
       boundVideo.addEventListener('seeked', handleSeeked);
+      boundVideo.addEventListener('ended', handleEnded);
       boundVideo.addEventListener('loadeddata', handleLoaded);
       boundVideo.addEventListener('loadedmetadata', handleLoaded);
     }

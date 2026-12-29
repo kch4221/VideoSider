@@ -45,6 +45,13 @@ const MAX_CACHED_COMPANION_SCRIPTS = 20;
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
 export const MAX_PERSISTED_IMAGES_PER_VIDEO = 4;
 export const MAX_PERSISTED_IMAGE_DATA_URL_CHARS = 240_000;
+export const DEFAULT_MEMORY_WATCH_THRESHOLD_MINUTES = 10;
+
+export function normalizeMemoryWatchThresholdMinutes(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_MEMORY_WATCH_THRESHOLD_MINUTES;
+  return Math.max(1, Math.min(120, Math.round(num)));
+}
 
 let cacheWriteQueue: Promise<void> = Promise.resolve();
 
@@ -120,6 +127,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   bilibiliTheme: { ...DEFAULT_BILIBILI_THEME },
   live2dCompanion: { ...DEFAULT_LIVE2D_COMPANION_SETTINGS },
   volcengineArk: { ...DEFAULT_VOLCENGINE_ARK_CONFIG },
+  companionMemoryEnabled: true,
+  memoryWatchThresholdMinutes: DEFAULT_MEMORY_WATCH_THRESHOLD_MINUTES,
+  syncBilibiliHistory: true,
+  lastHistorySyncAt: null,
 };
 
 function normalizeVolcengineArkConfig(
@@ -296,7 +307,31 @@ export async function loadSettings(): Promise<AppSettings> {
     bilibiliTheme,
     live2dCompanion,
     volcengineArk: normalizeVolcengineArkConfig(saved.volcengineArk),
+    companionMemoryEnabled:
+      typeof saved.companionMemoryEnabled === 'boolean'
+        ? saved.companionMemoryEnabled
+        : DEFAULT_SETTINGS.companionMemoryEnabled,
+    memoryWatchThresholdMinutes: normalizeMemoryWatchThresholdMinutes(
+      saved.memoryWatchThresholdMinutes
+    ),
+    syncBilibiliHistory:
+      typeof saved.syncBilibiliHistory === 'boolean'
+        ? saved.syncBilibiliHistory
+        : DEFAULT_SETTINGS.syncBilibiliHistory,
+    lastHistorySyncAt:
+      typeof saved.lastHistorySyncAt === 'number' && Number.isFinite(saved.lastHistorySyncAt)
+        ? saved.lastHistorySyncAt
+        : null,
   };
+}
+
+export async function updateLastHistorySyncAt(timestamp: number): Promise<void> {
+  const safeTs = Number.isFinite(timestamp) && timestamp > 0 ? Math.round(timestamp) : Date.now();
+  const current = await loadSettings();
+  await saveSettings({
+    ...current,
+    lastHistorySyncAt: safeTs,
+  });
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
