@@ -7,7 +7,10 @@ import {
   isDanmakuTooSparseForCompanion,
   isNoiseDanmaku,
   MIN_USABLE_DANMAKU_COUNT,
+  normalizeHotComments,
   parseBilibiliDanmakuXml,
+  parseYouTubeLikeCount,
+  sanitizeVideoDescription,
   selectDanmakuHighlights,
   selectPeakWindowsFromHistogram,
   selectSubtitleCompanionWindows,
@@ -197,14 +200,20 @@ describe('selectDanmakuHighlights & selectPeakWindowsFromHistogram', () => {
   });
 });
 
-describe('extractBilibiliHotComments', () => {
-  it('deduplicates across top_replies, hots, replies and sorts by likes', () => {
+describe('extractBilibiliHotComments, sanitizeVideoDescription & YouTube helpers', () => {
+  it('deduplicates across top_replies, hots, replies, trims to 100 chars, defaults limit to 10, and sorts by likes desc', () => {
+    const longMsg = '这是一条非常非常长的精彩评论内容'.repeat(10);
     const json = {
       data: {
         top_replies: [{ rpid: 1, like: 50, content: { message: '置顶热评一定要看' }, member: { uname: 'UP主' } }],
         hots: [
           { rpid: 2, like: 300, content: { message: '三分钟处我直接笑喷了哈哈' }, member: { uname: '路人甲' } },
           { rpid: 1, like: 50, content: { message: '置顶热评一定要看' }, member: { uname: 'UP主' } },
+          ...Array.from({ length: 10 }, (_, i) => ({
+            rpid: 100 + i,
+            like: 20 + i * 5,
+            content: { message: i === 9 ? longMsg : `高赞评论第 ${i + 1} 条内容很棒` },
+          })),
         ],
         replies: [
           { rpid: 3, like: 120, content: { message: '这个剪辑细节太强了' }, member: { uname: '剪辑党' } },
@@ -213,7 +222,42 @@ describe('extractBilibiliHotComments', () => {
       },
     };
     const comments = extractBilibiliHotComments(json, 5);
-    expect(comments.map((c) => c.likes)).toEqual([300, 120, 50]);
+    expect(comments.map((c) => c.likes)).toEqual([300, 120, 65, 60, 55]);
+
+    const defaultTop10 = extractBilibiliHotComments(json);
+    expect(defaultTop10).toHaveLength(10);
+    expect(defaultTop10[0].likes).toBe(300);
+    expect(defaultTop10.find((c) => c.likes === 65)?.text.length).toBeLessThanOrEqual(100);
+    expect(defaultTop10.find((c) => c.likes === 65)?.text.endsWith('...')).toBe(true);
+  });
+
+  it('sanitizes video description cleanly and trims to 480 chars dropping bare URL lines', () => {
+    const raw = `https://example.com/sponsor\r\n第一行介绍核心主题。\n\n${'补充说明细节内容。'.repeat(70)}`;
+    const cleaned = sanitizeVideoDescription(raw);
+    expect(cleaned).not.toContain('https://example.com/sponsor');
+    expect(cleaned.startsWith('第一行介绍核心主题。')).toBe(true);
+    expect(cleaned.length).toBeLessThanOrEqual(480);
+    expect(cleaned.endsWith('...')).toBe(true);
+  });
+
+  it('parses YouTube like counts and normalizes comments descending', () => {
+    expect(parseYouTubeLikeCount('1.2K')).toBe(1200);
+    expect(parseYouTubeLikeCount('3.4M')).toBe(3400000);
+    expect(parseYouTubeLikeCount('2.5万')).toBe(25000);
+    expect(parseYouTubeLikeCount('1,234')).toBe(1234);
+    expect(parseYouTubeLikeCount('520')).toBe(520);
+    expect(parseYouTubeLikeCount('')).toBe(0);
+
+    const normalized = normalizeHotComments([
+      { text: '低赞评论', likes: 5 },
+      { text: '超高赞评论内容', likes: 500 },
+      { text: '超高赞评论内容', likes: 10 },
+      { text: '短', likes: 999 },
+    ]);
+    expect(normalized).toEqual([
+      { text: '超高赞评论内容', likes: 500 },
+      { text: '低赞评论', likes: 5 },
+    ]);
   });
 });
 

@@ -5,9 +5,11 @@ import {
   buildCompanionScriptMessages,
   buildFallbackCompanionCues,
   buildSubtitleCompanionScriptMessages,
+  computeOutroTriggerSec,
   containsBannedDanmakuMeta,
   containsBannedSubtitleMeta,
   enforceExpressionDiversity,
+  ensureOutroCue,
   getComplementaryExpression,
   mapToValidExpression,
   parseCompanionScriptResponse,
@@ -81,16 +83,16 @@ describe('CompanionDensity budgets & cache keys', () => {
     expect(quiet.minGapSec).toBeGreaterThan(balanced.minGapSec);
   });
 
-  it('includes v3 schema and density in cache keys', () => {
+  it('includes v4 schema and density in cache keys', () => {
     const kDense = buildCompanionCueCacheKey('bilibili', 'BV1xx', 'playful_catgirl', 'dense');
     const kQuiet = buildCompanionCueCacheKey('bilibili', 'BV1xx', 'playful_catgirl', 'quiet');
-    expect(kDense).toContain('::v3::');
+    expect(kDense).toContain('::v4::');
     expect(kDense).not.toBe(kQuiet);
   });
 });
 
 describe('sanitizeSpokenViewerLine & meta-commentary ban', () => {
-  it('bans all viewer/danmaku meta words in spoken lines', () => {
+  it('bans all viewer/danmaku/comment/description/memory meta words in spoken lines', () => {
     const requiredBanned = [
       '弹幕',
       '满屏',
@@ -103,9 +105,17 @@ describe('sanitizeSpokenViewerLine & meta-commentary ban', () => {
       '都在发',
       '网友',
       '评论区',
+      '高赞',
       '有人说',
       '热评',
       '观众',
+      '简介里说',
+      '简介说',
+      '视频简介',
+      '记忆文件',
+      '根据我的记忆',
+      '历史记录',
+      '观看历史',
     ];
     for (const term of requiredBanned) {
       expect(BANNED_DANMAKU_META_TERMS).toContain(term);
@@ -306,16 +316,123 @@ describe('buildFallbackCompanionCues & planCompanionCues', () => {
       ],
       transcriptHighlights: [],
     });
-    expect(cues).toHaveLength(2);
+    expect(cues).toHaveLength(3); // 2 mid cues + mandatory outro cue
     expect(cues[0].text).toContain('前面高能预警');
     expect(cues[1].text).toContain('太真实了');
+    const outro = cues[cues.length - 1];
+    expect(outro.isOutro).toBe(true);
+    expect(outro.triggerSec).toBe(298.5);
+    expect(outro.text.length).toBeGreaterThanOrEqual(8);
+    expect(outro.text.length).toBeLessThanOrEqual(26);
     for (const c of cues) {
       expect(containsBannedDanmakuMeta(c.text)).toBe(false);
     }
     expect(cues[0].expression).not.toBe(cues[1].expression);
+    expect(outro.expression).not.toBe(cues[1].expression);
   });
 
-  it('automatically switches to subtitle-context planning when Bilibili danmaku are sparse or on YouTube', async () => {
+  it('computes outro timing and preserves isOutro cues even when mid cues hit maxCues', () => {
+    expect(computeOutroTriggerSec(300)).toBe(298.5);
+    expect(computeOutroTriggerSec(20)).toBe(19);
+    expect(computeOutroTriggerSec(12)).toBe(11);
+    expect(computeOutroTriggerSec(0.5)).toBe(0);
+    expect(computeOutroTriggerSec(undefined, 80)).toBe(95);
+
+    const raw = JSON.stringify([
+      { triggerSec: 15, text: '开场这一幕真的绝了！', expression: 'surprised', basis: '开场' },
+      { triggerSec: 100, text: '哇哦这反转我完全没想到喵！', expression: 'cat', basis: '反转' },
+      {
+        triggerSec: 298,
+        text: '看完心里好满足，这期信息量真足后劲太大啦喵！',
+        expression: 'happy',
+        secondaryExpression: 'winkR',
+        basis: '看完全片',
+        isOutro: true,
+      },
+    ]);
+    const cues = parseCompanionScriptResponse(raw, {
+      durationSec: 300,
+      minGapSec: 60,
+      maxCues: 1, // mid-video capped at 1, outro MUST still be preserved!
+      idPrefix: 'outro_test',
+      videoTitle: '测试长视频',
+    });
+    expect(cues).toHaveLength(2);
+    expect(cues[0].isOutro).toBeUndefined();
+    expect(cues[1].isOutro).toBe(true);
+    expect(cues[1].triggerSec).toBe(298.5);
+    expect(cues[1].text.length).toBeGreaterThanOrEqual(8);
+    expect(cues[1].text.length).toBeLessThanOrEqual(26);
+    expect(containsBannedDanmakuMeta(cues[1].text)).toBe(false);
+
+    // ensureOutroCue appends clean outro when LLM omits one
+    const ensured = ensureOutroCue(
+      [
+        {
+          id: 'm0',
+          triggerSec: 20,
+          text: '开头好帅！',
+          expression: 'happy',
+          basis: '开场',
+        },
+      ],
+      {
+        video: { platform: 'bilibili', title: '测试长视频', author: 'UP' },
+        persona: 'playful_catgirl',
+        durationSec: 120,
+      }
+    );
+    expect(ensured).toHaveLength(2);
+    expect(ensured[1].isOutro).toBe(true);
+    expect(ensured[1].triggerSec).toBe(118.5);
+    expect(ensured[1].expression).not.toBe(ensured[0].expression);
+  });
+
+  it('injects description, top N liked comments, companion memory, and recent watch history into both danmaku and subtitle prompts', () => {
+    const commonCtx = {
+      description: '这是一段关于本地大模型量化评测的详细视频简介。',
+      hotComments: [
+        { text: '三分钟处对比图表太震撼了', likes: 888 },
+        { text: '省电模式跑出这速度离谱', likes: 420 },
+      ],
+      companionMemory: '## 兴趣偏好\n- 喜欢本地 AI 与硬核评测',
+      recentWatchHistory: [
+        { title: 'MLX 推理优化实战', author: '极客UP', platform: 'bilibili' as const },
+      ],
+    };
+
+    const dmMsgs = buildCompanionScriptMessages({
+      video: { platform: 'bilibili', title: '量化评测', author: '测试UP', duration: 300 },
+      persona: 'playful_catgirl',
+      density: 'dense',
+      danmakuHighlights: [],
+      transcriptHighlights: [],
+      ...commonCtx,
+    });
+    expect(dmMsgs[0].content).toContain('isOutro');
+    expect(dmMsgs[0].content).toContain('简介里说');
+    expect(dmMsgs[0].content).toContain('根据记忆');
+    expect(dmMsgs[1].content).toContain('本地大模型量化评测');
+    expect(dmMsgs[1].content).toContain('[赞888]');
+    expect(dmMsgs[1].content).toContain('喜欢本地 AI');
+    expect(dmMsgs[1].content).toContain('MLX 推理优化实战');
+
+    const subMsgs = buildSubtitleCompanionScriptMessages({
+      video: { platform: 'youtube', title: 'Quant Bench', author: 'TechLab', duration: 300 },
+      persona: 'gentle_energetic',
+      density: 'dense',
+      subtitleWindows: [{ timeSec: 12, startSec: 8, endSec: 15, reactionSec: 12, snippet: 'Speed is 3x faster!' }],
+      ...commonCtx,
+    });
+    expect(subMsgs[0].content).toContain('isOutro');
+    expect(subMsgs[0].content).toContain('高赞');
+    expect(subMsgs[1].content).toContain('本地大模型量化评测');
+    expect(subMsgs[1].content).toContain('[赞888]');
+    expect(subMsgs[1].content).toContain('喜欢本地 AI');
+    expect(subMsgs[1].content).toContain('MLX 推理优化实战');
+  });
+
+  it('automatically switches to subtitle-context planning when Bilibili danmaku are sparse or on YouTube, always including outro', async () => {
     const resolveTranscript = vi.fn(async () => [
       { start: 10, end: 15, text: '开头居然直接上高能反转！' },
       { start: 70, end: 76, text: '关键就在这里，千万别眨眼！' },
@@ -334,6 +451,7 @@ describe('buildFallbackCompanionCues & planCompanionCues', () => {
     expect(subPlan.source).toBe('subtitle');
     expect(subPlan.usedSubtitleFallback).toBe(true);
     expect(subPlan.cues.length).toBeGreaterThanOrEqual(2);
+    expect(subPlan.cues[subPlan.cues.length - 1].isOutro).toBe(true);
     for (const cue of subPlan.cues) {
       expect(containsBannedSubtitleMeta(cue.text)).toBe(false);
     }
@@ -349,9 +467,10 @@ describe('buildFallbackCompanionCues & planCompanionCues', () => {
     });
     expect(ytPlan.source).toBe('subtitle');
     expect(ytPlan.usedSubtitleFallback).toBe(true);
+    expect(ytPlan.cues[ytPlan.cues.length - 1].isOutro).toBe(true);
   });
 
-  it('stays on danmaku path without fetching subtitles when Bilibili danmaku are rich', async () => {
+  it('stays on danmaku path without fetching subtitles when Bilibili danmaku are rich and appends outro', async () => {
     const resolveTranscript = vi.fn(async () => []);
     const richDanmaku = [
       ...Array.from({ length: 4 }, (_, i) => ({ timeSec: 18 + i, mode: 1, text: '开头王炸' })),
@@ -370,6 +489,22 @@ describe('buildFallbackCompanionCues & planCompanionCues', () => {
     expect(resolveTranscript).not.toHaveBeenCalled();
     expect(plan.source).toBe('danmaku');
     expect(plan.usedSubtitleFallback).toBe(false);
+    expect(plan.cues[plan.cues.length - 1].isOutro).toBe(true);
+  });
+
+  it('includes an outro cue in title_fallback plans when both danmaku and subtitles are empty', async () => {
+    const plan = await planCompanionCues({
+      video: { platform: 'bilibili', title: '纯音乐短片', author: '音乐人', duration: 150 },
+      persona: 'gentle_energetic',
+      density: 'balanced',
+      danmakuItems: [],
+      hotComments: [],
+      durationSec: 150,
+      resolveTranscriptSegments: async () => [],
+    });
+    expect(plan.source).toBe('title_fallback');
+    expect(plan.cues[plan.cues.length - 1].isOutro).toBe(true);
+    expect(plan.cues[plan.cues.length - 1].triggerSec).toBe(148.5);
   });
 });
 

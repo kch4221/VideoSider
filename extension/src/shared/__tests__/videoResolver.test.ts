@@ -46,6 +46,7 @@ describe('Bilibili SPA stale __INITIAL_STATE__ protection & canonical resolution
             aid: 222222,
             cid: 900002,
             title: '街健需要负重吗？练了12年 我给你一个明确答案',
+            desc: '分享12年街头健身经验与负重训练干货。',
             duration: 485,
             owner: { name: 'Super小武_' },
             pages: [{ cid: 900002, page: 1, part: 'P1', duration: 485 }],
@@ -69,6 +70,7 @@ describe('Bilibili SPA stale __INITIAL_STATE__ protection & canonical resolution
     expect(resolved.cid).toBe(900002);
     expect(resolved.title).toBe('街健需要负重吗？练了12年 我给你一个明确答案');
     expect(resolved.author).toBe('Super小武_');
+    expect(resolved.description).toBe('分享12年街头健身经验与负重训练干货。');
     expect(resolved.url).toBe('https://www.bilibili.com/video/BV1CalisthenicsB');
     expect(resolved.tabId).toBe(42);
   });
@@ -177,6 +179,7 @@ describe('YouTube SPA stale ytInitialPlayerResponse protection', () => {
         videoId: 'OLD_VIDEO_1',
         title: 'Old Video Title',
         author: 'Old Channel',
+        shortDescription: 'Detailed YouTube description line.',
         lengthSeconds: '300',
       },
       captions: {
@@ -197,6 +200,7 @@ describe('YouTube SPA stale ytInitialPlayerResponse protection', () => {
     const verified = extractVerifiedYouTubePlayerResponse(staleYtResp, 'OLD_VIDEO_1');
     expect(verified).not.toBeNull();
     expect(verified!.videoId).toBe('OLD_VIDEO_1');
+    expect(verified!.description).toBe('Detailed YouTube description line.');
     expect(verified!.tracks).toHaveLength(1);
   });
 });

@@ -945,3 +945,223 @@ describe('Multi-variant preloaded system notification voices (all 4 cue IDs, 5 v
     preloader.destroy();
   });
 });
+
+describe('CompanionController end-of-video outro cue lifecycle', () => {
+  function makeEventedVideo(duration: number, initialTime = 0): ControllableVideoElement & {
+    emit: (type: string) => void;
+  } {
+    const listeners = new Map<string, Set<EventListener>>();
+    return {
+      currentTime: initialTime,
+      duration,
+      volume: 0.8,
+      paused: false,
+      ended: false,
+      play: vi.fn(),
+      pause: vi.fn(),
+      addEventListener: (type: string, listener: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(listener);
+      },
+      removeEventListener: (type: string, listener: EventListener) => {
+        listeners.get(type)?.delete(listener);
+      },
+      emit: (type: string) => {
+        listeners.get(type)?.forEach((fn) => fn(new Event(type)));
+      },
+    };
+  }
+
+  it('prefetches outro immediately for short videos <= 120s and within final 45s for longer videos', async () => {
+    const shortSynth: string[] = [];
+    const shortVideo = makeEventedVideo(90, 0);
+    const shortCtrl = new CompanionController({
+      getVideo: () => shortVideo,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'ducking',
+      getMuted: () => false,
+      prefetchAheadCount: 1,
+      maxPrefetchConcurrency: 1,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      synthesizeTts: async (text) => {
+        shortSynth.push(text);
+        return { audioBase64: 'AAA', contentType: 'audio/mpeg' };
+      },
+    });
+    shortCtrl.setEnabled(true);
+    shortCtrl.setCues(
+      [
+        makeCue('m0', 10, '开头一句'),
+        makeCue('m1', 45, '中段一句'),
+        { id: 'outro_s', triggerSec: 88.5, text: '看完啦真满足呀喵！', expression: 'happy', basis: '看完全片', isOutro: true },
+      ],
+      { videoSessionKey: 'bilibili:short1' }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(shortSynth).toContain('看完啦真满足呀喵！');
+    shortCtrl.destroy();
+
+    const longSynth: string[] = [];
+    const longVideo = makeEventedVideo(600, 0);
+    const longCtrl = new CompanionController({
+      getVideo: () => longVideo,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'ducking',
+      getMuted: () => false,
+      prefetchAheadCount: 1,
+      maxPrefetchConcurrency: 1,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      synthesizeTts: async (text) => {
+        longSynth.push(text);
+        return { audioBase64: 'AAA', contentType: 'audio/mpeg' };
+      },
+    });
+    longCtrl.setEnabled(true);
+    longCtrl.setCues(
+      [
+        makeCue('l0', 10, '远离开场'),
+        makeCue('l1', 300, '中段吐槽'),
+        { id: 'outro_l', triggerSec: 598.5, text: '长视频终于看完啦好充实喵！', expression: 'happy', basis: '看完全片', isOutro: true },
+      ],
+      { videoSessionKey: 'bilibili:long1' }
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(longSynth).not.toContain('长视频终于看完啦好充实喵！');
+
+    longVideo.currentTime = 560;
+    longCtrl.tick();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(longSynth).toContain('长视频终于看完啦好充实喵！');
+    longCtrl.destroy();
+  });
+
+  it('triggers outro at duration-1.5s, deduplicates against ended & seek-back, and survives ended without cancelling TTS or calling play()', async () => {
+    let playAudioCount = 0;
+    const lipLevels: number[] = [];
+    const video = makeEventedVideo(180, 178.6);
+    const deferred = createDeferredAudio();
+
+    const ctrl = new CompanionController({
+      getVideo: () => video,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'ducking',
+      getMuted: () => false,
+      duckRampMs: 0,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      onLipSync: (lvl) => lipLevels.push(lvl),
+      synthesizeTts: async () => ({ audioBase64: 'OUTRO_AUDIO', contentType: 'audio/mpeg' }),
+      playAudio: (_payload, _vol, onLip) => {
+        playAudioCount += 1;
+        onLip(0.75);
+        return playAudioCount === 1
+          ? deferred.handle
+          : { stop: () => {}, finished: Promise.resolve() };
+      },
+    });
+
+    ctrl.setEnabled(true);
+    ctrl.setCues(
+      [
+        makeCue('m0', 20, '中段反应'),
+        { id: 'outro_1', triggerSec: 178.5, text: '这期收尾真有余韵喵！', expression: 'happy', basis: '看完全片', isOutro: true },
+      ],
+      { videoSessionKey: 'bilibili:BV_OUTRO_1' }
+    );
+
+    ctrl.tick();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ctrl.hasOutroPlayedForSession('bilibili:BV_OUTRO_1')).toBe(true);
+    expect(ctrl.getState().activeCue?.isOutro).toBe(true);
+    expect(video.volume).toBeCloseTo(0.2, 5);
+    expect(lipLevels.some((l) => l > 0.5)).toBe(true);
+
+    // <video> fires ended & pauses right as outro is still speaking -> MUST NOT cancel or cut off!
+    video.ended = true;
+    video.paused = true;
+    video.currentTime = 180;
+    video.emit('ended');
+    ctrl.onVideoEnded();
+
+    expect(deferred.stopped()).toBe(false);
+    expect(ctrl.getState().isSpeaking).toBe(true);
+    expect(ctrl.getState().activeCue?.isOutro).toBe(true);
+
+    // Finish outro naturally -> restores exact original volume and resets lip-sync without calling play()
+    deferred.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ctrl.getState().isSpeaking).toBe(false);
+    expect(video.volume).toBeCloseTo(0.8, 5);
+    expect(video.play).not.toHaveBeenCalled();
+    expect(lipLevels[lipLevels.length - 1]).toBe(0);
+
+    // Seeking backward and reaching end again in SAME session MUST NOT re-fire outro
+    video.ended = false;
+    video.paused = false;
+    video.currentTime = 100;
+    ctrl.onVideoSeeked(100);
+    video.currentTime = 179;
+    ctrl.tick();
+    video.emit('ended');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(playAudioCount).toBe(1);
+
+    // Switching to a NEW video session DOES allow outro to fire once
+    video.currentTime = 19;
+    video.duration = 20;
+    ctrl.setCues(
+      [{ id: 'outro_2', triggerSec: 19, text: '短视频看完啦真开心喵！', expression: 'cat', basis: '看完全片', isOutro: true }],
+      { videoSessionKey: 'bilibili:BV_OUTRO_2' }
+    );
+    ctrl.tick();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(ctrl.hasOutroPlayedForSession('bilibili:BV_OUTRO_2')).toBe(true);
+    expect(playAudioCount).toBe(2);
+    ctrl.destroy();
+  });
+
+  it('uses ended event as backup trigger for short <=20s videos when tick missed duration-1.0s', async () => {
+    const video = makeEventedVideo(15, 15);
+    video.ended = true;
+    video.paused = true;
+    let played = 0;
+
+    const ctrl = new CompanionController({
+      getVideo: () => video,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'pause',
+      getMuted: () => false,
+      duckRampMs: 0,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      synthesizeTts: async () => ({ audioBase64: 'SHORT', contentType: 'audio/mpeg' }),
+      playAudio: () => {
+        played += 1;
+        return { stop: () => {}, finished: Promise.resolve() };
+      },
+    });
+
+    ctrl.setEnabled(true);
+    ctrl.setCues(
+      [{ id: 'outro_short', triggerSec: 14, text: '十五秒看完好干脆喵！', expression: 'winkR', basis: '看完全片', isOutro: true }],
+      { videoSessionKey: 'bilibili:short_backup' }
+    );
+
+    video.emit('ended');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(played).toBe(1);
+    expect(video.pause).not.toHaveBeenCalled();
+    expect(video.play).not.toHaveBeenCalled();
+    ctrl.destroy();
+  });
+});

@@ -1,7 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearCompanionMemory,
+  COMPANION_MEMORY_STORAGE_KEY,
+  formatCompanionMemoryForExport,
+  loadCompanionMemory,
+  MAX_COMPANION_MEMORY_CHARS,
+  sanitizeCompanionMemoryMarkdown,
+  saveCompanionMemory,
+} from '../companionMemory';
 import {
   applyVolcengineArkToAll,
   DEFAULT_SETTINGS,
+  loadSettings,
+  normalizeMemoryWatchThresholdMinutes,
   pruneVideoCacheMap,
   sanitizeVideoCacheEntryForStorage,
   updateUnifiedVolcengineArkKey,
@@ -172,5 +183,66 @@ describe('Volcengine Ark one-key unified config & per-service override preservat
     expect(updated.providers.find((p) => p.id === VOLCENGINE_ARK_PROVIDER_ID)?.apiKey).toBe('ark-v2');
     expect(updated.providers.find((p) => p.id === 'openai-compat')?.apiKey).toBe('sk-custom-openai');
     expect(updated.activeProviderId).toBe('openai-compat');
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('Settings backward compatibility & companionMemory persistence', () => {
+  it('fills backward-compatible defaults for companionMemoryEnabled, memoryWatchThresholdMinutes, syncBilibiliHistory, and lastHistorySyncAt', async () => {
+    const store: Record<string, unknown> = {
+      videosider_settings_v1: {
+        theme: 'dark',
+        activeProviderId: 'magpie-local',
+      },
+    };
+    vi.stubGlobal('chrome', {
+      storage: {
+        local: {
+          get: vi.fn(async (keys: string | string[]) => {
+            const list = Array.isArray(keys) ? keys : [keys];
+            const out: Record<string, unknown> = {};
+            for (const k of list) {
+              if (k in store) out[k] = store[k];
+            }
+            return out;
+          }),
+          set: vi.fn(async (patch: Record<string, unknown>) => {
+            Object.assign(store, patch);
+          }),
+          remove: vi.fn(async (key: string | string[]) => {
+            for (const k of Array.isArray(key) ? key : [key]) delete store[k];
+          }),
+        },
+      },
+    });
+
+    const loaded = await loadSettings();
+    expect(loaded.companionMemoryEnabled).toBe(true);
+    expect(loaded.memoryWatchThresholdMinutes).toBe(10);
+    expect(loaded.syncBilibiliHistory).toBe(true);
+    expect(loaded.lastHistorySyncAt).toBeNull();
+    expect(normalizeMemoryWatchThresholdMinutes('bad')).toBe(10);
+    expect(normalizeMemoryWatchThresholdMinutes(0)).toBe(1);
+    expect(normalizeMemoryWatchThresholdMinutes(200)).toBe(120);
+    expect(normalizeMemoryWatchThresholdMinutes(15)).toBe(15);
+
+    const savedMd = await saveCompanionMemory(
+      `\`\`\`markdown\n## 兴趣偏好\n- AI 工程与猫咪\n\n## 常看 UP 主与风格\n- 硬核科普\n\n## 近期深度观看\n${Array.from({ length: 12 }, (_, i) => `- 《视频${i + 1}》- UP：这是一条很长的总结要点内容用于测试自动截断逻辑${'啊'.repeat(25)}`).join('\n')}\n\n## 陪看互动风格\n- 轻松俏皮\n\`\`\``
+    );
+    expect(savedMd.length).toBeLessThanOrEqual(MAX_COMPANION_MEMORY_CHARS);
+    expect(savedMd).not.toContain('```');
+    expect(store[COMPANION_MEMORY_STORAGE_KEY]).toBe(savedMd);
+    expect(await loadCompanionMemory()).toBe(savedMd);
+    expect(formatCompanionMemoryForExport(savedMd).endsWith('\n')).toBe(true);
+    expect(sanitizeCompanionMemoryMarkdown('<think>secret</think>## 兴趣偏好\n- 编程')).toBe(
+      '## 兴趣偏好\n- 编程'
+    );
+
+    await clearCompanionMemory();
+    expect(await loadCompanionMemory()).toBe('');
+    expect(formatCompanionMemoryForExport('')).toContain('## 兴趣偏好');
   });
 });
