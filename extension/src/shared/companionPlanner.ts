@@ -3,6 +3,7 @@ import {
   isDanmakuTooSparseForCompanion,
   isGenericFillerDanmaku,
   sanitizeDanmakuQuote,
+  sanitizeVideoDescription,
   selectPeakWindowsFromHistogram,
   selectSubtitleCompanionWindows,
   type DanmakuHighlight,
@@ -20,6 +21,7 @@ import {
 } from './live2dSettings';
 import { formatTimestamp } from './timestamps';
 import type { LlmMessage, Platform, TranscriptSegment, VideoInfo } from './types';
+import type { RecentWatchHistoryItem } from './watchHistory';
 
 export interface CompanionCue {
   id: string;
@@ -29,6 +31,8 @@ export interface CompanionCue {
   /** Optional punchline expression switched to mid-way through playback */
   secondaryExpression?: NekoExpression;
   basis: string;
+  /** True for the dedicated end-of-video wrap-up cue */
+  isOutro?: boolean;
 }
 
 export const COMPANION_LIVELY_EXPRESSIONS: readonly NekoExpression[] = [
@@ -71,6 +75,16 @@ export const BANNED_DANMAKU_META_TERMS: readonly string[] = [
   '有人说',
   '热评',
   '观众',
+  '高赞',
+  '简介里说',
+  '简介说',
+  '简介里',
+  '视频简介',
+  '记忆文件',
+  '根据我的记忆',
+  '根据记忆',
+  '历史记录',
+  '观看历史',
   '字幕里说',
   '字幕说',
   '根据字幕',
@@ -188,16 +202,27 @@ export function buildCompanionCueCacheKey(
   persona: CompanionPersona,
   density: CompanionDensity = 'dense'
 ): string {
-  return `${platform}::v3::${videoKey}::${persona}::${density}`;
+  return `${platform}::v4::${videoKey}::${persona}::${density}`;
+}
+
+export function computeOutroTriggerSec(durationSec?: number, lastMidTriggerSec?: number): number {
+  if (typeof durationSec === 'number' && Number.isFinite(durationSec) && durationSec > 0) {
+    const offset = durationSec <= 20 ? 1.0 : 1.5;
+    return Math.max(0, Number((durationSec - offset).toFixed(2)));
+  }
+  return Math.max(30, Math.round((lastMidTriggerSec ?? 15) + 15));
 }
 
 export interface BuildCompanionScriptParams {
-  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration'>;
+  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration' | 'description'>;
   persona: CompanionPersona;
   density?: CompanionDensity;
+  description?: string;
   danmakuHighlights: DanmakuHighlight[];
   hotComments: HotCommentItem[];
   transcriptHighlights: TranscriptHighlightWindow[];
+  companionMemory?: string;
+  recentWatchHistory?: RecentWatchHistoryItem[];
   durationSec?: number;
   singleAdHocAtSec?: number;
 }
@@ -291,9 +316,49 @@ function buildViewerVoiceLine(
   return trimToViewerLength(templates[index % templates.length]);
 }
 
+const OUTRO_FALLBACK_LINES_BY_PERSONA: Record<CompanionPersona, readonly string[]> = {
+  playful_catgirl: [
+    '看完啦，这期后劲真足，好想再刷一遍喵！',
+    '哇哦圆满看完啦，信息量满满好满足喵！',
+    '不知不觉就看完了，这期节奏真带感喵！',
+  ],
+  gentle_energetic: [
+    '看完心里暖暖的，这期收获真的挺不错呀！',
+    '不知不觉就到片尾啦，感觉看得特别舒服呀！',
+    '这期收尾好有余韵呀，值得好好回味一下！',
+  ],
+  high_freq_danmaku: [
+    '神作看完！这期从头爽到尾太值啦！',
+    '哇塞不知不觉刷完啦，全程无尿点！',
+    '这波结尾收得太稳了，看得真过瘾！',
+  ],
+};
+
+function buildSafeOutroFallbackLine(
+  title: string,
+  persona: CompanionPersona,
+  index = 0
+): string {
+  const pool =
+    OUTRO_FALLBACK_LINES_BY_PERSONA[persona] ?? OUTRO_FALLBACK_LINES_BY_PERSONA.playful_catgirl;
+  const cleanTitle = (title || '')
+    .replace(/[“”"「」『』《》]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const shortTitle = cleanTitle.slice(0, 6);
+  if (shortTitle.length >= 2 && !containsBannedSubtitleMeta(shortTitle) && index === 0) {
+    const tail = persona === 'playful_catgirl' ? '喵！' : '呀！';
+    const candidate = trimToViewerLength(`看完《${shortTitle}》啦，真有意思${tail}`, 26);
+    if (candidate.length >= 8 && !containsBannedSubtitleMeta(candidate)) {
+      return candidate;
+    }
+  }
+  return pool[Math.abs(index) % pool.length];
+}
+
 /**
- * Ensures every spoken line is a concise (4–22 Chinese char) first-person direct
- * reaction with zero banned danmaku/audience/subtitle meta-commentary words.
+ * Ensures every spoken line is a concise first-person direct reaction
+ * (4–22 chars mid-video, 8–26 chars for outro) with zero banned meta-commentary words.
  */
 export function sanitizeSpokenViewerLine(
   raw: string,
@@ -302,11 +367,18 @@ export function sanitizeSpokenViewerLine(
     persona?: CompanionPersona;
     index?: number;
     isSubtitleContext?: boolean;
+    maxLen?: number;
+    minLen?: number;
+    isOutro?: boolean;
+    videoTitle?: string;
   }
 ): string {
   const persona = options?.persona ?? 'playful_catgirl';
   const index = options?.index ?? 0;
   const isSubtitleContext = Boolean(options?.isSubtitleContext);
+  const isOutro = Boolean(options?.isOutro);
+  const maxLen = Math.max(8, options?.maxLen ?? (isOutro ? 26 : 22));
+  const minLen = Math.max(2, Math.min(maxLen, options?.minLen ?? (isOutro ? 8 : 4)));
   const hasMeta = (s: string) =>
     isSubtitleContext ? containsBannedSubtitleMeta(s) : containsBannedDanmakuMeta(s);
 
@@ -321,13 +393,15 @@ export function sanitizeSpokenViewerLine(
     .trim();
 
   if (hasMeta(text)) {
-    // Prefer extracting an inner quoted phrase if clean
-    QUOTED_PHRASE_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = QUOTED_PHRASE_RE.exec(text)) !== null) {
-      const inner = (m[1] || '').trim();
-      if (inner.length >= 2 && !hasMeta(inner)) {
-        return buildViewerVoiceLine(inner, index, persona);
+    // Prefer extracting an inner quoted phrase if clean (mid-video only)
+    if (!isOutro) {
+      QUOTED_PHRASE_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = QUOTED_PHRASE_RE.exec(text)) !== null) {
+        const inner = (m[1] || '').trim();
+        if (inner.length >= 2 && !hasMeta(inner)) {
+          return trimToViewerLength(buildViewerVoiceLine(inner, index, persona), maxLen);
+        }
       }
     }
 
@@ -353,18 +427,163 @@ export function sanitizeSpokenViewerLine(
   }
 
   text = text.replace(/[“”"「」『』]+/g, '').trim();
-  text = trimToViewerLength(text);
+  text = trimToViewerLength(text, maxLen);
 
-  if (text.length < 4 || hasMeta(text)) {
+  if (text.length < minLen || hasMeta(text)) {
+    if (isOutro) {
+      return buildSafeOutroFallbackLine(options?.videoTitle ?? '', persona, index);
+    }
     const safeFallback =
       options?.fallbackQuote &&
       options.fallbackQuote.trim().length >= 2 &&
       !hasMeta(options.fallbackQuote)
         ? options.fallbackQuote
         : '';
-    return buildViewerVoiceLine(safeFallback, index, persona);
+    return trimToViewerLength(buildViewerVoiceLine(safeFallback, index, persona), maxLen);
   }
   return text;
+}
+
+export function buildFallbackOutroCue(params: {
+  video: Pick<VideoInfo, 'title' | 'platform' | 'author' | 'description'>;
+  persona: CompanionPersona;
+  durationSec?: number;
+  lastMidTriggerSec?: number;
+  prevExpression?: NekoExpression;
+  isSubtitleContext?: boolean;
+}): CompanionCue {
+  const triggerSec = computeOutroTriggerSec(params.durationSec, params.lastMidTriggerSec);
+  const candidates: NekoExpression[] = ['happy', 'cat', 'winkR', 'shy', 'surprised'];
+  const expression =
+    candidates.find((e) => e !== params.prevExpression) ?? 'happy';
+  const secondaryExpression = getComplementaryExpression(expression);
+  const rawLine = buildSafeOutroFallbackLine(params.video.title, params.persona, 0);
+  const text = sanitizeSpokenViewerLine(rawLine, {
+    persona: params.persona,
+    isOutro: true,
+    isSubtitleContext: params.isSubtitleContext,
+    videoTitle: params.video.title,
+    minLen: 8,
+    maxLen: 26,
+  });
+  return {
+    id: 'outro_0',
+    triggerSec,
+    text,
+    expression,
+    secondaryExpression,
+    basis: '看完全片',
+    isOutro: true,
+  };
+}
+
+export function ensureOutroCue(
+  cues: CompanionCue[],
+  params: {
+    video: Pick<VideoInfo, 'title' | 'platform' | 'author' | 'description'>;
+    persona: CompanionPersona;
+    durationSec?: number;
+    isSubtitleContext?: boolean;
+  }
+): CompanionCue[] {
+  const midCues = cues.filter((c) => !c.isOutro);
+  const lastMidTriggerSec =
+    midCues.length > 0 ? midCues[midCues.length - 1].triggerSec : undefined;
+  const outroTriggerSec = computeOutroTriggerSec(params.durationSec, lastMidTriggerSec);
+  const existingOutros = cues.filter((c) => c.isOutro);
+
+  let outroCue: CompanionCue;
+  if (existingOutros.length > 0) {
+    const picked = existingOutros[existingOutros.length - 1];
+    const text = sanitizeSpokenViewerLine(picked.text, {
+      persona: params.persona,
+      isOutro: true,
+      isSubtitleContext: params.isSubtitleContext,
+      videoTitle: params.video.title,
+      minLen: 8,
+      maxLen: 26,
+    });
+    const expression = picked.expression === 'default' ? 'happy' : picked.expression;
+    const secondaryExpression =
+      picked.secondaryExpression &&
+      picked.secondaryExpression !== 'default' &&
+      picked.secondaryExpression !== expression
+        ? picked.secondaryExpression
+        : getComplementaryExpression(expression);
+    outroCue = {
+      ...picked,
+      id: picked.id || 'outro_0',
+      triggerSec: outroTriggerSec,
+      text,
+      expression,
+      secondaryExpression,
+      basis: sanitizeBasisLabel(picked.basis || '看完全片', params.isSubtitleContext) || '看完全片',
+      isOutro: true,
+    };
+  } else {
+    const prevExpr = midCues.length > 0 ? midCues[midCues.length - 1].expression : undefined;
+    outroCue = buildFallbackOutroCue({
+      video: params.video,
+      persona: params.persona,
+      durationSec: params.durationSec,
+      lastMidTriggerSec,
+      prevExpression: prevExpr,
+      isSubtitleContext: params.isSubtitleContext,
+    });
+  }
+
+  return enforceExpressionDiversity([...midCues, outroCue]);
+}
+
+function appendEnrichedContextLines(
+  lines: string[],
+  params: {
+    description?: string;
+    hotComments?: HotCommentItem[];
+    companionMemory?: string;
+    recentWatchHistory?: RecentWatchHistoryItem[];
+    isSubtitleContext?: boolean;
+  }
+): void {
+  const hasMeta = (s: string) =>
+    params.isSubtitleContext ? containsBannedSubtitleMeta(s) : containsBannedDanmakuMeta(s);
+
+  const desc = sanitizeVideoDescription(params.description, 480);
+  if (desc) {
+    lines.push('\n【视频简介（仅供理解背景，严禁提及来源或说“简介里说”）】');
+    lines.push(desc);
+  }
+
+  if (params.hotComments && params.hotComments.length > 0) {
+    const filtered = params.hotComments
+      .slice(0, 10)
+      .filter((c) => c && typeof c.text === 'string' && c.text.trim().length > 0 && !hasMeta(c.text));
+    if (filtered.length > 0) {
+      lines.push('\n【高赞内容灵感（仅供理解梗与角度，严禁提及来源词如“评论区/高赞/热评/网友”）】');
+      for (const c of filtered) {
+        const likePart = c.likes > 0 ? `[赞${c.likes}] ` : '';
+        lines.push(`- ${likePart}${c.text}`);
+      }
+    }
+  }
+
+  const mem = (params.companionMemory ?? '').trim();
+  const recent = (params.recentWatchHistory ?? []).slice(0, 5);
+  if (mem || recent.length > 0) {
+    lines.push(
+      '\n【长期偏好与近期观看背景（仅供微妙自然地贴合口味，最多自然呼应 1～2 处，严禁出现“根据记忆/记忆文件/看你历史记录”等机械表达）】'
+    );
+    if (mem) {
+      lines.push(mem.slice(0, 900));
+    }
+    if (recent.length > 0) {
+      lines.push('近期观看过：');
+      for (const item of recent) {
+        const authorPart = item.author ? ` - ${item.author}` : '';
+        lines.push(`- 《${item.title}》${authorPart}`);
+      }
+    }
+  }
 }
 
 function sanitizeBasisLabel(raw: string, isSubtitleContext = false): string {
@@ -389,24 +608,30 @@ export function buildCompanionScriptMessages(params: BuildCompanionScriptParams)
     typeof params.singleAdHocAtSec === 'number' && Number.isFinite(params.singleAdHocAtSec);
   const hasDanmaku = params.danmakuHighlights.length > 0;
 
+  const outroSec = computeOutroTriggerSec(effDuration);
   const rules: string[] = [
     styleDesc,
-    '你的任务是根据视频信息、高能峰值时间窗与同步短句灵感，一次性生成适合语音朗读(TTS)的第一人称实时反应短句 JSON 数组。',
+    '你的任务是根据视频信息、简介、高能峰值时间窗与灵感线索，一次性生成适合语音朗读(TTS)的第一人称实时反应短句 JSON 数组。',
     '严格要求：',
     '1. 只输出合法的 JSON 数组，不要任何解释、前后缀或 Markdown 代码块。',
-    '2. 每项格式为：{"triggerSec": 数字秒数, "text": "第一人称短句", "expression": "主表情", "secondaryExpression": "后半句切换表情", "basis": "2-4字标签"}',
+    '2. 每项格式为：{"triggerSec": 数字秒数, "text": "第一人称短句", "expression": "主表情", "secondaryExpression": "后半句切换表情", "basis": "2-4字标签"}（结尾收尾台词额外带 "isOutro": true）。',
     '3. expression 与 secondaryExpression 只能从以下生动表情中挑选：happy, surprised, winkR, cat, puff, shy, sleepy（尽量不要用 default）。相邻两条台词的 expression 绝对不能重复，secondaryExpression 需与 expression 不同。',
-    '4. 【像实时短句一样直接脱口而出】每条 text 必须是短促、有梗、自然口语化的第一人称直接反应，长度严格控制在 4～22 个中文字之间；禁止使用 emoji、Markdown 符号、括号动作描写（如“(笑)”、“[捂脸]”）。',
-    '5. 【绝对禁词——零容忍】你不是旁白也不是总结者，严禁提及或评价其他观看者！台词中绝对禁止出现以下任何词语：弹幕、满屏、爆屏、刷屏、大家都在刷、大家都在发、全在刷、都在刷、都在发、网友、评论区、有人说、热评、观众。不要用引号转述别人说的话，直接由你本人说出！',
-    '6. basis 用 2～4 个字简短标记来源（如“高能瞬间”、“名场面”、“剧情亮点”、“即时互动”）。',
+    '4. 【像实时短句一样直接脱口而出】每条普通台词 text 严格控制在 4～22 个中文字之间；结尾收尾台词（isOutro: true）控制在 8～26 个中文字之间；禁止使用 emoji、Markdown 符号、括号动作描写（如“(笑)”、“[捂脸]”）。',
+    '5. 【绝对禁词——零容忍】你不是旁白也不是总结者，严禁提及任何来源或评价其他观看者！台词中绝对禁止出现以下任何词语：弹幕、满屏、爆屏、刷屏、大家都在刷、大家都在发、全在刷、都在刷、都在发、网友、评论区、高赞、有人说、热评、观众、简介里说、视频简介、字幕里说、根据记忆、记忆文件、历史记录。不要用引号转述别人说的话，直接由你本人说出！',
+    '6. basis 用 2～4 个字简短标记来源（如“高能瞬间”、“名场面”、“剧情亮点”、“即时互动”、“看完全片”）。',
     isAdHoc
       ? '7. 本次只需生成 1 条立刻播放的第一人称即时反应，triggerSec 使用给定当前时间点。'
-      : `7. 生成 ${budget.targetCues} 条左右（不超过 ${budget.maxCues} 条），优先落在给定高能峰值窗口的起始时间点（leading edge），相邻两条 triggerSec 至少间隔 ${budget.minGapSec} 秒（极端高能峰值可放宽到 ${budget.extremeSpikeMinGapSec} 秒）。`,
+      : `7. 生成 ${budget.targetCues} 条左右中段反应（不超过 ${budget.maxCues} 条），优先落在给定高能峰值窗口的起始时间点（leading edge），相邻两条 triggerSec 至少间隔 ${budget.minGapSec} 秒（极端高能峰值可放宽到 ${budget.extremeSpikeMinGapSec} 秒）。`,
   ];
 
   if (hasDanmaku) {
     rules.push(
       '8. 【直接化身本人声线】请自然吸收下方高能时间窗里的爆梗与情绪，用你自己的第一人称语气直接喊出来、接住梗或吐槽画面本身（例如：`前方高能预警！`、`这也太离谱了吧喵！`、`笑到我头都掉了！`、`这波操作真的秀翻了！`）。绝对不要写“大家都在刷xxx”或“xxx这句太真实了”！'
+    );
+  }
+  if (!isAdHoc) {
+    rules.push(
+      `9. 【必含片尾收尾感言】除中段反应外，必须在 JSON 数组最后额外追加 1 条结尾收尾台词：{"triggerSec": ${outroSec}, "text": "8-26字刚一起看完整个视频的真实余韵/收获/吐槽", "expression": "生动表情", "secondaryExpression": "切换表情", "basis": "看完全片", "isOutro": true}。要有刚陪用户看完最后一秒的真情实感，严禁任何元评价禁词。`
     );
   }
 
@@ -448,14 +673,13 @@ export function buildCompanionScriptMessages(params: BuildCompanionScriptParams)
     }
   }
 
-  if (params.hotComments.length > 0) {
-    lines.push('\n【内容亮点线索（仅供内部理解，禁止提及来源）】');
-    for (const c of params.hotComments.slice(0, 6)) {
-      if (!containsBannedDanmakuMeta(c.text)) {
-        lines.push(`- ${c.text}`);
-      }
-    }
-  }
+  appendEnrichedContextLines(lines, {
+    description: params.description ?? params.video.description,
+    hotComments: params.hotComments,
+    companionMemory: params.companionMemory,
+    recentWatchHistory: params.recentWatchHistory,
+    isSubtitleContext: false,
+  });
 
   if (params.transcriptHighlights.length > 0) {
     lines.push('\n【内容亮点片段】');
@@ -469,7 +693,7 @@ export function buildCompanionScriptMessages(params: BuildCompanionScriptParams)
     params.hotComments.length === 0 &&
     params.transcriptHighlights.length === 0
   ) {
-    lines.push('\n（暂无峰值参考，请基于视频标题和作者写自然有趣的第一人称开场反应。）');
+    lines.push('\n（暂无峰值参考，请基于视频标题、简介与作者写自然有趣的第一人称开场与片尾反应。）');
   }
 
   return [
@@ -479,11 +703,14 @@ export function buildCompanionScriptMessages(params: BuildCompanionScriptParams)
 }
 
 export interface BuildSubtitleCompanionScriptParams {
-  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration'>;
+  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration' | 'description'>;
   persona: CompanionPersona;
   density?: CompanionDensity;
+  description?: string;
   subtitleWindows: TranscriptHighlightWindow[];
   hotComments?: HotCommentItem[];
+  companionMemory?: string;
+  recentWatchHistory?: RecentWatchHistoryItem[];
   durationSec?: number;
 }
 
@@ -496,6 +723,7 @@ export function buildSubtitleCompanionScriptMessages(
 ): LlmMessage[] {
   const density: CompanionDensity = params.density ?? 'dense';
   const effDuration = params.durationSec ?? params.video.duration;
+  const outroSec = computeOutroTriggerSec(effDuration);
   const budget = resolveCompanionScheduleBudget({
     density,
     persona: params.persona,
@@ -505,16 +733,17 @@ export function buildSubtitleCompanionScriptMessages(
 
   const rules: string[] = [
     styleDesc,
-    '你正在和用户一起看视频，请根据下面按时间窗切分好的带时间戳台词上下文，提前规划适合语音朗读(TTS)的简短第一人称实时陪看吐槽与反应，直接输出 JSON 数组。',
+    '你正在和用户一起看视频，请根据下面按时间窗切分好的带时间戳台词上下文、简介与灵感线索，提前规划适合语音朗读(TTS)的简短第一人称实时陪看吐槽与反应，直接输出 JSON 数组。',
     '严格要求：',
     '1. 只输出合法的 JSON 数组，不要任何解释、前后缀或 Markdown 代码块。',
-    '2. 每项格式为：{"timeSec": 数字秒数, "text": "第一人称短句吐槽/反应", "emotion": "excited|surprised|amused|thinking|happy|teasing", "secondaryExpression": "后半句切换表情", "basis": "2-4字标签"}',
+    '2. 每项格式为：{"timeSec": 数字秒数, "text": "第一人称短句吐槽/反应", "emotion": "excited|surprised|amused|thinking|happy|teasing", "secondaryExpression": "后半句切换表情", "basis": "2-4字标签"}（结尾收尾台词额外带 "isOutro": true）。',
     '3. emotion 必须从 excited, surprised, amused, thinking, happy, teasing 中选择并富于变化，相邻两条绝不能重复；secondaryExpression 可用 happy, surprised, winkR, cat, puff, shy, sleepy 且与主情绪不同。',
     '4. 【精准卡点】timeSec 必须落在对应台词说完的瞬间或起句后 1～2 秒（紧贴每个候选时间窗给出的推荐触发秒数），确保像刚听到对方那句话就脱口而出反应。若提供了开场时间窗，请务必包含一条 <= 45 秒的开场反应。',
-    '5. 每条 text 必须是生动自然的中文第一人称短句，长度严格控制在 4～22 个字之间；严禁 emoji、Markdown 符号或括号动作描写（如“(笑)”）。',
-    '6. 【绝对禁词——零容忍】严禁提及任何元信息或来源词！台词中绝对禁止出现：弹幕、字幕、字幕里说、根据字幕、字幕显示、网友、评论区、有人说、热评、观众、满屏、刷屏、爆屏、大家都在刷、大家都在发、都在刷、都在发、台词里、转录。直接对内容本身发出反应！',
-    `7. 生成 ${budget.targetCues} 条左右（不超过 ${budget.maxCues} 条），相邻两条 timeSec 至少间隔 ${budget.minGapSec} 秒。`,
-    '8. basis 用 2～4 个字简短标记时刻类型（如“金句吐槽”、“反转瞬间”、“大胆发言”、“扎心共鸣”、“重点来了”）。',
+    '5. 每条普通 text 必须是生动自然的中文第一人称短句，严格控制在 4～22 个字之间；结尾收尾台词（isOutro: true）控制在 8～26 个字之间；严禁 emoji、Markdown 符号或括号动作描写（如“(笑)”）。',
+    '6. 【绝对禁词——零容忍】严禁提及任何元信息或来源词！台词中绝对禁止出现：弹幕、字幕、字幕里说、根据字幕、字幕显示、网友、评论区、高赞、有人说、热评、观众、简介里说、视频简介、满屏、刷屏、爆屏、大家都在刷、大家都在发、都在刷、都在发、台词里、转录、根据记忆、记忆文件、历史记录。直接对内容本身发出反应！',
+    `7. 生成 ${budget.targetCues} 条左右中段反应（不超过 ${budget.maxCues} 条），相邻两条 timeSec 至少间隔 ${budget.minGapSec} 秒。`,
+    '8. basis 用 2～4 个字简短标记时刻类型（如“金句吐槽”、“反转瞬间”、“大胆发言”、“扎心共鸣”、“重点来了”、“看完全片”）。',
+    `9. 【必含片尾收尾感言】除中段反应外，必须在 JSON 数组最后额外追加 1 条结尾收尾台词：{"timeSec": ${outroSec}, "text": "8-26字刚一起看完整个视频的真实余韵/收获/吐槽", "emotion": "happy", "secondaryExpression": "cat", "basis": "看完全片", "isOutro": true}。要有刚陪用户看完最后一秒的真情实感，严禁任何元评价禁词。`,
   ];
 
   const lines: string[] = [
@@ -541,14 +770,14 @@ export function buildSubtitleCompanionScriptMessages(
       lines.push(`  [${formatTimestamp(startSec)}] ${w.snippet}`);
     }
   });
-  if (params.hotComments && params.hotComments.length > 0) {
-    lines.push('\n【内容亮点线索（仅供内部理解，禁止提及来源）】');
-    for (const c of params.hotComments.slice(0, 4)) {
-      if (!containsBannedSubtitleMeta(c.text)) {
-        lines.push(`- ${c.text}`);
-      }
-    }
-  }
+
+  appendEnrichedContextLines(lines, {
+    description: params.description ?? params.video.description,
+    hotComments: params.hotComments,
+    companionMemory: params.companionMemory,
+    recentWatchHistory: params.recentWatchHistory,
+    isSubtitleContext: true,
+  });
 
   return [
     { role: 'system', content: rules.join('\n') },
@@ -575,6 +804,7 @@ export interface ParseCompanionScriptOptions {
   referenceHighlights?: DanmakuHighlight[];
   idPrefix?: string;
   isSubtitleContext?: boolean;
+  videoTitle?: string;
 }
 
 export function parseCompanionScriptResponse(
@@ -626,25 +856,66 @@ export function parseCompanionScriptResponse(
     expression: NekoExpression;
     secondaryExpression?: NekoExpression;
     basis: string;
+    isOutro?: boolean;
   }
 
-  const normalized: RawCue[] = [];
+  const normalizedMid: RawCue[] = [];
+  let parsedOutro: RawCue | null = null;
   let parseIdx = 0;
   for (const item of parsed) {
     if (!item || typeof item !== 'object') continue;
     const obj = item as Record<string, unknown>;
+    const isOutro = Boolean(obj.isOutro);
     const rawVal = obj.triggerSec ?? obj.timeSec;
     const rawTime = typeof rawVal === 'number' ? rawVal : Number(rawVal);
-    if (!Number.isFinite(rawTime)) continue;
+    if (!isOutro && !Number.isFinite(rawTime)) continue;
 
     const rawLine = typeof obj.text === 'string' ? obj.text : '';
     const preLen = rawLine.trim().length;
     if (preLen < 4) continue;
 
+    if (isOutro) {
+      const text = sanitizeSpokenViewerLine(rawLine, {
+        persona,
+        index: parseIdx++,
+        isSubtitleContext,
+        isOutro: true,
+        minLen: 8,
+        maxLen: 26,
+        videoTitle: options.videoTitle,
+      });
+      if (text.length < 8) continue;
+
+      const expression = mapToValidExpression(obj.expression ?? obj.emotion);
+      const hasSecondary =
+        obj.secondaryExpression !== undefined &&
+        obj.secondaryExpression !== null &&
+        String(obj.secondaryExpression).trim() !== '';
+      const secondaryExpression = hasSecondary
+        ? mapToValidExpression(obj.secondaryExpression)
+        : undefined;
+      const basisRaw = typeof obj.basis === 'string' ? obj.basis : '';
+      const basis = sanitizeBasisLabel(basisRaw || '看完全片', isSubtitleContext) || '看完全片';
+      parsedOutro = {
+        triggerSec: computeOutroTriggerSec(durationSec),
+        text,
+        expression,
+        ...(secondaryExpression ? { secondaryExpression } : {}),
+        basis,
+        isOutro: true,
+      };
+      continue;
+    }
+
     let triggerSec = Math.max(0, Math.round(rawTime));
     if (durationSec !== undefined) {
-      const upper = Math.max(8, Math.round(durationSec) - 3);
-      triggerSec = Math.max(4, Math.min(upper, triggerSec));
+      const outroFloor = computeOutroTriggerSec(durationSec);
+      const upper = Math.max(4, Math.min(Math.round(durationSec) - 3, Math.floor(outroFloor - 1)));
+      if (durationSec > 8) {
+        triggerSec = Math.max(4, Math.min(upper, triggerSec));
+      } else {
+        triggerSec = Math.max(0, Math.min(Math.max(0, Math.floor(outroFloor - 1)), triggerSec));
+      }
     }
 
     const near = nearestHighlight(triggerSec);
@@ -668,7 +939,7 @@ export function parseCompanionScriptResponse(
     const basisRaw = typeof obj.basis === 'string' ? obj.basis : '';
     const basis = sanitizeBasisLabel(basisRaw, isSubtitleContext);
 
-    normalized.push({
+    normalizedMid.push({
       triggerSec,
       text,
       expression,
@@ -677,7 +948,7 @@ export function parseCompanionScriptResponse(
     });
   }
 
-  normalized.sort((a, b) => a.triggerSec - b.triggerSec);
+  normalizedMid.sort((a, b) => a.triggerSec - b.triggerSec);
 
   const isNearExtremeSpike = (sec: number) =>
     refHighlights.some(
@@ -688,7 +959,7 @@ export function parseCompanionScriptResponse(
     );
 
   const kept: CompanionCue[] = [];
-  for (const item of normalized) {
+  for (const item of normalizedMid) {
     if (kept.length >= maxCues) break;
     if (kept.length > 0) {
       const prev = kept[kept.length - 1];
@@ -705,6 +976,16 @@ export function parseCompanionScriptResponse(
     kept.push({
       id: `${idPrefix}_${kept.length}`,
       ...item,
+    });
+  }
+
+  if (parsedOutro) {
+    const lastMidSec = kept.length > 0 ? kept[kept.length - 1].triggerSec : undefined;
+    kept.push({
+      id: `${idPrefix}_outro`,
+      ...parsedOutro,
+      triggerSec: computeOutroTriggerSec(durationSec, lastMidSec),
+      isOutro: true,
     });
   }
 
@@ -747,7 +1028,7 @@ function buildSubtitleFallbackLine(
 }
 
 export function buildFallbackCompanionCues(params: {
-  video: Pick<VideoInfo, 'title' | 'platform'>;
+  video: Pick<VideoInfo, 'title' | 'platform'> & { author?: string; description?: string };
   persona: CompanionPersona;
   density?: CompanionDensity;
   durationSec?: number;
@@ -761,6 +1042,12 @@ export function buildFallbackCompanionCues(params: {
     durationSec: params.durationSec,
   });
   const suffix = params.persona === 'playful_catgirl' ? '喵！' : '呀！';
+  const outroVideo = {
+    platform: params.video.platform,
+    title: params.video.title,
+    author: params.video.author ?? '',
+    description: params.video.description,
+  };
 
   if (typeof params.singleAdHocAtSec === 'number') {
     const t = Math.max(0, Math.round(params.singleAdHocAtSec));
@@ -829,7 +1116,12 @@ export function buildFallbackCompanionCues(params: {
         basis: quote ? '名场面' : '高能瞬间',
       });
     }
-    return enforceExpressionDiversity(cues);
+    return ensureOutroCue(cues, {
+      video: outroVideo,
+      persona: params.persona,
+      durationSec: params.durationSec,
+      isSubtitleContext: false,
+    });
   }
 
   if (params.transcriptHighlights.length > 0) {
@@ -851,22 +1143,35 @@ export function buildFallbackCompanionCues(params: {
         basis: line.basis,
       });
     }
-    return enforceExpressionDiversity(cues);
+    return ensureOutroCue(cues, {
+      video: outroVideo,
+      persona: params.persona,
+      durationSec: params.durationSec,
+      isSubtitleContext: true,
+    });
   }
 
   const shortTitle = params.video.title.slice(0, 8);
-  return [
+  return ensureOutroCue(
+    [
+      {
+        id: 'fb_0',
+        triggerSec: Math.min(8, Math.max(1, Math.floor(computeOutroTriggerSec(params.durationSec) - 2))),
+        text: sanitizeSpokenViewerLine(`来看《${shortTitle}》啦，高能喊我${suffix}`, {
+          persona: params.persona,
+        }),
+        expression: 'happy',
+        secondaryExpression: 'cat',
+        basis: '开场陪看',
+      },
+    ],
     {
-      id: 'fb_0',
-      triggerSec: 8,
-      text: sanitizeSpokenViewerLine(`来看《${shortTitle}》啦，高能喊我${suffix}`, {
-        persona: params.persona,
-      }),
-      expression: 'happy',
-      secondaryExpression: 'cat',
-      basis: '开场陪看',
-    },
-  ];
+      video: outroVideo,
+      persona: params.persona,
+      durationSec: params.durationSec,
+      isSubtitleContext: false,
+    }
+  );
 }
 
 export type CompanionCueSource = 'danmaku' | 'subtitle' | 'title_fallback';
@@ -879,11 +1184,13 @@ export interface CompanionCuePlanResult {
 }
 
 export async function planSubtitleCompanionCues(params: {
-  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration'>;
+  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration' | 'description'>;
   persona: CompanionPersona;
   density: CompanionDensity;
   segments: TranscriptSegment[];
   hotComments?: HotCommentItem[];
+  companionMemory?: string;
+  recentWatchHistory?: RecentWatchHistoryItem[];
   generateCues?: (subtitleWindows: TranscriptHighlightWindow[]) => Promise<CompanionCue[] | null>;
   durationSec?: number;
 }): Promise<CompanionCue[]> {
@@ -921,15 +1228,22 @@ export async function planSubtitleCompanionCues(params: {
       transcriptHighlights: subtitleWindows,
     });
   }
-  return cues;
+  return ensureOutroCue(cues, {
+    video: params.video,
+    persona: params.persona,
+    durationSec: effDuration,
+    isSubtitleContext: true,
+  });
 }
 
 export async function planCompanionCues(params: {
-  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration'>;
+  video: Pick<VideoInfo, 'platform' | 'title' | 'author' | 'duration' | 'description'>;
   persona: CompanionPersona;
   density: CompanionDensity;
   danmakuItems: DanmakuItem[];
   hotComments: HotCommentItem[];
+  companionMemory?: string;
+  recentWatchHistory?: RecentWatchHistoryItem[];
   resolveTranscriptSegments: () => Promise<TranscriptSegment[]>;
   generateDanmakuCues?: (highlights: DanmakuHighlight[]) => Promise<CompanionCue[] | null>;
   generateSubtitleCues?: (windows: TranscriptHighlightWindow[]) => Promise<CompanionCue[] | null>;
@@ -974,7 +1288,12 @@ export async function planCompanionCues(params: {
       });
     }
     return {
-      cues,
+      cues: ensureOutroCue(cues, {
+        video: params.video,
+        persona: params.persona,
+        durationSec: effDuration,
+        isSubtitleContext: false,
+      }),
       source: 'danmaku',
       histogram,
       usedSubtitleFallback: false,
@@ -995,12 +1314,19 @@ export async function planCompanionCues(params: {
       density: params.density,
       segments,
       hotComments: params.hotComments,
+      companionMemory: params.companionMemory,
+      recentWatchHistory: params.recentWatchHistory,
       generateCues: params.generateSubtitleCues,
       durationSec: effDuration,
     });
     if (subCues.length > 0) {
       return {
-        cues: subCues,
+        cues: ensureOutroCue(subCues, {
+          video: params.video,
+          persona: params.persona,
+          durationSec: effDuration,
+          isSubtitleContext: true,
+        }),
         source: 'subtitle',
         histogram,
         usedSubtitleFallback: true,
@@ -1017,7 +1343,12 @@ export async function planCompanionCues(params: {
     transcriptHighlights: [],
   });
   return {
-    cues: fallbackCues,
+    cues: ensureOutroCue(fallbackCues, {
+      video: params.video,
+      persona: params.persona,
+      durationSec: effDuration,
+      isSubtitleContext: false,
+    }),
     source: 'title_fallback',
     histogram,
     usedSubtitleFallback: true,

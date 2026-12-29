@@ -1,4 +1,5 @@
 import {
+  computeOutroTriggerSec,
   getComplementaryExpression,
   type CompanionCue,
 } from '../../shared/companionPlanner';
@@ -17,8 +18,11 @@ export interface ControllableVideoElement {
   duration: number;
   volume: number;
   paused: boolean;
+  ended?: boolean;
   play?: () => Promise<void> | void;
   pause?: () => void;
+  addEventListener?: (type: string, listener: EventListener) => void;
+  removeEventListener?: (type: string, listener: EventListener) => void;
 }
 
 export interface TtsAudioPayload {
@@ -296,6 +300,16 @@ export class CompanionController {
   private lastIdleExpr: NekoExpression | null = null;
   private lastSpeechEndedAt = Date.now();
 
+  // Per-video-session outro deduplication & <video> ended listener
+  private videoSessionKey = 'session_0';
+  private sessionSeq = 0;
+  private outroPlayedForKey: string | null = null;
+  private pendingOutroAfterSpeech = false;
+  private boundEndedVideo: ControllableVideoElement | null = null;
+  private readonly handleVideoEndedDomEvent: EventListener = () => {
+    this.onVideoEnded();
+  };
+
   // Queued system notification cues (never violently interrupt an ongoing cue)
   private pendingSystemQueue: SystemVoiceCueId[] = [];
   private queueDrainTimer: ReturnType<typeof setTimeout> | null = null;
@@ -381,6 +395,66 @@ export class CompanionController {
     return this.hasRichDanmakuCues;
   }
 
+  public hasOutroPlayedForSession(sessionKey?: string): boolean {
+    const key = sessionKey ?? this.videoSessionKey;
+    return this.outroPlayedForKey === key;
+  }
+
+  public getOutroPlayedForKey(): string | null {
+    return this.outroPlayedForKey;
+  }
+
+  private detachEndedListener(): void {
+    if (!this.boundEndedVideo) return;
+    try {
+      this.boundEndedVideo.removeEventListener?.('ended', this.handleVideoEndedDomEvent);
+    } catch {
+      // ignore
+    }
+    this.boundEndedVideo = null;
+  }
+
+  private syncEndedListener(): void {
+    if (this.destroyed || !this.enabled) {
+      this.detachEndedListener();
+      return;
+    }
+    const video = this.opts.getVideo();
+    if (video === this.boundEndedVideo) return;
+    this.detachEndedListener();
+    if (video && typeof video.addEventListener === 'function') {
+      try {
+        video.addEventListener('ended', this.handleVideoEndedDomEvent);
+        this.boundEndedVideo = video;
+      } catch {
+        this.boundEndedVideo = null;
+      }
+    }
+  }
+
+  private shouldPrefetchOutro(
+    outroCue: CompanionCue | undefined,
+    nowTimeSec: number
+  ): boolean {
+    if (!outroCue) return false;
+    if (this.hasOutroPlayedForSession()) return false;
+    if (this.playedIds.has(outroCue.id)) return false;
+    if (this.audioCache.has(outroCue.id) || this.prefetchInFlight.has(outroCue.id)) {
+      return false;
+    }
+    const video = this.opts.getVideo();
+    const rawDur = video?.duration;
+    const effDuration =
+      typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0
+        ? rawDur
+        : outroCue.triggerSec > 0
+          ? outroCue.triggerSec + 1.5
+          : 0;
+    if (effDuration > 0 && effDuration <= 120) return true;
+    if (effDuration > 0 && effDuration - nowTimeSec <= 45) return true;
+    return outroCue.triggerSec - nowTimeSec <= 45;
+  }
+
   public getPreloadedSystemCueIds(): SystemVoiceCueId[] {
     return this.systemPreloader.getPreloadedIds();
   }
@@ -395,6 +469,7 @@ export class CompanionController {
     this.enabled = enabled;
     if (enabled) {
       this.lastSpeechEndedAt = Date.now();
+      this.syncEndedListener();
       this.startPolling();
       this.prefetchUpcoming();
       this.preloadSystemCues();
@@ -402,6 +477,8 @@ export class CompanionController {
     } else {
       this.subtitleReplanEpoch += 1;
       this.pendingSystemQueue = [];
+      this.pendingOutroAfterSpeech = false;
+      this.detachEndedListener();
       this.clearQueueDrainTimer();
       this.clearExternalTimers();
       this.externalReading = false;
@@ -443,6 +520,7 @@ export class CompanionController {
       fromRichDanmaku?: boolean;
       interruptSpeech?: boolean;
       prefetchFromSec?: number;
+      videoSessionKey?: string;
     }
   ): void {
     if (this.destroyed) return;
@@ -451,14 +529,35 @@ export class CompanionController {
       this.stopSpeaking();
       this.restoreVideoAudio(true);
     }
+
+    const sameSession =
+      Boolean(options?.videoSessionKey) && options?.videoSessionKey === this.videoSessionKey;
+    if (options?.videoSessionKey) {
+      if (!sameSession) {
+        this.videoSessionKey = options.videoSessionKey;
+        this.pendingOutroAfterSpeech = false;
+      }
+    } else {
+      this.sessionSeq += 1;
+      this.videoSessionKey = `session_${this.sessionSeq}`;
+      this.pendingOutroAfterSpeech = false;
+    }
+
+    const outroAlreadyPlayed = sameSession && this.hasOutroPlayedForSession();
     this.cacheEpoch += 1;
     this.hasRichDanmakuCues = Boolean(options?.fromRichDanmaku);
     this.cues = [...cues].sort((a, b) => a.triggerSec - b.triggerSec);
     this.playedIds.clear();
+    if (outroAlreadyPlayed) {
+      for (const cue of this.cues) {
+        if (cue.isOutro) this.playedIds.add(cue.id);
+      }
+    }
     this.audioCache.clear();
     this.prefetchInFlight.clear();
     this.lastTickTimeSec = options?.prefetchFromSec ?? null;
     this.prefetchAnchorSec = options?.prefetchFromSec ?? null;
+    this.syncEndedListener();
     this.emitState();
     if (this.enabled && !this.opts.getMuted()) {
       this.prefetchUpcoming(options?.prefetchFromSec);
@@ -496,6 +595,7 @@ export class CompanionController {
       fromRichDanmaku: false,
       interruptSpeech: false,
       prefetchFromSec: nowSec,
+      videoSessionKey: this.videoSessionKey,
     });
     return true;
   }
@@ -508,6 +608,8 @@ export class CompanionController {
     const clamped = Math.max(0, newTimeSec);
     if (this.lastTickTimeSec !== null && clamped < this.lastTickTimeSec - 5) {
       for (const cue of this.cues) {
+        // Never reset outro cue play state within the same video session
+        if (cue.isOutro) continue;
         if (cue.triggerSec >= clamped - 2) {
           this.playedIds.delete(cue.id);
         }
@@ -584,17 +686,39 @@ export class CompanionController {
     );
 
     const upcoming = this.cues
-      .filter((c) => !this.playedIds.has(c.id) && c.triggerSec >= nowTime - 2)
+      .filter(
+        (c) =>
+          !this.playedIds.has(c.id) &&
+          c.triggerSec >= nowTime - 2 &&
+          (!c.isOutro || this.shouldPrefetchOutro(c, nowTime))
+      )
       .slice(0, aheadCount);
 
-    const candidates =
+    const baseCandidates =
       upcoming.length > 0
         ? upcoming
-        : this.cues.filter((c) => !this.playedIds.has(c.id)).slice(0, aheadCount);
+        : this.cues
+            .filter(
+              (c) =>
+                !this.playedIds.has(c.id) &&
+                (!c.isOutro || this.shouldPrefetchOutro(c, nowTime))
+            )
+            .slice(0, aheadCount);
+
+    const candidates = [...baseCandidates];
+    const outroCue = this.cues.find((c) => c.isOutro && !this.playedIds.has(c.id));
+    if (
+      outroCue &&
+      this.shouldPrefetchOutro(outroCue, nowTime) &&
+      !candidates.some((c) => c.id === outroCue.id)
+    ) {
+      candidates.push(outroCue);
+    }
 
     const epoch = this.cacheEpoch;
     for (const cue of candidates) {
-      if (this.prefetchInFlight.size >= maxConcurrency) break;
+      const isUrgentOutro = Boolean(cue.isOutro && this.shouldPrefetchOutro(cue, nowTime));
+      if (!isUrgentOutro && this.prefetchInFlight.size >= maxConcurrency) break;
       if (this.audioCache.has(cue.id) || this.prefetchInFlight.has(cue.id)) continue;
       this.startPrefetch(cue, epoch);
     }
@@ -626,7 +750,8 @@ export class CompanionController {
                   !this.playedIds.has(c.id) &&
                   c.triggerSec >= videoTime - 2 &&
                   !this.audioCache.has(c.id) &&
-                  !this.prefetchInFlight.has(c.id)
+                  !this.prefetchInFlight.has(c.id) &&
+                  (!c.isOutro || this.shouldPrefetchOutro(c, videoTime))
               )
               .slice(0, Math.max(1, this.prefetchAheadCount));
             const maxConc = Math.max(
@@ -642,7 +767,9 @@ export class CompanionController {
   }
 
   public tick(): void {
-    if (this.destroyed || !this.enabled || this.isSpeaking || this.externalReading) return;
+    if (this.destroyed || !this.enabled) return;
+    this.syncEndedListener();
+    if (this.isSpeaking || this.externalReading) return;
     const video = this.opts.getVideo();
     if (!video || video.paused) return;
     const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
@@ -653,15 +780,54 @@ export class CompanionController {
       this.lastTickTimeSec = currentTime;
     }
 
-    const match = this.cues.find(
-      (cue) =>
-        !this.playedIds.has(cue.id) &&
-        cue.triggerSec <= currentTime &&
-        currentTime <= cue.triggerSec + 4
-    );
+    const outroCue = this.cues.find((c) => c.isOutro && !this.playedIds.has(c.id));
+    if (outroCue && this.shouldPrefetchOutro(outroCue, currentTime)) {
+      this.prefetchUpcoming(currentTime);
+    }
+
+    const match = this.cues.find((cue) => {
+      if (this.playedIds.has(cue.id)) return false;
+      if (cue.isOutro) {
+        if (this.hasOutroPlayedForSession()) return false;
+        const effTrigger =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? computeOutroTriggerSec(video.duration)
+            : cue.triggerSec;
+        return currentTime >= effTrigger && currentTime <= effTrigger + 4;
+      }
+      return cue.triggerSec <= currentTime && currentTime <= cue.triggerSec + 4;
+    });
     if (match) {
+      if (match.isOutro) {
+        this.outroPlayedForKey = this.videoSessionKey;
+      }
       void this.deliverCue(match);
     }
+  }
+
+  /**
+   * Backup trigger bound to HTML5 `<video>` `ended` event.
+   * Strictly deduplicated per video session and NEVER cancels an already-playing outro line.
+   */
+  public onVideoEnded(): void {
+    if (this.destroyed || !this.enabled || this.externalReading) return;
+    // Never interrupt or cut off an outro cue that is already speaking
+    if (this.isSpeaking && this.activeCue?.isOutro) {
+      return;
+    }
+    if (this.hasOutroPlayedForSession()) {
+      return;
+    }
+    const outroCue = this.cues.find((c) => c.isOutro);
+    if (!outroCue) return;
+
+    if (this.isSpeaking) {
+      this.pendingOutroAfterSpeech = true;
+      return;
+    }
+
+    this.outroPlayedForKey = this.videoSessionKey;
+    void this.deliverCue(outroCue);
   }
 
   public async speakCueNow(overrideCue?: CompanionCue): Promise<boolean> {
@@ -835,6 +1001,10 @@ export class CompanionController {
     const token = ++this.speechToken;
     if (!meta.isSystemCue) {
       this.playedIds.add(cue.id);
+      if (cue.isOutro) {
+        this.outroPlayedForKey = this.videoSessionKey;
+        this.pendingOutroAfterSpeech = false;
+      }
     }
 
     // Pause idle watching reactions while speaking
@@ -888,7 +1058,12 @@ export class CompanionController {
     // Re-check mute after async TTS synthesis
     if (audioPayload && audioPayload.audioBase64 && !this.opts.getMuted()) {
       const video = this.opts.getVideo();
-      if (video && !video.paused) {
+      if (cue.isOutro) {
+        // When video is already ended/paused at the tail, skip ducking/pausing completely
+        if (video && !video.ended && !video.paused) {
+          this.applyVideoAudioDucking(video, { forceDuckInsteadOfPause: true });
+        }
+      } else if (video && !video.paused) {
         this.applyVideoAudioDucking(video);
       } else if (video && !meta.isSystemCue) {
         // Preserve existing behavior for script cues triggered manually when video may be paused
@@ -1000,6 +1175,19 @@ export class CompanionController {
     this.opts.onExpression?.('default');
     this.restoreVideoAudio(false);
     this.emitState();
+
+    // Drain pending outro queued from `ended` during a mid-video cue before idle reactions
+    if (this.pendingOutroAfterSpeech && this.enabled && !this.destroyed) {
+      this.pendingOutroAfterSpeech = false;
+      if (!this.hasOutroPlayedForSession()) {
+        const outroCue = this.cues.find((c) => c.isOutro);
+        if (outroCue) {
+          this.outroPlayedForKey = this.videoSessionKey;
+          void this.deliverCue(outroCue);
+          return;
+        }
+      }
+    }
 
     // Drain any queued system notification cleanly after a brief breathing pause
     if (this.pendingSystemQueue.length > 0 && this.enabled && !this.destroyed) {
@@ -1194,7 +1382,10 @@ export class CompanionController {
     }, stepMs);
   }
 
-  private applyVideoAudioDucking(video: ControllableVideoElement): void {
+  private applyVideoAudioDucking(
+    video: ControllableVideoElement,
+    options?: { forceDuckInsteadOfPause?: boolean }
+  ): void {
     const behavior = this.opts.getAudioBehavior();
     if (behavior === 'mix') return;
 
@@ -1207,7 +1398,7 @@ export class CompanionController {
     }
 
     const originalVolume = clamp01(video.volume);
-    if (behavior === 'pause') {
+    if (behavior === 'pause' && !options?.forceDuckInsteadOfPause) {
       const wasPlaying = !video.paused;
       this.duckState = {
         video,
@@ -1242,7 +1433,12 @@ export class CompanionController {
     this.duckState = null;
 
     if (state.pausedByCompanion) {
-      if (state.video.paused) {
+      const atEnd =
+        Boolean(state.video.ended) ||
+        (Number.isFinite(state.video.duration) &&
+          state.video.duration > 0 &&
+          state.video.currentTime >= state.video.duration - 0.5);
+      if (state.video.paused && !atEnd) {
         try {
           void Promise.resolve(state.video.play?.()).catch(() => {});
         } catch {
@@ -1274,6 +1470,8 @@ export class CompanionController {
     this.destroyed = true;
     this.subtitleReplanEpoch += 1;
     this.pendingSystemQueue = [];
+    this.pendingOutroAfterSpeech = false;
+    this.detachEndedListener();
     this.clearQueueDrainTimer();
     this.clearExternalTimers();
     this.externalReading = false;
