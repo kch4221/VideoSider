@@ -3,6 +3,7 @@ import {
   type CompanionCue,
 } from '../../shared/companionPlanner';
 import type { CompanionAudioBehavior, NekoExpression } from '../../shared/live2dSettings';
+import type { TranscriptSegment } from '../../shared/types';
 import type { IdleAttentionPose } from './nekoEngine';
 import {
   buildSystemVoiceCue,
@@ -34,6 +35,7 @@ export interface CompanionSpeechState {
   activeCue: CompanionCue | null;
   isSpeaking: boolean;
   usingAudio: boolean;
+  isExternalReading: boolean;
   prefetchedIds: string[];
   playedIds: string[];
 }
@@ -51,6 +53,7 @@ export interface CompanionControllerOptions {
   onLipSync?: (level: number) => void;
   onSimulatedSpeaking?: (active: boolean) => void;
   onTtsError?: (message: string) => void;
+  onPlanSubtitleCues?: (segments: TranscriptSegment[]) => Promise<CompanionCue[]>;
   playAudio?: (
     payload: TtsAudioPayload,
     volume: number,
@@ -72,6 +75,7 @@ export interface CompanionControllerOptions {
   secondaryBeatRatio?: number;
   /** Proactively preload reusable system notification voices when enabled (default true) */
   autoPreloadSystemCues?: boolean;
+  systemPreloadTrickleDelayMs?: number;
   isPageHidden?: () => boolean;
   random?: () => number;
   eventTarget?: Pick<Window, 'addEventListener' | 'removeEventListener'> | null;
@@ -86,10 +90,18 @@ export const IDLE_WATCH_EXPRESSIONS: readonly NekoExpression[] = [
   'shy',
 ] as const;
 
+export const EXTERNAL_READING_EXPRESSIONS: readonly NekoExpression[] = [
+  'happy',
+  'cat',
+  'winkR',
+  'surprised',
+  'shy',
+] as const;
+
 const DEFAULT_POLL_MS = 500;
 const DEFAULT_DUCK_RATIO = 0.25;
 const DEFAULT_DUCK_RAMP_MS = 180;
-const DEFAULT_PREFETCH_AHEAD = 3;
+const DEFAULT_PREFETCH_AHEAD = 4;
 const DEFAULT_PREFETCH_CONCURRENCY = 2;
 const DEFAULT_IDLE_EXPR_MIN_MS = 10_000;
 const DEFAULT_IDLE_EXPR_MAX_MS = 18_000;
@@ -116,7 +128,7 @@ function decodeBase64ToArrayBuffer(b64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-function createWebAudioPlayer(
+export function createWebAudioPlayer(
   sharedCtxRef: { ctx: AudioContext | null }
 ): NonNullable<CompanionControllerOptions['playAudio']> {
   return (payload, volume, onLipSync, onDurationKnown) => {
@@ -251,20 +263,29 @@ export class CompanionController {
 
   private enabled = false;
   private destroyed = false;
+  private hasRichDanmakuCues = false;
+  private subtitleReplanEpoch = 0;
+  private prefetchAheadCount: number;
   private cues: CompanionCue[] = [];
   private playedIds = new Set<string>();
   private audioCache = new Map<string, TtsAudioPayload>();
   private prefetchInFlight = new Set<string>();
   private cacheEpoch = 0;
+  private lastTickTimeSec: number | null = null;
+  private prefetchAnchorSec: number | null = null;
 
   private activeCue: CompanionCue | null = null;
   private isSpeaking = false;
   private usingAudio = false;
+  private externalReading = false;
+  private externalExprIdx = 0;
   private speechToken = 0;
 
   private currentPlayback: AudioPlaybackHandle | null = null;
   private simulatedTimer: ReturnType<typeof setTimeout> | null = null;
   private secondaryExprTimer: ReturnType<typeof setTimeout> | null = null;
+  private externalExprTimer: ReturnType<typeof setInterval> | null = null;
+  private externalPoseTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private rampTimer: ReturnType<typeof setInterval> | null = null;
   private duckState: DuckState | null = null;
@@ -298,11 +319,15 @@ export class CompanionController {
 
   constructor(options: CompanionControllerOptions) {
     this.opts = options;
+    this.prefetchAheadCount = Math.max(1, options.prefetchAheadCount ?? DEFAULT_PREFETCH_AHEAD);
     this.audioPlayer = options.playAudio ?? createWebAudioPlayer(this.sharedCtxRef);
     this.systemPreloader = new SystemVoicePreloader({
       synthesizeTts: options.synthesizeTts,
       canUseTts: options.canUseTts,
       getMuted: options.getMuted,
+      maxConcurrency: options.maxPrefetchConcurrency ?? DEFAULT_PREFETCH_CONCURRENCY,
+      trickleDelayMs: options.systemPreloadTrickleDelayMs,
+      random: options.random,
     });
 
     this.eventTarget =
@@ -337,9 +362,23 @@ export class CompanionController {
       activeCue: this.activeCue,
       isSpeaking: this.isSpeaking,
       usingAudio: this.usingAudio,
+      isExternalReading: this.externalReading,
       prefetchedIds: Array.from(this.audioCache.keys()),
       playedIds: Array.from(this.playedIds),
     };
+  }
+
+  public setPrefetchAheadCount(count: number): void {
+    const next = Math.max(1, count);
+    if (this.prefetchAheadCount === next) return;
+    this.prefetchAheadCount = next;
+    if (this.enabled && !this.opts.getMuted()) {
+      this.prefetchUpcoming(this.prefetchAnchorSec ?? undefined);
+    }
+  }
+
+  public getHasRichDanmakuCues(): boolean {
+    return this.hasRichDanmakuCues;
   }
 
   public getPreloadedSystemCueIds(): SystemVoiceCueId[] {
@@ -361,8 +400,11 @@ export class CompanionController {
       this.preloadSystemCues();
       this.scheduleNextIdleReaction();
     } else {
+      this.subtitleReplanEpoch += 1;
       this.pendingSystemQueue = [];
       this.clearQueueDrainTimer();
+      this.clearExternalTimers();
+      this.externalReading = false;
       this.clearIdleTimers(true);
       this.stopPolling();
       this.stopSpeaking();
@@ -395,18 +437,86 @@ export class CompanionController {
     }
   }
 
-  public setCues(cues: CompanionCue[]): void {
+  public setCues(
+    cues: CompanionCue[],
+    options?: {
+      fromRichDanmaku?: boolean;
+      interruptSpeech?: boolean;
+      prefetchFromSec?: number;
+    }
+  ): void {
     if (this.destroyed) return;
-    this.stopSpeaking();
-    this.restoreVideoAudio(true);
+    const interruptSpeech = options?.interruptSpeech ?? true;
+    if (interruptSpeech) {
+      this.stopSpeaking();
+      this.restoreVideoAudio(true);
+    }
     this.cacheEpoch += 1;
+    this.hasRichDanmakuCues = Boolean(options?.fromRichDanmaku);
     this.cues = [...cues].sort((a, b) => a.triggerSec - b.triggerSec);
     this.playedIds.clear();
     this.audioCache.clear();
     this.prefetchInFlight.clear();
+    this.lastTickTimeSec = options?.prefetchFromSec ?? null;
+    this.prefetchAnchorSec = options?.prefetchFromSec ?? null;
     this.emitState();
     if (this.enabled && !this.opts.getMuted()) {
-      this.prefetchUpcoming();
+      this.prefetchUpcoming(options?.prefetchFromSec);
+    }
+  }
+
+  /**
+   * Reactively triggers subtitle-context companion planning when a transcript
+   * arrives later (e.g., after user-initiated Cloud STT) on a video lacking rich danmaku cues.
+   */
+  public async onTranscriptAvailable(
+    segments: TranscriptSegment[],
+    options?: { force?: boolean }
+  ): Promise<boolean> {
+    if (this.destroyed || !this.enabled || !Array.isArray(segments) || segments.length === 0) {
+      return false;
+    }
+    if (!options?.force && this.hasRichDanmakuCues) return false;
+    const planner = this.opts.onPlanSubtitleCues;
+    if (!planner) return false;
+
+    const reqEpoch = ++this.subtitleReplanEpoch;
+    let planned: CompanionCue[] = [];
+    try {
+      planned = await planner(segments);
+    } catch {
+      return false;
+    }
+    if (this.destroyed || !this.enabled || reqEpoch !== this.subtitleReplanEpoch) {
+      return false;
+    }
+    if (!Array.isArray(planned) || planned.length === 0) return false;
+    const nowSec = this.opts.getVideo()?.currentTime ?? 0;
+    this.setCues(planned, {
+      fromRichDanmaku: false,
+      interruptSpeech: false,
+      prefetchFromSec: nowSec,
+    });
+    return true;
+  }
+
+  /**
+   * Re-prioritizes rolling TTS prefetch toward the next peak windows after a seek.
+   */
+  public onVideoSeeked(newTimeSec: number): void {
+    if (this.destroyed || !Number.isFinite(newTimeSec)) return;
+    const clamped = Math.max(0, newTimeSec);
+    if (this.lastTickTimeSec !== null && clamped < this.lastTickTimeSec - 5) {
+      for (const cue of this.cues) {
+        if (cue.triggerSec >= clamped - 2) {
+          this.playedIds.delete(cue.id);
+        }
+      }
+    }
+    this.lastTickTimeSec = clamped;
+    this.prefetchAnchorSec = clamped;
+    if (this.enabled && !this.opts.getMuted()) {
+      this.prefetchUpcoming(clamped);
     }
   }
 
@@ -465,8 +575,9 @@ export class CompanionController {
     const nowTime =
       typeof fromTimeSec === 'number'
         ? fromTimeSec
-        : (this.opts.getVideo()?.currentTime ?? 0);
-    const aheadCount = Math.max(1, this.opts.prefetchAheadCount ?? DEFAULT_PREFETCH_AHEAD);
+        : (this.prefetchAnchorSec ?? this.opts.getVideo()?.currentTime ?? 0);
+    this.prefetchAnchorSec = nowTime;
+    const aheadCount = Math.max(1, this.prefetchAheadCount);
     const maxConcurrency = Math.max(
       1,
       this.opts.maxPrefetchConcurrency ?? DEFAULT_PREFETCH_CONCURRENCY
@@ -508,7 +619,7 @@ export class CompanionController {
           this.prefetchInFlight.delete(cue.id);
           // Fill remaining concurrency slots in the rolling window
           if (this.enabled && !this.opts.getMuted() && !this.destroyed) {
-            const videoTime = this.opts.getVideo()?.currentTime ?? 0;
+            const videoTime = this.prefetchAnchorSec ?? this.opts.getVideo()?.currentTime ?? 0;
             const remaining = this.cues
               .filter(
                 (c) =>
@@ -517,7 +628,7 @@ export class CompanionController {
                   !this.audioCache.has(c.id) &&
                   !this.prefetchInFlight.has(c.id)
               )
-              .slice(0, Math.max(1, this.opts.prefetchAheadCount ?? DEFAULT_PREFETCH_AHEAD));
+              .slice(0, Math.max(1, this.prefetchAheadCount));
             const maxConc = Math.max(
               1,
               this.opts.maxPrefetchConcurrency ?? DEFAULT_PREFETCH_CONCURRENCY
@@ -531,10 +642,16 @@ export class CompanionController {
   }
 
   public tick(): void {
-    if (this.destroyed || !this.enabled || this.isSpeaking) return;
+    if (this.destroyed || !this.enabled || this.isSpeaking || this.externalReading) return;
     const video = this.opts.getVideo();
     if (!video || video.paused) return;
     const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+
+    if (this.lastTickTimeSec !== null && Math.abs(currentTime - this.lastTickTimeSec) > 5) {
+      this.onVideoSeeked(currentTime);
+    } else {
+      this.lastTickTimeSec = currentTime;
+    }
 
     const match = this.cues.find(
       (cue) =>
@@ -580,12 +697,94 @@ export class CompanionController {
 
   private async deliverSystemCueNow(id: SystemVoiceCueId): Promise<void> {
     if (this.destroyed || !this.enabled) return;
-    const cue = buildSystemVoiceCue(id, ++this.systemCueSeq);
+    const picked = this.systemPreloader.pickNextVariant(id);
+    const cue = buildSystemVoiceCue(id, ++this.systemCueSeq, picked.variantIndex);
 
     await this.deliverCueInternal(cue, {
       isSystemCue: true,
-      resolveAudio: async () => this.systemPreloader.getOrSynthesize(id),
+      resolveAudio: async () =>
+        this.systemPreloader.getOrSynthesizeVariant(id, picked.variantIndex),
     });
+  }
+
+  // -------------------------------------------------------------------------
+  // External Assistant Chat Message Read-Aloud Integration
+  // -------------------------------------------------------------------------
+
+  private clearExternalTimers(): void {
+    if (this.externalExprTimer !== null) {
+      clearInterval(this.externalExprTimer);
+      this.externalExprTimer = null;
+    }
+    if (this.externalPoseTimer !== null) {
+      clearInterval(this.externalPoseTimer);
+      this.externalPoseTimer = null;
+    }
+  }
+
+  private applyExternalExpressionAndPose(rotateExpr: boolean): void {
+    if (this.destroyed || !this.enabled || !this.externalReading) return;
+    if (rotateExpr) {
+      const expr =
+        EXTERNAL_READING_EXPRESSIONS[this.externalExprIdx % EXTERNAL_READING_EXPRESSIONS.length];
+      this.externalExprIdx += 1;
+      this.opts.onExpression?.(expr);
+    }
+    const tiltDir = this.random() < 0.5 ? -1 : 1;
+    this.opts.onIdlePose?.({
+      tiltZ: tiltDir * (3.2 + this.random() * 3.0),
+      lookX: -0.18 + (this.random() - 0.5) * 0.28,
+      lookY: (this.random() - 0.35) * 0.22,
+    });
+  }
+
+  /**
+   * Animates the Live2D companion during external AI chat message read-aloud without
+   * setting `activeCue` (so no duplicate chat-text speech bubble covers the chat).
+   * Restores ducked volume WITHOUT calling `video.play()` so read-aloud's auto-pause persists.
+   */
+  public beginExternalSpeech(_chunkMeta?: { chunkIndex?: number; totalChunks?: number }): void {
+    if (this.destroyed || !this.enabled) return;
+    if (this.isSpeaking) {
+      this.stopCompanionSpeechOnly(true);
+    }
+    this.clearIdleTimers(false);
+    this.clearExternalTimers();
+    this.externalReading = true;
+    this.activeCue = null;
+    this.opts.onSimulatedSpeaking?.(false);
+    this.applyExternalExpressionAndPose(true);
+    this.emitState();
+
+    this.externalExprTimer = setInterval(() => {
+      if (this.destroyed || !this.enabled || !this.externalReading) return;
+      this.applyExternalExpressionAndPose(true);
+    }, 5000);
+    this.externalPoseTimer = setInterval(() => {
+      if (this.destroyed || !this.enabled || !this.externalReading) return;
+      this.applyExternalExpressionAndPose(false);
+    }, 3200);
+  }
+
+  public updateExternalLipSync(level: number): void {
+    if (this.destroyed || !this.enabled || !this.externalReading) return;
+    const clamped = Number.isFinite(level) ? Math.max(0, Math.min(1, level)) : 0;
+    this.opts.onLipSync?.(clamped);
+  }
+
+  public endExternalSpeech(): void {
+    this.clearExternalTimers();
+    if (!this.externalReading) return;
+    this.externalReading = false;
+    this.opts.onLipSync?.(0);
+    this.opts.onSimulatedSpeaking?.(false);
+    this.opts.onIdlePose?.(null);
+    this.opts.onExpression?.('default');
+    this.lastSpeechEndedAt = Date.now();
+    this.emitState();
+    if (this.enabled && !this.destroyed) {
+      this.scheduleNextIdleReaction();
+    }
   }
 
   public async deliverCue(cue: CompanionCue): Promise<void> {
@@ -820,7 +1019,7 @@ export class CompanionController {
     }
   }
 
-  public stopSpeaking(): void {
+  private stopCompanionSpeechOnly(restoreVolumeWithoutPlay: boolean): void {
     this.speechToken += 1;
     this.clearSecondaryExprTimer();
     this.clearQueueDrainTimer();
@@ -838,8 +1037,27 @@ export class CompanionController {
     this.activeCue = null;
     this.opts.onSimulatedSpeaking?.(false);
     this.opts.onLipSync?.(0);
+    if (restoreVolumeWithoutPlay) {
+      const st = this.duckState;
+      this.duckState = null;
+      this.clearRampTimer();
+      if (st && !st.pausedByCompanion) {
+        try {
+          st.video.volume = clamp01(st.originalVolume);
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      this.restoreVideoAudio(true);
+    }
+  }
+
+  public stopSpeaking(suppressVideoResume = false): void {
+    this.clearExternalTimers();
+    this.externalReading = false;
+    this.stopCompanionSpeechOnly(suppressVideoResume);
     this.opts.onExpression?.('default');
-    this.restoreVideoAudio(true);
     this.emitState();
 
     if (this.enabled && !this.destroyed) {
@@ -1054,8 +1272,11 @@ export class CompanionController {
   public destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.subtitleReplanEpoch += 1;
     this.pendingSystemQueue = [];
     this.clearQueueDrainTimer();
+    this.clearExternalTimers();
+    this.externalReading = false;
     this.clearIdleTimers(true);
     this.clearSecondaryExprTimer();
     this.stopPolling();

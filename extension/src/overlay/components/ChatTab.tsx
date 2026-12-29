@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useReducer, useRef, useState } from 'rea
 import {
   AlertCircle,
   Camera,
+  Check,
   CheckCircle2,
+  Copy,
   History,
   ListTree,
   Loader2,
@@ -15,6 +17,7 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import { getVisibleImageAttachments } from '../../shared/frameCapture';
@@ -96,6 +99,9 @@ interface ChatTabProps {
   onClear: () => void;
   onSeek: (seconds: number) => void;
   onOpenSettings: () => void;
+  readingMessageId?: string | null;
+  readingLoading?: boolean;
+  onToggleReadAloud?: (msg: ChatMessage) => void;
   inputValue?: string;
   onInputChange?: (next: string | ((prev: string) => string)) => void;
 }
@@ -133,6 +139,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   onClear,
   onSeek,
   onOpenSettings,
+  readingMessageId = null,
+  readingLoading = false,
+  onToggleReadAloud,
   inputValue,
   onInputChange,
 }) => {
@@ -140,6 +149,8 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   const input = inputValue !== undefined ? inputValue : localInput;
   const setInput = onInputChange ?? setLocalInput;
   const [lightboxImage, setLightboxImage] = useState<ChatImageAttachment | null>(null);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const [voiceState, dispatchVoice] = useReducer(voiceInputReducer, INITIAL_VOICE_INPUT_STATE);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -176,6 +187,10 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
       cancelRecordingRef.current = true;
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         try {
@@ -414,6 +429,22 @@ export const ChatTab: React.FC<ChatTabProps> = ({
     }
     dispatchVoice({ type: 'CANCEL' });
   }, [stopMediaTracks]);
+
+  const handleCopyMessage = useCallback(async (msg: ChatMessage) => {
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      setCopiedMessageId(msg.id);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopiedMessageId(null);
+        copyTimerRef.current = null;
+      }, 1500);
+    } catch {
+      // Clipboard API may be unavailable on non-secure test contexts
+    }
+  }, []);
 
   const currentEngineLabel = getSttEngineDisplayLabel(sttSettings);
   const altEngine: SttEngine = sttSettings.engine === 'cloud' ? 'local' : 'cloud';
@@ -897,7 +928,69 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     <p className="whitespace-pre-wrap break-words leading-relaxed">{msg.content}</p>
                   </div>
                 ) : (
-                  <MarkdownWithTimestamps content={msg.content} onSeek={onSeek} />
+                  <div>
+                    <MarkdownWithTimestamps content={msg.content} onSeek={onSeek} />
+                    {msg.content.trim().length > 0 && (
+                      <div className="mt-1.5 flex items-center gap-1 border-t border-slate-200/50 pt-1 dark:border-white/10">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyMessage(msg)}
+                          className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500 transition hover:bg-black/5 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100"
+                          title={copiedMessageId === msg.id ? '已复制' : '复制回答'}
+                          aria-label={copiedMessageId === msg.id ? '已复制' : '复制'}
+                        >
+                          {copiedMessageId === msg.id ? (
+                            <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>{copiedMessageId === msg.id ? '已复制' : '复制'}</span>
+                        </button>
+                        {onToggleReadAloud && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleReadAloud(msg)}
+                            className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition ${
+                              readingMessageId === msg.id
+                                ? 'bg-pink-500/15 text-pink-700 hover:bg-pink-500/25 dark:bg-pink-500/20 dark:text-pink-200'
+                                : 'text-slate-500 hover:bg-black/5 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-white/10 dark:hover:text-slate-100'
+                            }`}
+                            title={
+                              readingMessageId === msg.id
+                                ? readingLoading
+                                  ? '取消合成'
+                                  : '停止朗读'
+                                : '朗读这条回答（自动暂停视频）'
+                            }
+                            aria-label={
+                              readingMessageId === msg.id
+                                ? readingLoading
+                                  ? '取消合成'
+                                  : '停止朗读'
+                                : '朗读'
+                            }
+                          >
+                            {readingMessageId === msg.id ? (
+                              readingLoading ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Square className="h-2.5 w-2.5 fill-current" />
+                              )
+                            ) : (
+                              <Volume2 className="h-3 w-3" />
+                            )}
+                            <span>
+                              {readingMessageId === msg.id
+                                ? readingLoading
+                                  ? '合成中'
+                                  : '停止'
+                                : '朗读'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             </div>

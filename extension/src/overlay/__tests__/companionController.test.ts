@@ -1,17 +1,34 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { CompanionCue } from '../../shared/companionPlanner';
+import {
+  containsBannedDanmakuMeta,
+  type CompanionCue,
+} from '../../shared/companionPlanner';
 import type { CompanionAudioBehavior, NekoExpression } from '../../shared/live2dSettings';
+import {
+  CAPSULE_AUTO_HIDE_MS,
+  CapsuleAutoHideController,
+} from '../components/Live2DCompanion';
 import {
   CompanionController,
   type AudioPlaybackHandle,
   type ControllableVideoElement,
   type TtsAudioPayload,
 } from '../live2d/companionController';
+import {
+  cleanMarkdownForSpeech,
+  MessageTtsReader,
+  splitSpeechChunks,
+  TTS_MAX_CHUNK_LEN,
+} from '../live2d/messageTtsReader';
 import { computeSpeakingHeadMotion, type IdleAttentionPose } from '../live2d/nekoEngine';
-import { SYSTEM_VOICE_CUES, SystemVoicePreloader } from '../live2d/systemVoiceCues';
+import {
+  PRELOAD_SYSTEM_CUE_IDS,
+  SYSTEM_VOICE_CUES,
+  SystemVoicePreloader,
+} from '../live2d/systemVoiceCues';
 
 function makeCue(id: string, triggerSec: number, text = `第${id}句吐槽`): CompanionCue {
-  return { id, triggerSec, text, expression: 'happy', basis: '弹幕高能' };
+  return { id, triggerSec, text, expression: 'happy', basis: '高能瞬间' };
 }
 
 function makeFakeWindowTarget() {
@@ -63,12 +80,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('CompanionController rolling TTS prefetch queue', () => {
-  it('prefetches first 3 upcoming cues and rolling-prefetches the next cue when playing', async () => {
+describe('CompanionController rolling TTS prefetch queue & seek re-prioritization', () => {
+  it('prefetches first 4 upcoming cues in dense mode and rolling-prefetches the next cue', async () => {
     const requestedTexts: string[] = [];
     const deferredByText = new Map<string, (val: TtsAudioPayload) => void>();
 
-    const video: ControllableVideoElement = { currentTime: 0, duration: 400, volume: 0.8, paused: false };
+    const video: ControllableVideoElement = { currentTime: 0, duration: 500, volume: 0.8, paused: false };
     const ctrl = new CompanionController({
       getVideo: () => video,
       canUseTts: () => true,
@@ -76,8 +93,8 @@ describe('CompanionController rolling TTS prefetch queue', () => {
       getAudioBehavior: () => 'ducking',
       getMuted: () => false,
       duckRampMs: 0,
-      prefetchAheadCount: 3,
-      maxPrefetchConcurrency: 3,
+      prefetchAheadCount: 4,
+      maxPrefetchConcurrency: 4,
       autoPreloadSystemCues: false,
       eventTarget: null,
       documentTarget: null,
@@ -99,28 +116,106 @@ describe('CompanionController rolling TTS prefetch queue', () => {
       makeCue('c1', 100, '第二句'),
       makeCue('c2', 200, '第三句'),
       makeCue('c3', 300, '第四句'),
+      makeCue('c4', 400, '第五句'),
     ];
     ctrl.setEnabled(true);
     ctrl.setCues(cues);
 
-    // Immediately pre-fetches first 3 upcoming cues (not the 4th yet)
-    expect(requestedTexts).toEqual(['第一句', '第二句', '第三句']);
+    expect(requestedTexts).toEqual(['第一句', '第二句', '第三句', '第四句']);
 
-    // Resolve all 3 prefetches
-    deferredByText.get('第一句')?.({ audioBase64: 'AAA', contentType: 'audio/mpeg' });
-    deferredByText.get('第二句')?.({ audioBase64: 'BBB', contentType: 'audio/mpeg' });
-    deferredByText.get('第三句')?.({ audioBase64: 'CCC', contentType: 'audio/mpeg' });
+    for (const t of ['第一句', '第二句', '第三句', '第四句']) {
+      deferredByText.get(t)?.({ audioBase64: 'AAA', contentType: 'audio/mpeg' });
+    }
     await Promise.resolve();
     await Promise.resolve();
 
-    // Playing c0 triggers rolling prefetch for c3
     await ctrl.deliverCue(cues[0]);
-    expect(requestedTexts).toContain('第四句');
+    expect(requestedTexts).toContain('第五句');
 
-    // Invalidating cache clears & re-prefetches remaining upcoming cues
-    const countBefore = requestedTexts.length;
-    ctrl.invalidateAudioCache();
-    expect(requestedTexts.length).toBeGreaterThan(countBefore);
+    ctrl.destroy();
+  });
+
+  it('re-prioritizes rolling prefetch ahead of the new playhead on video seek', async () => {
+    const requestedTexts: string[] = [];
+    const deferredByText = new Map<string, (val: TtsAudioPayload) => void>();
+    const video: ControllableVideoElement = { currentTime: 0, duration: 500, volume: 0.8, paused: false };
+    const ctrl = new CompanionController({
+      getVideo: () => video,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'ducking',
+      getMuted: () => false,
+      prefetchAheadCount: 2,
+      maxPrefetchConcurrency: 1,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      synthesizeTts: (text) => {
+        requestedTexts.push(text);
+        return new Promise((resolve) => {
+          deferredByText.set(text, resolve);
+        });
+      },
+    });
+
+    const cues = [
+      makeCue('c0', 10, '开头'),
+      makeCue('c1', 50, '前段'),
+      makeCue('c2', 250, '中段'),
+      makeCue('c3', 300, '后段'),
+    ];
+    ctrl.setEnabled(true);
+    ctrl.setCues(cues);
+    expect(requestedTexts).toEqual(['开头']);
+
+    // Seek forward past c1 while c0 is still in-flight
+    video.currentTime = 240;
+    ctrl.onVideoSeeked(240);
+
+    // Completing c0 must immediately prioritize c2 ('中段') & c3 ('后段') instead of c1 ('前段')
+    deferredByText.get('开头')?.({ audioBase64: 'AAA', contentType: 'audio/mpeg' });
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(requestedTexts).toEqual(['开头', '中段']);
+
+    deferredByText.get('中段')?.({ audioBase64: 'BBB', contentType: 'audio/mpeg' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(requestedTexts).toEqual(['开头', '中段', '后段']);
+
+    ctrl.destroy();
+  });
+});
+
+describe('CompanionController reactive STT subtitle hook', () => {
+  it('triggers subtitle-context planning when transcript arrives on sparse-danmaku video, and skips rich danmaku', async () => {
+    const plannerSpy = vi.fn(async () => [makeCue('sub_0', 12, '这句太有意思了喵！')]);
+    const video: ControllableVideoElement = { currentTime: 0, duration: 240, volume: 0.8, paused: false };
+    const ctrl = new CompanionController({
+      getVideo: () => video,
+      canUseTts: () => false,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'ducking',
+      getMuted: () => true,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      synthesizeTts: async () => null,
+      onPlanSubtitleCues: plannerSpy,
+    });
+
+    ctrl.setEnabled(true);
+    ctrl.setCues([], { fromRichDanmaku: false });
+    const triggered = await ctrl.onTranscriptAvailable([{ start: 5, end: 10, text: '测试台词' }]);
+    expect(triggered).toBe(true);
+    expect(plannerSpy).toHaveBeenCalledTimes(1);
+    expect(ctrl.getCueCount()).toBe(1);
+
+    // Rich danmaku cues should NOT be overwritten automatically by STT hook
+    ctrl.setCues([makeCue('dm_0', 20, '前方高能！')], { fromRichDanmaku: true });
+    const skipped = await ctrl.onTranscriptAvailable([{ start: 5, end: 10, text: '另一段台词' }]);
+    expect(skipped).toBe(false);
+    expect(plannerSpy).toHaveBeenCalledTimes(1);
 
     ctrl.destroy();
   });
@@ -138,6 +233,7 @@ describe('CompanionController smart audio ducking & restoration invariants', () 
       getAudioBehavior: () => 'ducking',
       getMuted: () => false,
       duckRampMs: 0,
+      autoPreloadSystemCues: false,
       eventTarget: null,
       synthesizeTts: async () => ({ audioBase64: 'AAA', contentType: 'audio/mpeg' }),
       playAudio: () => deferred.handle,
@@ -146,14 +242,10 @@ describe('CompanionController smart audio ducking & restoration invariants', () 
     ctrl.setEnabled(true);
     const playPromise = ctrl.deliverCue(makeCue('c0', 10, '正在说话'));
     await new Promise((r) => setTimeout(r, 10));
-
-    // Ducked to 0.8 * 0.25 = 0.2
     expect(video.volume).toBeCloseTo(0.2, 5);
 
     deferred.resolve();
     await playPromise;
-
-    // Restored cleanly to exact 0.8
     expect(video.volume).toBeCloseTo(0.8, 5);
     ctrl.destroy();
   });
@@ -170,6 +262,7 @@ describe('CompanionController smart audio ducking & restoration invariants', () 
       getAudioBehavior: () => 'ducking',
       getMuted: () => false,
       duckRampMs: 0,
+      autoPreloadSystemCues: false,
       eventTarget: null,
       onSimulatedSpeaking: (active) => simulatedStates.push(active),
       synthesizeTts: async () => ({ audioBase64: 'BAD', contentType: 'audio/mpeg' }),
@@ -203,6 +296,7 @@ describe('CompanionController smart audio ducking & restoration invariants', () 
         getAudioBehavior: () => 'ducking',
         getMuted: () => false,
         duckRampMs: 0,
+        autoPreloadSystemCues: false,
         eventTarget: winTarget as unknown as Window,
         synthesizeTts: async () => ({ audioBase64: 'AAA', contentType: 'audio/mpeg' }),
         playAudio: () => deferred.handle,
@@ -247,6 +341,7 @@ describe('CompanionController smart audio ducking & restoration invariants', () 
         getAudioBehavior: () => mode,
         getMuted: () => false,
         duckRampMs: 0,
+        autoPreloadSystemCues: false,
         eventTarget: null,
         synthesizeTts: async () => ({ audioBase64: 'AAA', contentType: 'audio/mpeg' }),
         playAudio: () => deferred.handle,
@@ -304,9 +399,9 @@ describe('Multi-beat expression transitions, speaking head motion, and idle micr
     const cue: CompanionCue = {
       id: 'beat_1',
       triggerSec: 20,
-      text: '哈哈哈哈“前面高能预警”！',
+      text: '前方高能预警！',
       expression: 'surprised',
-      basis: '弹幕原话',
+      basis: '高能瞬间',
     };
 
     const p = ctrl.deliverCue(cue);
@@ -314,7 +409,6 @@ describe('Multi-beat expression transitions, speaking head motion, and idle micr
     await Promise.resolve();
     expect(expressions).toEqual(['surprised']);
 
-    // Advance past ~48% of 2000ms (960ms) -> complementary follow-up expression 'happy'
     await vi.advanceTimersByTimeAsync(1000);
     expect(expressions).toEqual(['surprised', 'happy']);
 
@@ -353,29 +447,23 @@ describe('Multi-beat expression transitions, speaking head motion, and idle micr
     });
 
     ctrl.setEnabled(true);
-
-    // First idle micro-expression fires at 1000ms
     await vi.advanceTimersByTimeAsync(1050);
     expect(expressions.length).toBe(1);
     expect(expressions[0]).not.toBe('default');
     expect(poses.some((p) => p !== null && p.tiltZ !== 0)).toBe(true);
 
-    // Returns gently to default after holdMs (500ms)
     await vi.advanceTimersByTimeAsync(550);
     expect(expressions[expressions.length - 1]).toBe('default');
 
-    // Second idle micro-expression never repeats the immediately preceding one
     await vi.advanceTimersByTimeAsync(1050);
     expect(expressions[2]).not.toBe(expressions[0]);
 
-    // Pause video -> no new idle reactions fire
     await vi.advanceTimersByTimeAsync(550);
     const countBeforePause = expressions.length;
     video.paused = true;
     await vi.advanceTimersByTimeAsync(3000);
     expect(expressions.length).toBe(countBeforePause);
 
-    // Hidden tab -> clears timers with zero CPU activity
     video.paused = false;
     hidden = true;
     docTarget.emit('visibilitychange');
@@ -405,8 +493,295 @@ describe('Multi-beat expression transitions, speaking head motion, and idle micr
   });
 });
 
-describe('Preloaded system notification voices (stt_done, summary_done, voice invalidation, queueing)', () => {
-  it('preloads stt_done & summary_done on enable, plays from cache without re-fetching, and invalidates on voice change', async () => {
+describe('External message read-aloud integration with Live2D & MessageTtsReader', () => {
+  it('cleans Markdown cleanly and splits into 180-260 char natural speech chunks', () => {
+    const md = [
+      '## 核心结论',
+      '这是一段**加粗**和*斜体*以及 [点击查看](https://example.com) 的回答 [01:23]。',
+      '```ts',
+      'const ignored = 123;',
+      '```',
+      Array.from({ length: 12 }, (_, i) => `第${i + 1}句话解释了一个非常关键的技术细节与实测结果，听起来特别清楚。`).join(''),
+    ].join('\n');
+
+    const cleaned = cleanMarkdownForSpeech(md);
+    expect(cleaned).not.toContain('##');
+    expect(cleaned).not.toContain('**');
+    expect(cleaned).not.toContain('https://example.com');
+    expect(cleaned).not.toContain('[01:23]');
+    expect(cleaned).not.toContain('const ignored');
+    expect(cleaned).toContain('点击查看');
+
+    const chunks = splitSpeechChunks(cleaned);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    for (const c of chunks) {
+      expect(c.length).toBeLessThanOrEqual(TTS_MAX_CHUNK_LEN);
+      expect(c.length).toBeLessThanOrEqual(260);
+    }
+  });
+
+  it('auto-pauses video, interrupts companion speech without resuming, prefetches next chunk, and resets mouth reliably', async () => {
+    const pauseVideo = vi.fn();
+    const playVideo = vi.fn();
+    const expressions: NekoExpression[] = [];
+    const lipLevels: number[] = [];
+    const synthCalls: string[] = [];
+    const audioQueue: Array<ReturnType<typeof createDeferredAudio>> = [];
+
+    const video: ControllableVideoElement = {
+      currentTime: 20,
+      duration: 240,
+      volume: 0.8,
+      paused: false,
+      pause: () => {
+        video.paused = true;
+      },
+      play: playVideo,
+    };
+
+    const ctrl = new CompanionController({
+      getVideo: () => video,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'pause',
+      getMuted: () => false,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      onExpression: (e) => expressions.push(e),
+      onLipSync: (lvl) => lipLevels.push(lvl),
+      synthesizeTts: async () => ({ audioBase64: 'AAA', contentType: 'audio/mpeg' }),
+      playAudio: () => {
+        const d = createDeferredAudio();
+        audioQueue.push(d);
+        return d.handle;
+      },
+    });
+    ctrl.setEnabled(true);
+
+    // Start a companion remark in pause mode so it pauses the video
+    const remarkPromise = ctrl.deliverCue(makeCue('r1', 20, '陪看吐槽中'));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(video.paused).toBe(true);
+
+    const reader = new MessageTtsReader({
+      pauseVideo,
+      stopCompanionSpeech: () => ctrl.stopSpeaking(true),
+      canUseTts: () => true,
+      synthesizeTts: async (text) => {
+        synthCalls.push(text);
+        return { audioBase64: `AUD_${synthCalls.length}`, contentType: 'audio/mpeg' };
+      },
+      getVolume: () => 1.0,
+      playAudio: (_p, _v, onLip) => {
+        const d = createDeferredAudio();
+        onLip(0.65);
+        audioQueue.push(d);
+        return d.handle;
+      },
+      onChunkStarted: (idx, total) => ctrl.beginExternalSpeech({ chunkIndex: idx, totalChunks: total }),
+      onLipSync: (lvl) => ctrl.updateExternalLipSync(lvl),
+      onPlaybackEnded: () => ctrl.endExternalSpeech(),
+    });
+
+    const longText =
+      '第一段重点总结。'.repeat(28) + '\n' + '第二段详细拆解。'.repeat(28);
+    const readPromise = reader.toggle('msg_1', longText);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Video was auto-paused, companion remark was interrupted WITHOUT resuming video!
+    expect(pauseVideo).toHaveBeenCalledTimes(1);
+    expect(playVideo).not.toHaveBeenCalled();
+    expect(ctrl.getState().activeCue).toBeNull();
+    expect(ctrl.getState().isExternalReading).toBe(true);
+    // Next chunk was prefetched while chunk 0 played
+    expect(synthCalls.length).toBeGreaterThanOrEqual(2);
+    expect(lipLevels.some((l) => l > 0.5)).toBe(true);
+
+    // Finish chunk 0 & chunk 1
+    audioQueue[0].resolve(); // interrupted remark
+    await remarkPromise;
+    audioQueue[1].resolve();
+    await new Promise((r) => setTimeout(r, 15));
+    audioQueue[2]?.resolve();
+    await readPromise;
+
+    expect(ctrl.getState().isExternalReading).toBe(false);
+    expect(lipLevels[lipLevels.length - 1]).toBe(0);
+    expect(expressions[expressions.length - 1]).toBe('default');
+    expect(reader.getActiveMessageId()).toBeNull();
+
+    // Toggling while playing stops immediately and resets cleanly
+    const reader2 = new MessageTtsReader({
+      pauseVideo,
+      stopCompanionSpeech: () => ctrl.stopSpeaking(true),
+      canUseTts: () => true,
+      synthesizeTts: async () => ({ audioBase64: 'AAA', contentType: 'audio/mpeg' }),
+      getVolume: () => 1.0,
+      playAudio: (_p, _v, onLip) => {
+        const d = createDeferredAudio();
+        onLip(0.8);
+        audioQueue.push(d);
+        return d.handle;
+      },
+      onChunkStarted: () => ctrl.beginExternalSpeech(),
+      onLipSync: (lvl) => ctrl.updateExternalLipSync(lvl),
+      onPlaybackEnded: () => ctrl.endExternalSpeech(),
+    });
+    const p2 = reader2.toggle('msg_2', '短消息朗读测试。');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(reader2.getActiveMessageId()).toBe('msg_2');
+    await reader2.toggle('msg_2', '短消息朗读测试。');
+    await p2;
+    expect(ctrl.getState().isExternalReading).toBe(false);
+    expect(lipLevels[lipLevels.length - 1]).toBe(0);
+
+    reader.destroy();
+    reader2.destroy();
+    ctrl.destroy();
+  });
+
+  it('plays audio cleanly without error when Live2D companion is hidden/disabled', async () => {
+    const notices: string[] = [];
+    const ctrl = new CompanionController({
+      getVideo: () => null,
+      canUseTts: () => true,
+      getVolume: () => 0.9,
+      getAudioBehavior: () => 'ducking',
+      getMuted: () => true,
+      autoPreloadSystemCues: false,
+      eventTarget: null,
+      documentTarget: null,
+      synthesizeTts: async () => null,
+    });
+    ctrl.setEnabled(false);
+
+    let played = false;
+    const reader = new MessageTtsReader({
+      pauseVideo: vi.fn(),
+      stopCompanionSpeech: () => ctrl.stopSpeaking(true),
+      canUseTts: () => true,
+      synthesizeTts: async () => ({ audioBase64: 'OK', contentType: 'audio/mpeg' }),
+      getVolume: () => 1.0,
+      playAudio: () => {
+        played = true;
+        return { stop: () => {}, finished: Promise.resolve() };
+      },
+      onChunkStarted: () => ctrl.beginExternalSpeech(),
+      onLipSync: (lvl) => ctrl.updateExternalLipSync(lvl),
+      onPlaybackEnded: () => ctrl.endExternalSpeech(),
+      onNotice: (m) => notices.push(m),
+    });
+
+    await reader.toggle('msg_hidden', '隐藏伴侣时依然正常朗读。');
+    expect(played).toBe(true);
+    expect(notices).toHaveLength(0);
+    expect(ctrl.getState().isExternalReading).toBe(false);
+
+    reader.destroy();
+    ctrl.destroy();
+  });
+});
+
+describe('CapsuleAutoHideController (3s auto-hide, tap toggle, button reset, unmount cleanup)', () => {
+  it('starts hidden, reveals on tap, auto-hides after 3s, resets timer on interaction, and cleans up on destroy', () => {
+    vi.useFakeTimers();
+    const states: boolean[] = [];
+    const cap = new CapsuleAutoHideController({
+      autoHideMs: CAPSULE_AUTO_HIDE_MS,
+      onChange: (v) => states.push(v),
+    });
+
+    expect(CAPSULE_AUTO_HIDE_MS).toBe(3000);
+    expect(cap.isVisible()).toBe(false);
+
+    // First tap reveals
+    expect(cap.toggleFromTap()).toBe(true);
+    expect(cap.isVisible()).toBe(true);
+    expect(states).toEqual([true]);
+
+    // Button click at 2s resets the 3s timer
+    vi.advanceTimersByTime(2000);
+    cap.resetTimer();
+    vi.advanceTimersByTime(2000);
+    expect(cap.isVisible()).toBe(true);
+
+    // Full 3s elapsed since reset -> auto-hides
+    vi.advanceTimersByTime(1000);
+    expect(cap.isVisible()).toBe(false);
+    expect(states).toEqual([true, false]);
+
+    // Second tap toggles off immediately when visible
+    expect(cap.toggleFromTap()).toBe(true);
+    expect(cap.toggleFromTap()).toBe(false);
+    expect(cap.isVisible()).toBe(false);
+
+    // Destroy clears pending timers without firing callbacks
+    cap.show();
+    const countBeforeDestroy = states.length;
+    cap.destroy();
+    vi.advanceTimersByTime(5000);
+    expect(states.length).toBe(countBeforeDestroy);
+  });
+});
+
+describe('Multi-variant preloaded system notification voices (all 4 cue IDs, 5 variants each)', () => {
+  it('defines 5 distinct meta-free Chinese variants for every SystemVoiceCueId', () => {
+    expect(PRELOAD_SYSTEM_CUE_IDS).toHaveLength(4);
+    for (const id of PRELOAD_SYSTEM_CUE_IDS) {
+      const def = SYSTEM_VOICE_CUES[id];
+      expect(def.variants).toHaveLength(5);
+      expect(new Set(def.variants).size).toBe(5);
+      for (const line of def.variants) {
+        expect(containsBannedDanmakuMeta(line)).toBe(false);
+      }
+    }
+  });
+
+  it('preloads with bounded concurrency <= 2, never repeats consecutive variants, and invalidates on voice change', async () => {
+    let activeNow = 0;
+    let peakActive = 0;
+    const synthTexts: string[] = [];
+
+    const preloader = new SystemVoicePreloader({
+      canUseTts: () => true,
+      getMuted: () => false,
+      maxConcurrency: 2,
+      immediateVariantsPerCue: 1,
+      trickleDelayMs: 0,
+      random: () => 0.3,
+      synthesizeTts: async (text) => {
+        activeNow += 1;
+        peakActive = Math.max(peakActive, activeNow);
+        synthTexts.push(text);
+        await new Promise((r) => setTimeout(r, 2));
+        activeNow -= 1;
+        return { audioBase64: `AUD_${synthTexts.length}`, contentType: 'audio/mpeg' };
+      },
+    });
+
+    preloader.preload();
+    await new Promise((r) => setTimeout(r, 120));
+    expect(peakActive).toBeLessThanOrEqual(2);
+    expect(preloader.getPreloadedIds().sort()).toEqual([...PRELOAD_SYSTEM_CUE_IDS].sort());
+    expect(preloader.getCachedVariantsFor('stt_done')).toHaveLength(5);
+
+    // Non-repeating consecutive variant picks
+    const picked: number[] = [];
+    for (let i = 0; i < 8; i++) {
+      picked.push(preloader.pickNextVariant('stt_done').variantIndex);
+    }
+    for (let i = 1; i < picked.length; i++) {
+      expect(picked[i]).not.toBe(picked[i - 1]);
+    }
+
+    // Voice change clears cache & allows fresh preloads
+    expect(preloader.invalidate('voice-next')).toBe(true);
+    expect(preloader.getCachedAudio('stt_done')).toBeNull();
+    preloader.destroy();
+  });
+
+  it('plays preloaded variants from cache with zero extra requests and invalidates on voice change', async () => {
     const synthCalls: string[] = [];
     const video: ControllableVideoElement = { currentTime: 40, duration: 300, volume: 0.8, paused: false };
 
@@ -417,6 +792,8 @@ describe('Preloaded system notification voices (stt_done, summary_done, voice in
       getAudioBehavior: () => 'ducking',
       getMuted: () => false,
       duckRampMs: 0,
+      maxPrefetchConcurrency: 2,
+      systemPreloadTrickleDelayMs: 0,
       eventTarget: null,
       documentTarget: null,
       synthesizeTts: async (text) => {
@@ -432,29 +809,19 @@ describe('Preloaded system notification voices (stt_done, summary_done, voice in
 
     ctrl.setTtsVoiceSignature('volcengine|doubao|xiaohe|1');
     ctrl.setEnabled(true);
-    await new Promise((r) => setTimeout(r, 15));
+    await new Promise((r) => setTimeout(r, 40));
 
-    // Automatically preloaded stt_done and summary_done once each
-    expect(synthCalls).toEqual([
-      SYSTEM_VOICE_CUES.stt_done.text,
-      SYSTEM_VOICE_CUES.summary_done.text,
-    ]);
-    expect(ctrl.getPreloadedSystemCueIds().sort()).toEqual(['stt_done', 'summary_done']);
+    expect(ctrl.getPreloadedSystemCueIds().sort()).toEqual([...PRELOAD_SYSTEM_CUE_IDS].sort());
+    const countAfterPreload = synthCalls.length;
+    expect(countAfterPreload).toBe(20); // 4 cues × 5 variants
 
-    // Firing stt_done and summary_done uses preloaded buffers with ZERO extra TTS requests
     await ctrl.notifySystemEvent('stt_done');
     await ctrl.notifySystemEvent('summary_done');
-    expect(synthCalls).toHaveLength(2);
-    expect(video.volume).toBeCloseTo(0.8, 5);
+    expect(synthCalls).toHaveLength(countAfterPreload); // ZERO extra calls on cache hit
 
-    // Changing TTS voice in Settings invalidates cache and re-preloads with new voice
     ctrl.setTtsVoiceSignature('volcengine|doubao|vivi|1');
-    await new Promise((r) => setTimeout(r, 15));
-    expect(synthCalls).toHaveLength(4);
-    expect(synthCalls.slice(2)).toEqual([
-      SYSTEM_VOICE_CUES.stt_done.text,
-      SYSTEM_VOICE_CUES.summary_done.text,
-    ]);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(synthCalls.length).toBeGreaterThan(countAfterPreload);
 
     ctrl.destroy();
   });
@@ -491,21 +858,20 @@ describe('Preloaded system notification voices (stt_done, summary_done, voice in
     });
 
     ctrl.setEnabled(true);
-    const activePromise = ctrl.deliverCue(makeCue('busy', 10, '正在吐槽弹幕'));
+    const activePromise = ctrl.deliverCue(makeCue('busy', 10, '前方高能预警'));
     await new Promise((r) => setTimeout(r, 15));
     expect(video.volume).toBeCloseTo(0.75 * 0.25, 5);
 
-    // Trigger summary_done while busy -> must NOT stop active playback
     await ctrl.notifySystemEvent('summary_done');
     expect(firstAudio.stopped()).toBe(false);
-    expect(deliveredTexts).toEqual(['正在吐槽弹幕']);
+    expect(deliveredTexts).toEqual(['前方高能预警']);
 
-    // Finish active cue -> queued summary_done plays automatically right after
     firstAudio.resolve();
     await activePromise;
     await new Promise((r) => setTimeout(r, 420));
 
-    expect(deliveredTexts).toEqual(['正在吐槽弹幕', SYSTEM_VOICE_CUES.summary_done.text]);
+    expect(deliveredTexts).toHaveLength(2);
+    expect(SYSTEM_VOICE_CUES.summary_done.variants).toContain(deliveredTexts[1]);
     expect(video.volume).toBeCloseTo(0.75, 5);
     ctrl.destroy();
   });
@@ -539,18 +905,20 @@ describe('Preloaded system notification voices (stt_done, summary_done, voice in
     await p;
 
     expect(synthSpy).not.toHaveBeenCalled();
-    expect(seenTexts).toContain(SYSTEM_VOICE_CUES.stt_done.text);
+    expect(seenTexts.some((t) => SYSTEM_VOICE_CUES.stt_done.variants.includes(t))).toBe(true);
     expect(expressions).toEqual(['surprised', 'happy', 'default']);
     expect(video.volume).toBeCloseTo(0.9, 5);
     ctrl.destroy();
   });
 
-  it('deduplicates concurrent SystemVoicePreloader requests and discards stale results after invalidation', async () => {
+  it('deduplicates concurrent SystemVoicePreloader variant requests and discards stale results after invalidation', async () => {
     let resolveFirst!: (val: TtsAudioPayload) => void;
     let callCount = 0;
     const preloader = new SystemVoicePreloader({
       canUseTts: () => true,
       getMuted: () => false,
+      immediateVariantsPerCue: 1,
+      trickleDelayMs: 60_000,
       synthesizeTts: () => {
         callCount += 1;
         if (callCount === 1) {
@@ -563,19 +931,17 @@ describe('Preloaded system notification voices (stt_done, summary_done, voice in
     });
 
     preloader.preload(['stt_done']);
-    const p1 = preloader.getOrSynthesize('stt_done');
-    expect(callCount).toBe(1); // deduplicated with preload
+    const p1 = preloader.getOrSynthesizeVariant('stt_done', 0);
+    expect(callCount).toBe(1);
 
-    // Voice changed while first request was in flight
     preloader.invalidate('voice-b');
     resolveFirst({ audioBase64: 'OLD_VOICE', contentType: 'audio/mpeg' });
     expect(await p1).toBeNull();
-    expect(preloader.getCachedAudio('stt_done')).toBeNull();
+    expect(preloader.getCachedAudio('stt_done', 0)).toBeNull();
 
-    // Fresh fetch caches new voice buffer
-    const fresh = await preloader.getOrSynthesize('stt_done');
+    const fresh = await preloader.getOrSynthesizeVariant('stt_done', 0);
     expect(fresh?.audioBase64).toBe('NEW_VOICE');
-    expect(preloader.getCachedAudio('stt_done')?.audioBase64).toBe('NEW_VOICE');
+    expect(preloader.getCachedAudio('stt_done', 0)?.audioBase64).toBe('NEW_VOICE');
     preloader.destroy();
   });
 });

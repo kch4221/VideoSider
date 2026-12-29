@@ -1,5 +1,6 @@
 import {
   buildCompanionScriptMessages,
+  buildSubtitleCompanionScriptMessages,
   parseCompanionScriptResponse,
   type CompanionCue,
 } from '../shared/companionPlanner';
@@ -13,8 +14,9 @@ import {
 } from '../shared/danmaku';
 import { isSupportedVideoUrl } from '../shared/floatingCard';
 import {
-  COMPANION_PERSONA_CONFIGS,
+  resolveCompanionScheduleBudget,
   resolveEffectiveTtsConfig,
+  type CompanionDensity,
   type CompanionPersona,
   type TtsProvider,
 } from '../shared/live2dSettings';
@@ -1099,6 +1101,8 @@ async function generateCompanionScriptViaLlm(params: {
   video: VideoInfo;
   provider: Parameters<typeof streamChatCompletion>[0];
   persona: CompanionPersona;
+  density?: CompanionDensity;
+  mode?: 'danmaku' | 'subtitle';
   danmakuHighlights: DanmakuHighlight[];
   hotComments: HotCommentItem[];
   transcriptHighlights: TranscriptHighlightWindow[];
@@ -1108,15 +1112,35 @@ async function generateCompanionScriptViaLlm(params: {
   if (!params.provider.model.trim()) {
     throw new Error('尚未选择大模型，请在设置中配置 LLM 模型');
   }
-  const messages = buildCompanionScriptMessages({
-    video: params.video,
+  const density: CompanionDensity = params.density ?? 'dense';
+  const effDuration = params.durationSec ?? params.video.duration;
+  const isSubtitleMode = params.mode === 'subtitle';
+  const isAdHoc = typeof params.singleAdHocAtSec === 'number';
+  const budget = resolveCompanionScheduleBudget({
+    density,
     persona: params.persona,
-    danmakuHighlights: params.danmakuHighlights,
-    hotComments: params.hotComments,
-    transcriptHighlights: params.transcriptHighlights,
-    durationSec: params.durationSec,
-    singleAdHocAtSec: params.singleAdHocAtSec,
+    durationSec: effDuration,
   });
+
+  const messages = isSubtitleMode
+    ? buildSubtitleCompanionScriptMessages({
+        video: params.video,
+        persona: params.persona,
+        density,
+        subtitleWindows: params.transcriptHighlights,
+        hotComments: params.hotComments,
+        durationSec: effDuration,
+      })
+    : buildCompanionScriptMessages({
+        video: params.video,
+        persona: params.persona,
+        density,
+        danmakuHighlights: params.danmakuHighlights,
+        hotComments: params.hotComments,
+        transcriptHighlights: params.transcriptHighlights,
+        durationSec: effDuration,
+        singleAdHocAtSec: params.singleAdHocAtSec,
+      });
 
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 45_000);
@@ -1146,14 +1170,19 @@ async function generateCompanionScriptViaLlm(params: {
     throw new Error(streamError);
   }
 
-  const personaCfg =
-    COMPANION_PERSONA_CONFIGS[params.persona] ?? COMPANION_PERSONA_CONFIGS.playful_catgirl;
-  const isAdHoc = typeof params.singleAdHocAtSec === 'number';
   const cues = parseCompanionScriptResponse(accumulated, {
-    durationSec: params.durationSec ?? params.video.duration,
-    minGapSec: isAdHoc ? 0 : personaCfg.minGapSec,
-    maxCues: isAdHoc ? 1 : personaCfg.maxCues,
-    idPrefix: isAdHoc ? `adhoc_${Math.round(params.singleAdHocAtSec!)}` : `cue_${params.persona}`,
+    durationSec: effDuration,
+    minGapSec: isAdHoc ? 0 : budget.minGapSec,
+    extremeSpikeMinGapSec: isAdHoc || isSubtitleMode ? undefined : budget.extremeSpikeMinGapSec,
+    maxCues: isAdHoc ? 1 : budget.maxCues,
+    persona: params.persona,
+    referenceHighlights: isSubtitleMode ? [] : params.danmakuHighlights,
+    idPrefix: isAdHoc
+      ? `adhoc_${Math.round(params.singleAdHocAtSec!)}`
+      : isSubtitleMode
+        ? `sub_cue_${params.persona}`
+        : `cue_${params.persona}`,
+    isSubtitleContext: isSubtitleMode,
   });
 
   if (cues.length === 0) {
@@ -1500,6 +1529,8 @@ chrome.runtime.onMessage.addListener((rawMessage: BackgroundRequest, sender, sen
       video: rawMessage.video,
       provider: rawMessage.provider,
       persona: rawMessage.persona,
+      density: rawMessage.density,
+      mode: rawMessage.mode,
       danmakuHighlights: rawMessage.danmakuHighlights,
       hotComments: rawMessage.hotComments,
       transcriptHighlights: rawMessage.transcriptHighlights,

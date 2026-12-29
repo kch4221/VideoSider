@@ -19,7 +19,7 @@ import type {
   HotCommentItem,
   TranscriptHighlightWindow,
 } from '../shared/danmaku';
-import type { CompanionPersona, TtsProvider } from '../shared/live2dSettings';
+import type { CompanionDensity, CompanionPersona, TtsProvider } from '../shared/live2dSettings';
 import type {
   ChatActionKind,
   LlmMessage,
@@ -206,6 +206,8 @@ export async function generateCompanionScript(params: {
   video: VideoInfo;
   provider: ProviderProfile;
   persona: CompanionPersona;
+  density?: CompanionDensity;
+  mode?: 'danmaku' | 'subtitle';
   danmakuHighlights: DanmakuHighlight[];
   hotComments: HotCommentItem[];
   transcriptHighlights: TranscriptHighlightWindow[];

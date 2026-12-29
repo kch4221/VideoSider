@@ -28,6 +28,8 @@ import {
 } from '../../shared/bilibiliTheme';
 import type { CardDisplayMode } from '../../shared/bilibiliAnchor';
 import {
+  COMPANION_DENSITY_CONFIGS,
+  COMPANION_DENSITY_ORDER,
   COMPANION_PERSONA_CONFIGS,
   DEFAULT_DOUBAO_TTS_MODEL,
   DEFAULT_DOUBAO_TTS_VOICE,
@@ -38,6 +40,7 @@ import {
   OPENAI_TTS_VOICES,
   resolveEffectiveTtsConfig,
   type CompanionAudioBehavior,
+  type CompanionDensity,
   type CompanionPersona,
   type Live2DCompanionSettings,
   type TtsProvider,
@@ -1235,6 +1238,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </button>
                     );
                   })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
+                  吐槽节奏密度
+                </div>
+                <div className="vs-liquid-segmented grid grid-cols-3 gap-1 rounded-xl p-0.5">
+                  {COMPANION_DENSITY_ORDER.map((densityId: CompanionDensity) => {
+                    const dCfg = COMPANION_DENSITY_CONFIGS[densityId];
+                    const active = draft.live2dCompanion.density === densityId;
+                    return (
+                      <button
+                        key={densityId}
+                        type="button"
+                        onClick={() => updateCompanion({ density: densityId })}
+                        title={dCfg.description}
+                        className={`rounded-lg py-1.5 text-[11px] font-medium transition ${
+                          active
+                            ? 'vs-liquid-segmented-active text-slate-900 dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
+                        }`}
+                      >
+                        {dCfg.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                  {
+                    (
+                      COMPANION_DENSITY_CONFIGS[draft.live2dCompanion.density] ??
+                      COMPANION_DENSITY_CONFIGS.dense
+                    ).description
+                  }
                 </div>
               </div>
 

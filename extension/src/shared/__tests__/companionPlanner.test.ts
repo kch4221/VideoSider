@@ -1,16 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  BANNED_DANMAKU_META_TERMS,
+  buildCompanionCueCacheKey,
   buildCompanionScriptMessages,
   buildFallbackCompanionCues,
+  buildSubtitleCompanionScriptMessages,
+  containsBannedDanmakuMeta,
+  containsBannedSubtitleMeta,
   enforceExpressionDiversity,
   getComplementaryExpression,
   mapToValidExpression,
   parseCompanionScriptResponse,
+  planCompanionCues,
+  sanitizeSpokenViewerLine,
 } from '../companionPlanner';
 import {
   DEFAULT_DOUBAO_TTS_VOICE,
   DEFAULT_LIVE2D_COMPANION_SETTINGS,
   normalizeLive2DCompanionSettings,
+  resolveCompanionScheduleBudget,
   resolveEffectiveTtsConfig,
 } from '../live2dSettings';
 
@@ -25,17 +33,116 @@ describe('mapToValidExpression', () => {
   });
 });
 
-describe('buildCompanionScriptMessages', () => {
-  it('instructs direct verbatim Bilibili danmaku quoting and varied multi-beat expressions', () => {
+describe('CompanionDensity budgets & cache keys', () => {
+  it('defaults density to dense and scales cue budgets for 3m, 10m, and 30m+ videos', () => {
+    expect(DEFAULT_LIVE2D_COMPANION_SETTINGS.density).toBe('dense');
+    expect(normalizeLive2DCompanionSettings({}).density).toBe('dense');
+    expect(normalizeLive2DCompanionSettings({ density: 'quiet' }).density).toBe('quiet');
+
+    const b3 = resolveCompanionScheduleBudget({
+      density: 'dense',
+      persona: 'playful_catgirl',
+      durationSec: 180,
+    });
+    expect(b3.targetCues).toBeGreaterThanOrEqual(6);
+    expect(b3.maxCues).toBeLessThanOrEqual(8);
+    expect(b3.minGapSec).toBe(22);
+    expect(b3.extremeSpikeMinGapSec).toBe(15);
+    expect(b3.prefetchAheadCount).toBe(4);
+
+    const b10 = resolveCompanionScheduleBudget({
+      density: 'dense',
+      persona: 'playful_catgirl',
+      durationSec: 600,
+    });
+    expect(b10.targetCues).toBeGreaterThanOrEqual(19);
+    expect(b10.maxCues).toBeLessThanOrEqual(22);
+
+    const b30 = resolveCompanionScheduleBudget({
+      density: 'dense',
+      persona: 'playful_catgirl',
+      durationSec: 1800,
+    });
+    expect(b30.targetCues).toBe(28);
+    expect(b30.maxCues).toBe(32);
+
+    const balanced = resolveCompanionScheduleBudget({
+      density: 'balanced',
+      persona: 'playful_catgirl',
+      durationSec: 600,
+    });
+    const quiet = resolveCompanionScheduleBudget({
+      density: 'quiet',
+      persona: 'playful_catgirl',
+      durationSec: 600,
+    });
+    expect(b10.targetCues).toBeGreaterThan(balanced.targetCues);
+    expect(balanced.targetCues).toBeGreaterThan(quiet.targetCues);
+    expect(quiet.minGapSec).toBeGreaterThan(balanced.minGapSec);
+  });
+
+  it('includes v3 schema and density in cache keys', () => {
+    const kDense = buildCompanionCueCacheKey('bilibili', 'BV1xx', 'playful_catgirl', 'dense');
+    const kQuiet = buildCompanionCueCacheKey('bilibili', 'BV1xx', 'playful_catgirl', 'quiet');
+    expect(kDense).toContain('::v3::');
+    expect(kDense).not.toBe(kQuiet);
+  });
+});
+
+describe('sanitizeSpokenViewerLine & meta-commentary ban', () => {
+  it('bans all viewer/danmaku meta words in spoken lines', () => {
+    const requiredBanned = [
+      '弹幕',
+      '满屏',
+      '爆屏',
+      '刷屏',
+      '大家都在刷',
+      '大家都在发',
+      '全在刷',
+      '都在刷',
+      '都在发',
+      '网友',
+      '评论区',
+      '有人说',
+      '热评',
+      '观众',
+    ];
+    for (const term of requiredBanned) {
+      expect(BANNED_DANMAKU_META_TERMS).toContain(term);
+      const cleaned = sanitizeSpokenViewerLine(`这里${term}都在喊“前方高能预警”`, {
+        fallbackQuote: '前方高能预警',
+        persona: 'playful_catgirl',
+      });
+      expect(containsBannedDanmakuMeta(cleaned)).toBe(false);
+      expect(cleaned.length).toBeGreaterThanOrEqual(4);
+      expect(cleaned.length).toBeLessThanOrEqual(22);
+    }
+  });
+
+  it('strips bare subtitle meta terms only when isSubtitleContext is true', () => {
+    const subLine = sanitizeSpokenViewerLine('字幕里说这波操作太离谱了', {
+      persona: 'playful_catgirl',
+      isSubtitleContext: true,
+    });
+    expect(containsBannedSubtitleMeta(subLine)).toBe(false);
+    expect(subLine).not.toContain('字幕');
+  });
+});
+
+describe('buildCompanionScriptMessages & buildSubtitleCompanionScriptMessages', () => {
+  it('instructs first-person live viewer voice, 4-22 char limit, and explicit meta-word ban', () => {
     const msgs = buildCompanionScriptMessages({
       video: { platform: 'bilibili', title: '超离谱的猫猫剪辑', author: '喵星UP', duration: 320 },
       persona: 'playful_catgirl',
+      density: 'dense',
       danmakuHighlights: [
         {
-          timeSec: 45,
-          bucketStartSec: 45,
-          bucketEndSec: 60,
+          timeSec: 42,
+          leadingEdgeSec: 42,
+          bucketStartSec: 40,
+          bucketEndSec: 50,
           count: 18,
+          spikeRatio: 3.2,
           score: 30,
           topPhrases: [{ text: '哈哈哈', count: 7 }],
           samples: ['哈哈哈', '前面高能预警', '太离谱了'],
@@ -48,27 +155,49 @@ describe('buildCompanionScriptMessages', () => {
     });
     expect(msgs).toHaveLength(2);
     expect(msgs[0].role).toBe('system');
-    expect(msgs[0].content).toContain('猫娘');
-    expect(msgs[0].content).toContain('弹幕原话');
-    expect(msgs[0].content).toContain('原样引用');
-    expect(msgs[0].content).toContain('绝对不能重复');
+    expect(msgs[0].content).toContain('第一人称');
+    expect(msgs[0].content).toContain('4～22');
+    expect(msgs[0].content).toContain('大家都在刷');
+    expect(msgs[0].content).toContain('评论区');
     expect(msgs[0].content).toContain('secondaryExpression');
-    expect(msgs[0].content).toContain('10～28 字');
-    expect(msgs[1].content).toContain('弹幕原话：“前面高能预警”');
-    expect(msgs[1].content).toContain('哈哈哈');
-    expect(msgs[1].content).toContain('45秒那里笑到打鸣');
+    expect(msgs[1].content).toContain('42s');
+    expect(msgs[1].content).toContain('前面高能预警');
+  });
+
+  it('builds a dedicated subtitle-context prompt with [MM:SS] timestamps and banned meta words', () => {
+    const msgs = buildSubtitleCompanionScriptMessages({
+      video: { platform: 'youtube', title: 'Local AI Benchmark', author: 'TechLab', duration: 300 },
+      persona: 'high_freq_danmaku',
+      density: 'dense',
+      subtitleWindows: [
+        {
+          timeSec: 18,
+          startSec: 10,
+          endSec: 20,
+          reactionSec: 18,
+          snippet: 'It actually beat every previous model!',
+          timestampedLines: ['[00:10] It actually beat every previous model!'],
+        },
+      ],
+      durationSec: 300,
+    });
+    expect(msgs[0].content).toContain('timeSec');
+    expect(msgs[0].content).toContain('emotion');
+    expect(msgs[0].content).toContain('字幕里说');
+    expect(msgs[1].content).toContain('[00:10]');
+    expect(msgs[1].content).toContain('18s');
   });
 });
 
 describe('parseCompanionScriptResponse & expression diversity', () => {
-  it('strips think blocks & code fences, validates expressions, clamps timestamps, enforces spacing, and parses secondaryExpression', () => {
+  it('supports timeSec/emotion, strips meta terms, trims to 22 chars, clamps timestamps, and enforces spacing', () => {
     const raw = `
       <think>reasoning about timing</think>
       \`\`\`json
       [
         { "triggerSec": -5, "text": "开场这个镜头好帅啊！（笑）😺", "expression": "excited", "secondaryExpression": "winkR", "basis": "开场吐槽" },
         { "triggerSec": 40, "text": "太近了应该被过滤掉的台词", "expression": "happy", "basis": "重复" },
-        { "triggerSec": 120, "text": "哈哈哈哈“前面高能预警”！我也坐直了！", "expression": "shock", "basis": "弹幕原话" },
+        { "timeSec": 120, "text": "大家都在刷“前面高能预警”真是爆屏了", "emotion": "shock", "basis": "弹幕原话" },
         { "triggerSec": 999, "text": "末尾这个彩蛋居然还能圆回来，服气喵！", "expression": "winkR", "basis": "结尾彩蛋" },
         { "triggerSec": 260, "text": "好", "expression": "cat", "basis": "过短" }
       ]
@@ -84,24 +213,27 @@ describe('parseCompanionScriptResponse & expression diversity', () => {
     expect(cues).toHaveLength(3);
     expect(cues[0]).toEqual({
       id: 'test_0',
-      triggerSec: 4, // clamped from -5
-      text: '开场这个镜头好帅啊！', // stage direction & emoji stripped
-      expression: 'happy', // synonym mapped
+      triggerSec: 4,
+      text: '开场这个镜头好帅啊！',
+      expression: 'happy',
       secondaryExpression: 'winkR',
       basis: '开场吐槽',
     });
     expect(cues[1].triggerSec).toBe(120);
     expect(cues[1].expression).toBe('surprised');
-    expect(cues[2].triggerSec).toBe(297); // clamped to duration - 3
+    expect(containsBannedDanmakuMeta(cues[1].text)).toBe(false);
+    expect(cues[1].text).toContain('前面高能预警');
+    expect(cues[1].basis).toBe('高能瞬间'); // banned basis scrubbed
+    expect(cues[2].triggerSec).toBe(297);
     expect(cues[2].expression).toBe('winkR');
   });
 
   it('enforces non-repeating consecutive expressions and promotes bland default expressions', () => {
     const raw = JSON.stringify([
-      { triggerSec: 15, text: '弹幕全在刷“太真实了”，笑死我了！', expression: 'happy', basis: '弹幕原话' },
-      { triggerSec: 110, text: '哈哈哈哈“前面高能预警”！坐直了！', expression: 'happy', basis: '弹幕原话' },
-      { triggerSec: 210, text: '哇“神转折”！我真没猜到喵！', expression: 'default', secondaryExpression: 'default', basis: '弹幕原话' },
-      { triggerSec: 310, text: '“这波在大气层”笑死我了！', expression: 'happy', basis: '弹幕原话' },
+      { triggerSec: 15, text: '这波简直太真实了，笑死我！', expression: 'happy', basis: '名场面' },
+      { triggerSec: 110, text: '前方高能预警，赶紧坐直了！', expression: 'happy', basis: '高能瞬间' },
+      { triggerSec: 210, text: '哇哦神转折！我真没猜到喵！', expression: 'default', secondaryExpression: 'default', basis: '反转瞬间' },
+      { triggerSec: 310, text: '这波操作完全在大气层！', expression: 'happy', basis: '高能瞬间' },
     ]);
     const cues = parseCompanionScriptResponse(raw, {
       durationSec: 400,
@@ -141,14 +273,17 @@ describe('parseCompanionScriptResponse & expression diversity', () => {
   });
 });
 
-describe('buildFallbackCompanionCues', () => {
-  it('directly quotes original danmaku lines verbatim with varied non-repeating expressions', () => {
+describe('buildFallbackCompanionCues & planCompanionCues', () => {
+  it('generates direct viewer-voiced fallback lines free of banned meta terms', () => {
     const cues = buildFallbackCompanionCues({
       video: { title: '测试视频', platform: 'bilibili' },
       persona: 'playful_catgirl',
+      density: 'dense',
+      durationSec: 300,
       danmakuHighlights: [
         {
           timeSec: 50,
+          leadingEdgeSec: 50,
           bucketStartSec: 45,
           bucketEndSec: 60,
           count: 10,
@@ -159,6 +294,7 @@ describe('buildFallbackCompanionCues', () => {
         },
         {
           timeSec: 150,
+          leadingEdgeSec: 150,
           bucketStartSec: 150,
           bucketEndSec: 165,
           count: 12,
@@ -173,43 +309,67 @@ describe('buildFallbackCompanionCues', () => {
     expect(cues).toHaveLength(2);
     expect(cues[0].text).toContain('前面高能预警');
     expect(cues[1].text).toContain('太真实了');
+    for (const c of cues) {
+      expect(containsBannedDanmakuMeta(c.text)).toBe(false);
+    }
     expect(cues[0].expression).not.toBe(cues[1].expression);
-    expect(cues[0].secondaryExpression).toBeDefined();
-    expect(cues[0].secondaryExpression).not.toBe(cues[0].expression);
   });
 
-  it('incorporates nearest real original danmaku line in ad-hoc fallback roasts', () => {
-    const cues = buildFallbackCompanionCues({
-      video: { title: '测试视频', platform: 'bilibili' },
+  it('automatically switches to subtitle-context planning when Bilibili danmaku are sparse or on YouTube', async () => {
+    const resolveTranscript = vi.fn(async () => [
+      { start: 10, end: 15, text: '开头居然直接上高能反转！' },
+      { start: 70, end: 76, text: '关键就在这里，千万别眨眼！' },
+      { start: 140, end: 145, text: '笑死我了这也太离谱了吧！' },
+    ]);
+    const subPlan = await planCompanionCues({
+      video: { platform: 'bilibili', title: '冷门宝藏视频', author: 'UP', duration: 240 },
       persona: 'playful_catgirl',
-      danmakuHighlights: [
-        {
-          timeSec: 20,
-          bucketStartSec: 15,
-          bucketEndSec: 30,
-          count: 8,
-          score: 12,
-          topPhrases: [{ text: '开场王炸', count: 3 }],
-          samples: ['开场王炸'],
-          topLines: ['开场王炸'],
-        },
-        {
-          timeSec: 130,
-          bucketStartSec: 120,
-          bucketEndSec: 135,
-          count: 15,
-          score: 25,
-          topPhrases: [{ text: '这波在大气层', count: 6 }],
-          samples: ['这波在大气层'],
-          topLines: ['这波在大气层'],
-        },
-      ],
-      transcriptHighlights: [],
-      singleAdHocAtSec: 128,
+      density: 'dense',
+      danmakuItems: [{ timeSec: 12, mode: 1, text: '沙发' }],
+      hotComments: [],
+      durationSec: 240,
+      resolveTranscriptSegments: resolveTranscript,
     });
-    expect(cues).toHaveLength(1);
-    expect(cues[0].text).toContain('这波在大气层');
-    expect(cues[0].basis).toBe('弹幕原话');
+    expect(resolveTranscript).toHaveBeenCalledTimes(1);
+    expect(subPlan.source).toBe('subtitle');
+    expect(subPlan.usedSubtitleFallback).toBe(true);
+    expect(subPlan.cues.length).toBeGreaterThanOrEqual(2);
+    for (const cue of subPlan.cues) {
+      expect(containsBannedSubtitleMeta(cue.text)).toBe(false);
+    }
+
+    const ytPlan = await planCompanionCues({
+      video: { platform: 'youtube', title: 'Demo Video', author: 'Creator', duration: 240 },
+      persona: 'playful_catgirl',
+      density: 'dense',
+      danmakuItems: [],
+      hotComments: [],
+      durationSec: 240,
+      resolveTranscriptSegments: resolveTranscript,
+    });
+    expect(ytPlan.source).toBe('subtitle');
+    expect(ytPlan.usedSubtitleFallback).toBe(true);
+  });
+
+  it('stays on danmaku path without fetching subtitles when Bilibili danmaku are rich', async () => {
+    const resolveTranscript = vi.fn(async () => []);
+    const richDanmaku = [
+      ...Array.from({ length: 4 }, (_, i) => ({ timeSec: 18 + i, mode: 1, text: '开头王炸' })),
+      ...Array.from({ length: 5 }, (_, i) => ({ timeSec: 90 + i, mode: 1, text: '前方高能' })),
+      ...Array.from({ length: 4 }, (_, i) => ({ timeSec: 180 + i, mode: 1, text: '笑死我了' })),
+    ];
+    const plan = await planCompanionCues({
+      video: { platform: 'bilibili', title: '热门视频', author: '大UP', duration: 240 },
+      persona: 'playful_catgirl',
+      density: 'dense',
+      danmakuItems: richDanmaku,
+      hotComments: [],
+      durationSec: 240,
+      resolveTranscriptSegments: resolveTranscript,
+    });
+    expect(resolveTranscript).not.toHaveBeenCalled();
+    expect(plan.source).toBe('danmaku');
+    expect(plan.usedSubtitleFallback).toBe(false);
   });
 });
 
@@ -221,6 +381,7 @@ describe('live2dSettings defaults & TTS key reuse', () => {
     expect(norm.ttsVoice).toBe('zh_female_xiaohe_uranus_bigtts');
     expect(norm.audioBehavior).toBe('ducking');
     expect(norm.persona).toBe('playful_catgirl');
+    expect(norm.density).toBe('dense');
   });
 
   it('reuses cloud STT Ark key when enabled and standalone TTS key is blank', () => {

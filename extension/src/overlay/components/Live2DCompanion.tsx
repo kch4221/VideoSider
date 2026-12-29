@@ -28,10 +28,103 @@ export interface Live2DCompanionHandle {
   triggerHeadpat: () => void;
 }
 
+export const CAPSULE_AUTO_HIDE_MS = 3000;
+
+export interface CapsuleAutoHideTimers {
+  setTimeout: (cb: () => void, ms: number) => unknown;
+  clearTimeout: (handle: unknown) => void;
+}
+
+/**
+ * Pure controller managing the Live2D mini-toolbar capsule's 3-second auto-hide lifecycle.
+ * Decoupled from React/DOM so timing behavior is cleanly unit-testable in Node.
+ */
+export class CapsuleAutoHideController {
+  private readonly autoHideMs: number;
+  private readonly onChange: (visible: boolean) => void;
+  private readonly timers: CapsuleAutoHideTimers;
+  private timerHandle: unknown = null;
+  private visible = false;
+  private destroyed = false;
+
+  constructor(options: {
+    autoHideMs?: number;
+    onChange: (visible: boolean) => void;
+    timers?: CapsuleAutoHideTimers;
+  }) {
+    this.autoHideMs = Math.max(100, options.autoHideMs ?? CAPSULE_AUTO_HIDE_MS);
+    this.onChange = options.onChange;
+    this.timers = options.timers ?? {
+      setTimeout: (cb, ms) => globalThis.setTimeout(cb, ms),
+      clearTimeout: (h) => globalThis.clearTimeout(h as ReturnType<typeof setTimeout>),
+    };
+  }
+
+  public isVisible(): boolean {
+    return this.visible;
+  }
+
+  private clearTimer(): void {
+    if (this.timerHandle !== null) {
+      this.timers.clearTimeout(this.timerHandle);
+      this.timerHandle = null;
+    }
+  }
+
+  private scheduleHide(): void {
+    this.clearTimer();
+    this.timerHandle = this.timers.setTimeout(() => {
+      this.timerHandle = null;
+      if (this.destroyed || !this.visible) return;
+      this.visible = false;
+      this.onChange(false);
+    }, this.autoHideMs);
+  }
+
+  public show(): void {
+    if (this.destroyed) return;
+    const changed = !this.visible;
+    this.visible = true;
+    this.scheduleHide();
+    if (changed) {
+      this.onChange(true);
+    }
+  }
+
+  public hide(): void {
+    this.clearTimer();
+    if (this.destroyed || !this.visible) return;
+    this.visible = false;
+    this.onChange(false);
+  }
+
+  /** Toggles capsule visibility on avatar tap. Returns the new visibility state. */
+  public toggleFromTap(): boolean {
+    if (this.destroyed) return false;
+    if (this.visible) {
+      this.hide();
+      return false;
+    }
+    this.show();
+    return true;
+  }
+
+  public resetTimer(): void {
+    if (this.destroyed || !this.visible) return;
+    this.scheduleHide();
+  }
+
+  public destroy(): void {
+    this.destroyed = true;
+    this.clearTimer();
+  }
+}
+
 interface Live2DCompanionProps {
   settings: Live2DCompanionSettings;
   activeCue: CompanionCue | null;
   isSpeaking: boolean;
+  isExternalReading?: boolean;
   loadingScript: boolean;
   cueCount: number;
   statusNote?: string | null;
@@ -55,6 +148,7 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
       settings,
       activeCue,
       isSpeaking,
+      isExternalReading = false,
       loadingScript,
       cueCount,
       statusNote,
@@ -71,11 +165,13 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const fxCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const engineRef = useRef<NekoEngine | null>(null);
+    const capsuleCtrlRef = useRef<CapsuleAutoHideController | null>(null);
 
     const [ready, setReady] = useState(false);
     const [loadError, setLoadError] = useState<string | null>(null);
     const [dragging, setDragging] = useState(false);
     const [headpatNote, setHeadpatNote] = useState<string | null>(null);
+    const [capsuleVisible, setCapsuleVisible] = useState(false);
     const headpatTimerRef = useRef<number | null>(null);
 
     const [viewport, setViewport] = useState(() => ({
@@ -109,6 +205,19 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
       }),
       []
     );
+
+    // Manage 3s auto-hide capsule controller cleanly across mount/unmount
+    useEffect(() => {
+      const ctrl = new CapsuleAutoHideController({
+        autoHideMs: CAPSULE_AUTO_HIDE_MS,
+        onChange: (vis) => setCapsuleVisible(vis),
+      });
+      capsuleCtrlRef.current = ctrl;
+      return () => {
+        ctrl.destroy();
+        capsuleCtrlRef.current = null;
+      };
+    }, []);
 
     // Mount WebGL2 Live2D engine once when component mounts; clean up all GPU resources on unmount
     useEffect(() => {
@@ -236,19 +345,23 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
       if (moved) {
         onUpdatePosition(finalPos);
       } else if (elapsed < 320) {
-        // Short click on head / upper half triggers cute head-pat reaction + sparkle burst
-        const rect = e.currentTarget.getBoundingClientRect();
-        const relY = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.3;
-        if (relY <= 0.68) {
+        // Short click on avatar toggles the auto-hiding capsule toolbar (separated cleanly from drag)
+        const revealed = capsuleCtrlRef.current?.toggleFromTap() ?? false;
+        if (revealed) {
           triggerHeadpatInteraction();
         }
       }
     };
 
-    const showBubbleBelow = resolvedPos.y < 130;
+    const showControlsBelow = resolvedPos.y < 110;
+    const showBubbleBelow = resolvedPos.y < 150;
     const alignBubbleRight = resolvedPos.x + dims.width * 0.5 > viewport.width * 0.45;
-    const displayText = activeCue?.text ?? headpatNote ?? statusNote ?? null;
+    const showCompactReadingPill = !activeCue && isExternalReading;
+    const displayText = showCompactReadingPill
+      ? null
+      : (activeCue?.text ?? headpatNote ?? statusNote ?? null);
     const displayBasis = activeCue?.basis ?? (headpatNote ? '摸头互动' : loadingScript ? '生成台词' : null);
+    const capsuleOffsetPx = capsuleVisible ? 40 : 0;
 
     return (
       <div
@@ -266,16 +379,43 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
-        title="拖拽移动陪看伴侣，轻点头部可以摸头互动"
+        title="轻点显示/隐藏工具栏并摸头互动，拖拽可移动陪看伴侣"
         aria-label="Live2D AI 陪看伴侣"
       >
-        {/* Apple Liquid Glass Speech Bubble */}
-        {(displayText || loadingScript) && (
+        {/* Compact External Read-Aloud Pill (never covers chat with a duplicate speech bubble) */}
+        {showCompactReadingPill && (
           <div
             data-companion-control="true"
             style={{
               position: 'absolute',
-              ...(showBubbleBelow ? { top: `${dims.height - 6}px` } : { bottom: `${dims.height - 14}px` }),
+              ...(showControlsBelow
+                ? { top: `${dims.height + capsuleOffsetPx}px` }
+                : { bottom: `${dims.height + capsuleOffsetPx}px` }),
+              left: '50%',
+              transform: 'translateX(-50%)',
+            }}
+            className="vs-liquid-popover vs-bubble-in pointer-events-none flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-1 text-[11px] font-semibold text-pink-700 dark:text-pink-200"
+            role="status"
+            aria-live="polite"
+          >
+            <span className="inline-flex h-3 items-end gap-[2px]" aria-hidden="true">
+              <span className="vs-speak-bar h-2 w-[2.5px] rounded-full bg-pink-500" />
+              <span className="vs-speak-bar vs-speak-bar-2 h-3 w-[2.5px] rounded-full bg-violet-500" />
+              <span className="vs-speak-bar vs-speak-bar-3 h-2 w-[2.5px] rounded-full bg-sky-500" />
+            </span>
+            <span>朗读中</span>
+          </div>
+        )}
+
+        {/* Apple Liquid Glass Speech Bubble */}
+        {!showCompactReadingPill && (displayText || loadingScript) && (
+          <div
+            data-companion-control="true"
+            style={{
+              position: 'absolute',
+              ...(showBubbleBelow
+                ? { top: `${dims.height - 6 + (showControlsBelow ? capsuleOffsetPx : 0)}px` }
+                : { bottom: `${dims.height - 14 + (!showControlsBelow ? capsuleOffsetPx : 0)}px` }),
               ...(alignBubbleRight ? { right: '0px' } : { left: '0px' }),
               width: '236px',
             }}
@@ -356,19 +496,30 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
           </div>
         )}
 
-        {/* Subtle Hover Mini-Toolbar */}
+        {/* Auto-Hiding Mini-Toolbar Capsule Above Avatar (3s timeout, pointer-events: none when hidden) */}
         <div
           data-companion-control="true"
-          className={`vs-liquid-popover pointer-events-auto absolute bottom-1 left-1/2 flex -translate-x-1/2 items-center gap-0.5 rounded-full px-1.5 py-1 transition-all duration-150 ${
-            loadingScript
-              ? 'opacity-100'
-              : 'translate-y-1 opacity-0 group-hover:translate-y-0 group-hover:opacity-100'
+          aria-hidden={!capsuleVisible}
+          style={{
+            position: 'absolute',
+            ...(showControlsBelow
+              ? { top: `${dims.height - 6}px` }
+              : { bottom: `${dims.height - 6}px` }),
+            left: '50%',
+            transform: capsuleVisible
+              ? 'translateX(-50%) scale(1)'
+              : 'translateX(-50%) scale(0.9)',
+          }}
+          className={`vs-liquid-popover flex items-center gap-0.5 rounded-full px-1.5 py-1 transition-all duration-200 ${
+            capsuleVisible ? 'pointer-events-auto opacity-100' : 'pointer-events-none opacity-0'
           }`}
         >
           <button
             type="button"
+            tabIndex={capsuleVisible ? 0 : -1}
             onClick={(e) => {
               e.stopPropagation();
+              capsuleCtrlRef.current?.resetTimer();
               onToggleMute();
             }}
             className={`flex h-6 w-6 items-center justify-center rounded-full transition ${
@@ -384,8 +535,10 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
 
           <button
             type="button"
+            tabIndex={capsuleVisible ? 0 : -1}
             onClick={(e) => {
               e.stopPropagation();
+              capsuleCtrlRef.current?.resetTimer();
               onSpeakNow();
             }}
             disabled={loadingScript}
@@ -403,8 +556,10 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
 
           <button
             type="button"
+            tabIndex={capsuleVisible ? 0 : -1}
             onClick={(e) => {
               e.stopPropagation();
+              capsuleCtrlRef.current?.resetTimer();
               onCycleSize(getNextCompanionSize(settings.size));
             }}
             className="inline-flex h-6 items-center gap-0.5 rounded-full px-1.5 text-[10.5px] font-medium text-slate-700 transition hover:bg-black/5 dark:text-slate-200 dark:hover:bg-white/10"
@@ -417,8 +572,10 @@ export const Live2DCompanion = forwardRef<Live2DCompanionHandle, Live2DCompanion
 
           <button
             type="button"
+            tabIndex={capsuleVisible ? 0 : -1}
             onClick={(e) => {
               e.stopPropagation();
+              capsuleCtrlRef.current?.hide();
               onHide();
             }}
             className="flex h-6 w-6 items-center justify-center rounded-full text-slate-500 transition hover:bg-rose-500/15 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-300"

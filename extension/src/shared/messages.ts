@@ -7,7 +7,7 @@ import type {
   HotCommentItem,
   TranscriptHighlightWindow,
 } from './danmaku';
-import type { CompanionPersona, TtsProvider } from './live2dSettings';
+import type { CompanionDensity, CompanionPersona, TtsProvider } from './live2dSettings';
 import type {
   ChatActionKind,
   CompanionHealthResponse,
@@ -97,6 +97,8 @@ export type BackgroundRequest =
       video: VideoInfo;
       provider: ProviderProfile;
       persona: CompanionPersona;
+      density?: CompanionDensity;
+      mode?: 'danmaku' | 'subtitle';
       danmakuHighlights: DanmakuHighlight[];
       hotComments: HotCommentItem[];
       transcriptHighlights: TranscriptHighlightWindow[];

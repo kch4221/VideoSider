@@ -26,6 +26,7 @@ export function isNekoExpression(value: unknown): value is NekoExpression {
 }
 
 export type CompanionPersona = 'playful_catgirl' | 'gentle_energetic' | 'high_freq_danmaku';
+export type CompanionDensity = 'dense' | 'balanced' | 'quiet';
 export type CompanionAudioBehavior = 'ducking' | 'mix' | 'pause';
 export type CompanionSize = 'sm' | 'md' | 'lg';
 export type TtsProvider = 'volcengine' | 'openai';
@@ -41,6 +42,7 @@ export interface Live2DCompanionSettings {
   size: CompanionSize;
   position: CompanionPosition | null;
   persona: CompanionPersona;
+  density: CompanionDensity;
   audioBehavior: CompanionAudioBehavior;
   volume: number; // 0.1..1.0
   ttsProvider: TtsProvider;
@@ -129,32 +131,136 @@ export interface CompanionPersonaConfig {
 export const COMPANION_PERSONA_CONFIGS: Record<CompanionPersona, CompanionPersonaConfig> = {
   playful_catgirl: {
     id: 'playful_catgirl',
-    label: '俏皮吐槽猫娘 · 适中',
+    label: '俏皮猫娘',
     shortLabel: '俏皮猫娘',
-    description: '每 90-120s 最多一句，优先吐槽高能弹幕与热评',
-    targetCues: 5,
-    maxCues: 6,
-    minGapSec: 90,
+    description: '机灵可爱的第一人称陪看碎碎念，偶尔轻带一声喵',
+    targetCues: 10,
+    maxCues: 28,
+    minGapSec: 22,
   },
   gentle_energetic: {
     id: 'gentle_energetic',
-    label: '温柔元气陪看 · 偏低',
+    label: '温柔元气',
     shortLabel: '温柔陪看',
-    description: '温柔陪伴与暖心共鸣，节奏舒缓不打扰',
-    targetCues: 4,
-    maxCues: 5,
-    minGapSec: 120,
+    description: '温暖轻快的陪伴感，善于共鸣和发现画面小亮点',
+    targetCues: 8,
+    maxCues: 24,
+    minGapSec: 28,
   },
   high_freq_danmaku: {
     id: 'high_freq_danmaku',
-    label: '高频弹幕搭子 · 热闹',
-    shortLabel: '弹幕搭子',
-    description: '紧跟弹幕密度接梗互动，氛围拉满',
-    targetCues: 8,
-    maxCues: 10,
-    minGapSec: 45,
+    label: '高能搭子',
+    shortLabel: '高能搭子',
+    description: '接梗飞快、情绪拉满，像坐在旁边同步嗨的搭子',
+    targetCues: 12,
+    maxCues: 32,
+    minGapSec: 20,
   },
 };
+
+export interface CompanionDensityConfig {
+  id: CompanionDensity;
+  label: string;
+  description: string;
+  minGapSec: number;
+  extremeSpikeMinGapSec: number;
+  linesPerMin: number;
+  minCues: number;
+  targetCap: number;
+  maxCap: number;
+  prefetchAheadCount: number;
+}
+
+export const COMPANION_DENSITY_ORDER: readonly CompanionDensity[] = [
+  'dense',
+  'balanced',
+  'quiet',
+] as const;
+
+export const COMPANION_DENSITY_CONFIGS: Record<CompanionDensity, CompanionDensityConfig> = {
+  dense: {
+    id: 'dense',
+    label: '高密度',
+    description: '约 20-25 秒一句，紧跟高能瞬间密集陪看',
+    minGapSec: 22,
+    extremeSpikeMinGapSec: 15,
+    linesPerMin: 1.9,
+    minCues: 5,
+    targetCap: 28,
+    maxCap: 32,
+    prefetchAheadCount: 4,
+  },
+  balanced: {
+    id: 'balanced',
+    label: '适中',
+    description: '约 45-60 秒一句，轻松自然节奏',
+    minGapSec: 48,
+    extremeSpikeMinGapSec: 35,
+    linesPerMin: 0.9,
+    minCues: 3,
+    targetCap: 16,
+    maxCap: 18,
+    prefetchAheadCount: 3,
+  },
+  quiet: {
+    id: 'quiet',
+    label: '安静',
+    description: '约 85-100 秒一句，只在最炸裂的高能处开口',
+    minGapSec: 90,
+    extremeSpikeMinGapSec: 70,
+    linesPerMin: 0.45,
+    minCues: 2,
+    targetCap: 8,
+    maxCap: 10,
+    prefetchAheadCount: 3,
+  },
+};
+
+export interface CompanionScheduleBudget {
+  targetCues: number;
+  maxCues: number;
+  minGapSec: number;
+  extremeSpikeMinGapSec: number;
+  prefetchAheadCount: number;
+}
+
+export function resolveCompanionScheduleBudget(params: {
+  density?: CompanionDensity;
+  persona: CompanionPersona;
+  durationSec?: number;
+}): CompanionScheduleBudget {
+  const density: CompanionDensity = params.density ?? 'dense';
+  const cfg = COMPANION_DENSITY_CONFIGS[density] ?? COMPANION_DENSITY_CONFIGS.dense;
+  const effDur =
+    typeof params.durationSec === 'number' && Number.isFinite(params.durationSec) && params.durationSec > 0
+      ? params.durationSec
+      : 300;
+  const personaMult =
+    params.persona === 'gentle_energetic'
+      ? 0.85
+      : params.persona === 'high_freq_danmaku'
+        ? 1.1
+        : 1.0;
+
+  const minutes = effDur / 60;
+  const rawTarget = Math.round(minutes * cfg.linesPerMin * personaMult);
+  const fitLimit = Math.max(2, Math.floor((effDur - 6) / cfg.extremeSpikeMinGapSec));
+  const upperTarget = effDur < 120 ? Math.min(cfg.targetCap, fitLimit) : cfg.targetCap;
+  const lowerTarget = Math.min(cfg.minCues, upperTarget);
+  const targetCues = Math.max(lowerTarget, Math.min(upperTarget, rawTarget));
+  const headroom =
+    targetCues >= cfg.targetCap ? cfg.maxCap - cfg.targetCap : targetCues >= 12 ? 3 : 2;
+  const upperMax = effDur < 120 ? Math.min(cfg.maxCap, Math.max(targetCues, fitLimit)) : cfg.maxCap;
+  const maxCues = Math.max(targetCues, Math.min(upperMax, targetCues + headroom));
+
+  return {
+    targetCues,
+    maxCues,
+    minGapSec: cfg.minGapSec,
+    extremeSpikeMinGapSec: cfg.extremeSpikeMinGapSec,
+    prefetchAheadCount: cfg.prefetchAheadCount,
+  };
+}
 
 export const COMPANION_SIZE_DIMENSIONS: Record<
   CompanionSize,
@@ -178,6 +284,7 @@ export const DEFAULT_LIVE2D_COMPANION_SETTINGS: Live2DCompanionSettings = {
   size: 'md',
   position: null,
   persona: 'playful_catgirl',
+  density: 'dense',
   audioBehavior: 'ducking',
   volume: 0.9,
   ttsProvider: 'volcengine',
@@ -191,6 +298,10 @@ export const DEFAULT_LIVE2D_COMPANION_SETTINGS: Live2DCompanionSettings = {
 
 function isCompanionPersona(val: unknown): val is CompanionPersona {
   return val === 'playful_catgirl' || val === 'gentle_energetic' || val === 'high_freq_danmaku';
+}
+
+function isCompanionDensity(val: unknown): val is CompanionDensity {
+  return val === 'dense' || val === 'balanced' || val === 'quiet';
 }
 
 function isCompanionAudioBehavior(val: unknown): val is CompanionAudioBehavior {
@@ -252,6 +363,9 @@ export function normalizeLive2DCompanionSettings(
     persona: isCompanionPersona(raw.persona)
       ? raw.persona
       : DEFAULT_LIVE2D_COMPANION_SETTINGS.persona,
+    density: isCompanionDensity(raw.density)
+      ? raw.density
+      : DEFAULT_LIVE2D_COMPANION_SETTINGS.density,
     audioBehavior: isCompanionAudioBehavior(raw.audioBehavior)
       ? raw.audioBehavior
       : DEFAULT_LIVE2D_COMPANION_SETTINGS.audioBehavior,

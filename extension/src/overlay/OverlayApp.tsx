@@ -50,14 +50,19 @@ import { getVisibleImageAttachments } from '../shared/frameCapture';
 import {
   buildCompanionCueCacheKey,
   buildFallbackCompanionCues,
+  planCompanionCues,
+  planSubtitleCompanionCues,
   type CompanionCue,
 } from '../shared/companionPlanner';
 import {
-  selectDanmakuHighlights,
-  selectYouTubeTranscriptHighlights,
+  selectPeakWindowsFromHistogram,
+  type DanmakuHighlight,
+  type DanmakuItem,
+  type HotCommentItem,
 } from '../shared/danmaku';
 import {
-  COMPANION_PERSONA_CONFIGS,
+  COMPANION_DENSITY_CONFIGS,
+  resolveCompanionScheduleBudget,
   resolveEffectiveTtsConfig,
   type CompanionPosition,
   type CompanionSize,
@@ -132,6 +137,7 @@ import {
 import { SettingsView } from './components/SettingsView';
 import { TranscriptTab } from './components/TranscriptTab';
 import { CompanionController } from './live2d/companionController';
+import { MessageTtsReader } from './live2d/messageTtsReader';
 import type { HostPlacementController } from './hostPlacement';
 import {
   captureCurrentVideoFrame,
@@ -282,9 +288,14 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   // Live2D Watch-Together Companion state & imperative controller refs (zero 60fps React re-renders)
   const [companionActiveCue, setCompanionActiveCue] = useState<CompanionCue | null>(null);
   const [companionSpeaking, setCompanionSpeaking] = useState(false);
+  const [companionExternalReading, setCompanionExternalReading] = useState(false);
   const [companionLoadingScript, setCompanionLoadingScript] = useState(false);
   const [companionCueCount, setCompanionCueCount] = useState(0);
   const [companionStatusNote, setCompanionStatusNote] = useState<string | null>(null);
+  const [readingMessageId, setReadingMessageId] = useState<string | null>(null);
+  const [readingLoading, setReadingLoading] = useState(false);
+  const readingMessageIdRef = useRef<string | null>(null);
+  const messageTtsReaderRef = useRef<MessageTtsReader | null>(null);
   const live2dRef = useRef<Live2DCompanionHandle | null>(null);
   const companionCtrlRef = useRef<CompanionController | null>(null);
   const companionGenRef = useRef(0);
@@ -296,8 +307,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const notifiedLlmIdsRef = useRef<Set<string>>(new Set());
   const companionMaterialsRef = useRef<{
     videoKey: string;
-    danmaku: ReturnType<typeof selectDanmakuHighlights>;
-    hotComments: Awaited<ReturnType<typeof fetchCompanionMaterials>>['hotComments'];
+    danmaku: DanmakuHighlight[];
+    hotComments: HotCommentItem[];
   } | null>(null);
   const companionNoteTimerRef = useRef<number | null>(null);
   const settingsRef = useRef<AppSettings>(settings);
@@ -595,6 +606,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         notifiedSttJobIdsRef.current.add(sttTrackKey);
         void companionCtrlRef.current?.notifySystemEvent('stt_done');
       }
+
+      // Reactive STT hook: trigger subtitle-context companion planning if danmaku were absent/sparse
+      if (settingsRef.current.live2dCompanion.enabled) {
+        void companionCtrlRef.current?.onTranscriptAvailable(job.transcript.segments);
+      }
     } else if (job.status === 'failed' && job.error) {
       setTranscriptError(job.error);
 
@@ -695,6 +711,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     const nextGen = ++videoGenerationRef.current;
     currentVideoKeyRef.current = videoIdentityKey;
     transcriptCheckedRef.current = false;
+    messageTtsReaderRef.current?.stop();
 
     // Inform background so ONLY old videoKey jobs on THIS tab are cancelled
     void notifyVideoNavigated(videoIdentityKey);
@@ -922,6 +939,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       }
 
       if (source === 'auto_pause') {
+        if (readingMessageIdRef.current !== null) {
+          return;
+        }
         const rect = target.getBoundingClientRect();
         const hasDims = target.readyState >= 2 && target.videoWidth > 0;
         const hasVisibleRect = rect.width >= 16 && rect.height >= 16;
@@ -988,14 +1008,17 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         },
         onPause: (_state, videoEl) => {
           if (!mountedRef.current || !cardOpenRef.current) return;
+          if (readingMessageIdRef.current !== null) return;
           void captureAndStageFrame('auto_pause', videoEl);
         },
         onSeeked: (state, videoEl) => {
-          if (!mountedRef.current || !cardOpenRef.current) return;
+          if (!mountedRef.current) return;
+          companionCtrlRef.current?.onVideoSeeked(state.currentTime);
+          if (!cardOpenRef.current) return;
           // Always clear stale silent pause frame on seek; re-capture if still paused
           captureSeqRef.current += 1;
           setSilentPauseFrame(null);
-          if (state.paused) {
+          if (state.paused && readingMessageIdRef.current === null) {
             void captureAndStageFrame('auto_pause', videoEl);
           }
         },
@@ -1013,6 +1036,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const handleSeek = useCallback(
     (seconds: number) => {
       setPlaybackState((prev) => ({ ...prev, currentTime: seconds }));
+      companionCtrlRef.current?.onVideoSeeked(seconds);
       if (seekVideoInDom(seconds)) {
         showToast(`已跳转至 ${formatTimestamp(seconds)}`);
       }
@@ -1624,6 +1648,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
   // Instantiate CompanionController once; clean up timers & restore video volume on unmount
   useEffect(() => {
+    const initialDensity =
+      COMPANION_DENSITY_CONFIGS[settingsRef.current.live2dCompanion.density] ??
+      COMPANION_DENSITY_CONFIGS.dense;
     const ctrl = new CompanionController({
       getVideo: () => findActiveVideoElement(),
       canUseTts: () => {
@@ -1633,6 +1660,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       getVolume: () => settingsRef.current.live2dCompanion.volume,
       getAudioBehavior: () => settingsRef.current.live2dCompanion.audioBehavior,
       getMuted: () => settingsRef.current.live2dCompanion.muted,
+      prefetchAheadCount: initialDensity.prefetchAheadCount,
       synthesizeTts: async (text) => {
         const s = settingsRef.current;
         const eff = resolveEffectiveTtsConfig(s.live2dCompanion, s.stt);
@@ -1654,10 +1682,65 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           contentType: res.contentType || 'audio/mpeg',
         };
       },
+      onPlanSubtitleCues: async (segments) => {
+        const activeVideo = videoRef.current;
+        if (!activeVideo || !mountedRef.current) return [];
+        const targetKey = getVideoKey(activeVideo);
+        const gen = companionGenRef.current;
+        const persona = settingsRef.current.live2dCompanion.persona;
+        const density = settingsRef.current.live2dCompanion.density;
+        const liveEl = findActiveVideoElement();
+        const durationSec =
+          (liveEl && Number.isFinite(liveEl.duration) && liveEl.duration > 0
+            ? liveEl.duration
+            : undefined) ?? activeVideo.duration;
+        const cachedMats =
+          companionMaterialsRef.current?.videoKey === targetKey
+            ? companionMaterialsRef.current
+            : null;
+        const provider = activeProviderRef.current;
+        const cues = await planSubtitleCompanionCues({
+          video: activeVideo,
+          persona,
+          density,
+          segments,
+          hotComments: cachedMats?.hotComments ?? [],
+          durationSec,
+          generateCues: provider?.model.trim()
+            ? async (windows) => {
+                const res = await generateCompanionScript({
+                  video: activeVideo,
+                  provider,
+                  persona,
+                  density,
+                  mode: 'subtitle',
+                  danmakuHighlights: [],
+                  hotComments: cachedMats?.hotComments ?? [],
+                  transcriptHighlights: windows,
+                  durationSec,
+                }).catch(() => null);
+                return res?.ok && res.cues && res.cues.length > 0 ? res.cues : null;
+              }
+            : undefined,
+        });
+        if (!mountedRef.current || gen !== companionGenRef.current) return [];
+        if (cues.length > 0) {
+          setCompanionCueCount(cues.length);
+          const cacheKey = buildCompanionCueCacheKey(
+            activeVideo.platform,
+            targetKey,
+            persona,
+            density
+          );
+          void saveCompanionCueCache(cacheKey, cues);
+        }
+        return cues;
+      },
       onStateChange: (st) => {
         if (!mountedRef.current) return;
         setCompanionActiveCue(st.activeCue);
         setCompanionSpeaking(st.isSpeaking);
+        setCompanionExternalReading(st.isExternalReading);
       },
       onExpression: (expr) => live2dRef.current?.setExpression(expr),
       onIdlePose: (pose) => live2dRef.current?.setIdlePose(pose),
@@ -1676,13 +1759,82 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     };
   }, [showCompanionNote]);
 
-  // Sync enabled / muted / TTS config changes into CompanionController & proactively preload system voices
+  // Instantiate per-message direct Cloud TTS reader (zero Companion port 18425 dependency)
+  useEffect(() => {
+    const reader = new MessageTtsReader({
+      pauseVideo: () => {
+        pauseVideoInDom();
+      },
+      stopCompanionSpeech: () => {
+        companionCtrlRef.current?.stopSpeaking(true);
+      },
+      canUseTts: () => {
+        const s = settingsRef.current;
+        return Boolean(resolveEffectiveTtsConfig(s.live2dCompanion, s.stt).apiKey);
+      },
+      synthesizeTts: async (text) => {
+        const s = settingsRef.current;
+        const eff = resolveEffectiveTtsConfig(s.live2dCompanion, s.stt);
+        if (!eff.apiKey) return null;
+        const res = await synthesizeCompanionTts({
+          text,
+          provider: eff.provider,
+          baseUrl: eff.baseUrl,
+          apiKey: eff.apiKey,
+          model: eff.model,
+          voice: eff.voice,
+          speed: eff.speed,
+        });
+        if (!res.ok || !res.audioBase64) {
+          throw new Error(res.error || 'TTS 合成失败');
+        }
+        return {
+          audioBase64: res.audioBase64,
+          contentType: res.contentType || 'audio/mpeg',
+        };
+      },
+      getVolume: () => 1.0,
+      onStateChange: (msgId, loading) => {
+        readingMessageIdRef.current = msgId;
+        if (!mountedRef.current) return;
+        setReadingMessageId(msgId);
+        setReadingLoading(loading);
+      },
+      onChunkStarted: (chunkIndex, totalChunks) => {
+        companionCtrlRef.current?.beginExternalSpeech({ chunkIndex, totalChunks });
+      },
+      onLipSync: (level) => {
+        companionCtrlRef.current?.updateExternalLipSync(level);
+      },
+      onPlaybackEnded: () => {
+        companionCtrlRef.current?.endExternalSpeech();
+      },
+      onNotice: (msg, meta) => {
+        showToast(msg, 3200);
+        if (meta?.isMissingKey) {
+          setShowSettings(true);
+        }
+      },
+    });
+    messageTtsReaderRef.current = reader;
+    return () => {
+      reader.destroy();
+      messageTtsReaderRef.current = null;
+      readingMessageIdRef.current = null;
+    };
+  }, [showToast]);
+
+  // Sync enabled / muted / density / TTS config changes into CompanionController & preload system voices
   useEffect(() => {
     const ctrl = companionCtrlRef.current;
     if (!ctrl || !settingsLoaded) return;
 
+    const densityCfg =
+      COMPANION_DENSITY_CONFIGS[settings.live2dCompanion.density] ??
+      COMPANION_DENSITY_CONFIGS.dense;
     const eff = resolveEffectiveTtsConfig(settings.live2dCompanion, settings.stt);
     const sig = `${eff.provider}|${eff.baseUrl ?? ''}|${eff.model}|${eff.voice}|${eff.speed}|${Boolean(eff.apiKey)}`;
+    ctrl.setPrefetchAheadCount(densityCfg.prefetchAheadCount);
     ctrl.setTtsVoiceSignature(sig);
     ctrl.setEnabled(settings.live2dCompanion.enabled);
     ctrl.setMuted(settings.live2dCompanion.muted);
@@ -1693,7 +1845,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     }
   }, [settingsLoaded, settings.live2dCompanion, settings.stt]);
 
-  // Load/generate companion cues once per (platform, videoKey, persona) when enabled
+  // Load/generate companion cues once per (platform, videoKey, persona, density) when enabled
   useEffect(() => {
     if (!settingsLoaded) return;
     const ctrl = companionCtrlRef.current;
@@ -1709,10 +1861,13 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     const activeVideo = videoRef.current;
     if (!activeVideo) return;
     const persona = settings.live2dCompanion.persona;
+    const density = settings.live2dCompanion.density;
+    const targetVideoKey = getVideoKey(activeVideo);
     const cacheKey = buildCompanionCueCacheKey(
       activeVideo.platform,
-      getVideoKey(activeVideo),
-      persona
+      targetVideoKey,
+      persona,
+      density
     );
     if (companionLoadedKeyRef.current === cacheKey) {
       return;
@@ -1729,88 +1884,103 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         const cached = await loadCompanionCueCache(cacheKey);
         if (gen !== companionGenRef.current || !mountedRef.current) return;
         if (cached && cached.length > 0) {
+          const looksLikeRichDanmaku =
+            activeVideo.platform === 'bilibili' &&
+            cached.length >= 2 &&
+            cached.some((c) => c.basis === '高能瞬间' || c.basis === '名场面');
           setCompanionCueCount(cached.length);
-          ctrl?.setCues(cached);
+          ctrl?.setCues(cached, { fromRichDanmaku: looksLikeRichDanmaku });
           setCompanionLoadingScript(false);
           return;
         }
 
-        const personaCfg = COMPANION_PERSONA_CONFIGS[persona];
         const liveEl = findActiveVideoElement();
         const durationSec =
           (liveEl && Number.isFinite(liveEl.duration) && liveEl.duration > 0
             ? liveEl.duration
             : undefined) ?? activeVideo.duration;
+        const budget = resolveCompanionScheduleBudget({ density, persona, durationSec });
 
-        let danmakuHighlights: ReturnType<typeof selectDanmakuHighlights> = [];
-        let hotComments: Awaited<ReturnType<typeof fetchCompanionMaterials>>['hotComments'] = [];
+        let danmakuItems: DanmakuItem[] = [];
+        let hotComments: HotCommentItem[] = [];
 
         if (activeVideo.platform === 'bilibili') {
           const mats = await fetchCompanionMaterials(activeVideo).catch(() => null);
           if (gen !== companionGenRef.current || !mountedRef.current) return;
           if (mats?.ok) {
-            if (mats.danmakuItems && mats.danmakuItems.length > 0) {
-              danmakuHighlights = selectDanmakuHighlights(mats.danmakuItems, {
-                durationSec,
-                targetCount: personaCfg.targetCues,
-                minGapSec: personaCfg.minGapSec,
-              });
-            }
+            danmakuItems = mats.danmakuItems ?? [];
             hotComments = mats.hotComments ?? [];
           }
-          companionMaterialsRef.current = {
-            videoKey: getVideoKey(activeVideo),
-            danmaku: danmakuHighlights,
-            hotComments,
-          };
         }
-
-        let currentTranscript = transcriptRef.current;
-        if (!currentTranscript && activeVideo.platform === 'youtube' && !transcriptCheckedRef.current) {
-          currentTranscript = await loadPlatformSubtitlesForVideo(activeVideo);
-          if (gen !== companionGenRef.current || !mountedRef.current) return;
-        }
-
-        const transcriptHighlights =
-          currentTranscript && currentTranscript.segments.length > 0
-            ? selectYouTubeTranscriptHighlights(currentTranscript.segments, {
-                durationSec,
-                targetCount: activeVideo.platform === 'youtube' ? personaCfg.targetCues : 3,
-                minGapSec: personaCfg.minGapSec,
-              })
-            : [];
 
         const provider = activeProviderRef.current;
-        let cues: CompanionCue[] = [];
-        if (provider?.model.trim()) {
-          const res = await generateCompanionScript({
-            video: activeVideo,
-            provider,
-            persona,
-            danmakuHighlights,
-            hotComments: hotComments ?? [],
-            transcriptHighlights,
-            durationSec,
-          }).catch(() => null);
-          if (gen !== companionGenRef.current || !mountedRef.current) return;
-          if (res?.ok && res.cues && res.cues.length > 0) {
-            cues = res.cues;
-          }
-        }
-
-        if (cues.length === 0) {
-          cues = buildFallbackCompanionCues({
-            video: activeVideo,
-            persona,
-            danmakuHighlights,
-            transcriptHighlights,
-          });
-        }
+        const plan = await planCompanionCues({
+          video: activeVideo,
+          persona,
+          density,
+          danmakuItems,
+          hotComments,
+          durationSec,
+          resolveTranscriptSegments: async () => {
+            let currentTranscript =
+              transcriptRef.current && transcriptRef.current.videoKey === targetVideoKey
+                ? transcriptRef.current
+                : null;
+            if (!currentTranscript && !transcriptCheckedRef.current) {
+              // Proactively fetch official platform subtitles in background (never auto-starts Cloud STT)
+              currentTranscript = await loadPlatformSubtitlesForVideo(activeVideo);
+            }
+            return currentTranscript?.segments ?? [];
+          },
+          generateDanmakuCues: provider?.model.trim()
+            ? async (danmakuHighlights) => {
+                const res = await generateCompanionScript({
+                  video: activeVideo,
+                  provider,
+                  persona,
+                  density,
+                  mode: 'danmaku',
+                  danmakuHighlights,
+                  hotComments,
+                  transcriptHighlights: [],
+                  durationSec,
+                }).catch(() => null);
+                return res?.ok && res.cues && res.cues.length > 0 ? res.cues : null;
+              }
+            : undefined,
+          generateSubtitleCues: provider?.model.trim()
+            ? async (subtitleWindows) => {
+                const res = await generateCompanionScript({
+                  video: activeVideo,
+                  provider,
+                  persona,
+                  density,
+                  mode: 'subtitle',
+                  danmakuHighlights: [],
+                  hotComments,
+                  transcriptHighlights: subtitleWindows,
+                  durationSec,
+                }).catch(() => null);
+                return res?.ok && res.cues && res.cues.length > 0 ? res.cues : null;
+              }
+            : undefined,
+        });
 
         if (gen !== companionGenRef.current || !mountedRef.current) return;
-        setCompanionCueCount(cues.length);
-        ctrl?.setCues(cues);
-        await saveCompanionCueCache(cacheKey, cues);
+
+        companionMaterialsRef.current = {
+          videoKey: targetVideoKey,
+          danmaku: selectPeakWindowsFromHistogram(plan.histogram, {
+            targetCount: budget.targetCues,
+            minGapSec: budget.minGapSec,
+            extremeSpikeMinGapSec: budget.extremeSpikeMinGapSec,
+          }),
+          hotComments,
+        };
+
+        setCompanionCueCount(plan.cues.length);
+        ctrl?.setCues(plan.cues, { fromRichDanmaku: plan.source === 'danmaku' });
+        await saveCompanionCueCache(cacheKey, plan.cues);
       } catch (err) {
         if (gen === companionGenRef.current && mountedRef.current) {
           showCompanionNote(
@@ -1828,6 +1998,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     settingsLoaded,
     settings.live2dCompanion.enabled,
     settings.live2dCompanion.persona,
+    settings.live2dCompanion.density,
     videoIdentityKey,
     video?.videoId,
     loadPlatformSubtitlesForVideo,
@@ -1900,6 +2071,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           video: activeVideo,
           provider,
           persona,
+          density: settingsRef.current.live2dCompanion.density,
+          mode: 'danmaku',
           danmakuHighlights: cachedMats?.danmaku ?? [],
           hotComments: cachedMats?.hotComments ?? [],
           transcriptHighlights,
@@ -1914,6 +2087,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
         adHocCue = buildFallbackCompanionCues({
           video: activeVideo,
           persona,
+          density: settingsRef.current.live2dCompanion.density,
+          durationSec,
           danmakuHighlights: cachedMats?.danmaku ?? [],
           transcriptHighlights,
           singleAdHocAtSec: nowSec,
@@ -2400,6 +2575,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
               settings={settings.live2dCompanion}
               activeCue={companionActiveCue}
               isSpeaking={companionSpeaking}
+              isExternalReading={companionExternalReading}
               loadingScript={companionLoadingScript}
               cueCount={companionCueCount}
               statusNote={companionStatusNote}
@@ -2543,6 +2719,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                     setManualFrame(null);
                   }}
                   onBeforeVoiceRecord={() => {
+                    messageTtsReaderRef.current?.stop();
                     pauseVideoInDom();
                   }}
                   onTranscribeVoiceAudio={(audioBase64, mimeType) =>
@@ -2566,6 +2743,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   onRetryStt={(id, pending) => void handleRetryStt(id, pending)}
                   onStopLlm={handleStopLlm}
                   onClear={() => {
+                    messageTtsReaderRef.current?.stop();
                     setChatHistory([]);
                     setChatError(null);
                     setLlmJob(null);
@@ -2580,6 +2758,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   }}
                   onSeek={handleSeek}
                   onOpenSettings={() => setShowSettings(true)}
+                  readingMessageId={readingMessageId}
+                  readingLoading={readingLoading}
+                  onToggleReadAloud={(msg) =>
+                    void messageTtsReaderRef.current?.toggle(msg.id, msg.content)
+                  }
                   inputValue={chatInputDraft}
                   onInputChange={setChatInputDraft}
                 />
