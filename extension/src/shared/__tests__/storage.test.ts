@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import { pruneVideoCacheMap, sanitizeVideoCacheEntryForStorage } from '../storage';
+import {
+  applyVolcengineArkToAll,
+  DEFAULT_SETTINGS,
+  pruneVideoCacheMap,
+  sanitizeVideoCacheEntryForStorage,
+  updateUnifiedVolcengineArkKey,
+} from '../storage';
+import {
+  DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+  DEFAULT_VOLCENGINE_ARK_LLM_MODEL,
+  DEFAULT_VOLCENGINE_ARK_STT_MODEL,
+  VOLCENGINE_ARK_PROVIDER_ID,
+} from '../llm';
+import { DEFAULT_DOUBAO_TTS_MODEL, DEFAULT_DOUBAO_TTS_VOICE } from '../live2dSettings';
 import type { VideoCacheEntry } from '../types';
 
 function makeEntry(id: string, updatedAt: number, textSize = 50): VideoCacheEntry {
@@ -85,5 +98,79 @@ describe('pruneVideoCacheMap', () => {
     const pruned = pruneVideoCacheMap({ cur: protectedEntry }, 'cur', 25, 2000);
     expect(pruned.cur.chatHistory?.[0].content).toBe('看图');
     expect(pruned.cur.chatHistory?.[0].images).toBeUndefined();
+  });
+
+  it('always strips silent auto-captured pause frames when persisting chat history', () => {
+    const imgData = 'data:image/jpeg;base64,' + 'D'.repeat(200);
+    const entry = makeEntry('autopause', 500);
+    entry.chatHistory = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: '这是什么',
+        createdAt: 1,
+        images: [{ dataUrl: imgData, timestampSec: 12, source: 'auto_pause', isAutoCaptured: true }],
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: '手动截图',
+        createdAt: 2,
+        images: [{ dataUrl: imgData, timestampSec: 18, source: 'manual', isAutoCaptured: false }],
+      },
+    ];
+    const sanitized = sanitizeVideoCacheEntryForStorage(entry);
+    expect(sanitized.chatHistory?.[0].images).toBeUndefined();
+    expect(sanitized.chatHistory?.[1].images).toHaveLength(1);
+  });
+});
+
+describe('Volcengine Ark one-key unified config & per-service override preservation', () => {
+  it('configures LLM, Cloud STT, and Cloud TTS together with a single Ark key while keeping other providers', () => {
+    const base = structuredClone(DEFAULT_SETTINGS);
+    const applied = applyVolcengineArkToAll(base, { apiKey: 'test-unified-ark-key' });
+
+    expect(applied.volcengineArk?.enabled).toBe(true);
+    expect(applied.volcengineArk?.apiKey).toBe('test-unified-ark-key');
+    expect(applied.activeProviderId).toBe(VOLCENGINE_ARK_PROVIDER_ID);
+
+    const arkProvider = applied.providers.find((p) => p.id === VOLCENGINE_ARK_PROVIDER_ID);
+    expect(arkProvider?.type).toBe('openai-compatible');
+    expect(arkProvider?.baseUrl).toBe(DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL);
+    expect(arkProvider?.model).toBe(DEFAULT_VOLCENGINE_ARK_LLM_MODEL);
+    expect(arkProvider?.apiKey).toBe('test-unified-ark-key');
+
+    // Other providers remain untouched for per-service overrides
+    expect(applied.providers.some((p) => p.id === 'magpie-local')).toBe(true);
+    expect(applied.providers.some((p) => p.id === 'anthropic-native')).toBe(true);
+    expect(applied.providers.some((p) => p.id === 'gemini-native')).toBe(true);
+
+    // Cloud STT & Cloud TTS configured together
+    expect(applied.stt.engine).toBe('cloud');
+    expect(applied.stt.cloudBaseUrl).toBe(DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL);
+    expect(applied.stt.cloudApiKey).toBe('test-unified-ark-key');
+    expect(applied.stt.cloudModel).toBe(DEFAULT_VOLCENGINE_ARK_STT_MODEL);
+    expect(applied.live2dCompanion.ttsProvider).toBe('volcengine');
+    expect(applied.live2dCompanion.ttsReuseSttArkKey).toBe(true);
+    expect(applied.live2dCompanion.ttsModel).toBe(DEFAULT_DOUBAO_TTS_MODEL);
+    expect(applied.live2dCompanion.ttsVoice).toBe(DEFAULT_DOUBAO_TTS_VOICE);
+  });
+
+  it('propagates key edits only to services still targeting Volcengine Ark, preserving overrides', () => {
+    const unified = applyVolcengineArkToAll(structuredClone(DEFAULT_SETTINGS), {
+      apiKey: 'ark-v1',
+    });
+    const overridden = {
+      ...unified,
+      activeProviderId: 'openai-compat',
+      providers: unified.providers.map((p) =>
+        p.id === 'openai-compat' ? { ...p, apiKey: 'sk-custom-openai' } : p
+      ),
+    };
+    const updated = updateUnifiedVolcengineArkKey(overridden, 'ark-v2');
+    expect(updated.stt.cloudApiKey).toBe('ark-v2');
+    expect(updated.providers.find((p) => p.id === VOLCENGINE_ARK_PROVIDER_ID)?.apiKey).toBe('ark-v2');
+    expect(updated.providers.find((p) => p.id === 'openai-compat')?.apiKey).toBe('sk-custom-openai');
+    expect(updated.activeProviderId).toBe('openai-compat');
   });
 });

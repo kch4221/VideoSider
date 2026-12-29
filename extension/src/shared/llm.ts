@@ -185,11 +185,27 @@ export function isVisionUnsupportedError(errorMessage: string | null | undefined
   return patterns.some((re) => re.test(msg));
 }
 
+export const VOLCENGINE_ARK_PROVIDER_ID = 'volcengine-ark';
+export const DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL =
+  'https://ark.cn-beijing.volces.com/api/plan/v3';
+export const DEFAULT_VOLCENGINE_ARK_LLM_MODEL = 'ark-code-latest';
+export const DEFAULT_VOLCENGINE_ARK_STT_MODEL = 'doubao-seed-asr-2.0';
+export const VOLCENGINE_ARK_LLM_PRESET_MODELS: readonly string[] = [
+  'ark-code-latest',
+  'doubao-seed-2.0-pro',
+  'doubao-seed-2.0-mini',
+  'deepseek-v4-flash',
+] as const;
+
+export function isVolcengineArkEndpoint(url: string | undefined | null): boolean {
+  return (url ?? '').trim().toLowerCase().includes('volces.com');
+}
+
 export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
-function buildOpenAIEndpoint(baseUrl: string, path: 'chat/completions' | 'models', isMagpie: boolean): string {
+export function buildOpenAIEndpoint(baseUrl: string, path: 'chat/completions' | 'models', isMagpie: boolean): string {
   const clean = normalizeBaseUrl(baseUrl);
   if (isMagpie) {
     const root = clean.endsWith('/v1') ? clean.slice(0, -3) : clean;

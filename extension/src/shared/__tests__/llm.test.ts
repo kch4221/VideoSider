@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildOpenAIEndpoint,
+  DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
   formatAnthropicPayloadMessages,
   formatGeminiContents,
   formatOpenAIMessages,
   isVisionUnsupportedError,
+  isVolcengineArkEndpoint,
   parseAnthropicSseEvent,
   parseGeminiSseLine,
   parseOpenAISseLine,
@@ -314,5 +317,16 @@ describe('Multimodal payload serialization & vision error detection', () => {
     expect(isVisionUnsupportedError('请求失败 (429): Rate limit exceeded')).toBe(false);
     expect(isVisionUnsupportedError('Failed to fetch')).toBe(false);
     expect(isVisionUnsupportedError(null)).toBe(false);
+  });
+
+  it('builds Volcengine Ark /api/plan/v3 OpenAI-compatible chat and models endpoints cleanly', () => {
+    expect(isVolcengineArkEndpoint(DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL)).toBe(true);
+    expect(isVolcengineArkEndpoint('https://api.openai.com/v1')).toBe(false);
+    expect(buildOpenAIEndpoint(DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL, 'chat/completions', false)).toBe(
+      'https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions'
+    );
+    expect(buildOpenAIEndpoint(DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL, 'models', false)).toBe(
+      'https://ark.cn-beijing.volces.com/api/plan/v3/models'
+    );
   });
 });

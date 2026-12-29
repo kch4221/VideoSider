@@ -461,4 +461,92 @@ describe('BackgroundTaskManager — Tab-Switch & Port-Disconnect Resilience', ()
     expect(state.llmJob?.status).toBe('completed');
     expect(state.llmJob?.accumulatedText).toContain('[01:30] 发布会重点升级');
   });
+
+  it('transparently retries as text-only when a non-vision model rejects a silent auto-pause frame, but surfaces errors for manual camera snaps', async () => {
+    const seenMessages: Array<Array<{ role: string; content: string; images?: unknown[] }>> = [];
+    let attempt = 0;
+
+    const managerAuto = new BackgroundTaskManager({
+      streamLlm: async (_provider, messages, callbacks) => {
+        attempt += 1;
+        seenMessages.push(messages);
+        if (attempt === 1) {
+          callbacks.onError('This model does not support image inputs.');
+          return;
+        }
+        callbacks.onDelta('纯文本静默重试成功');
+        callbacks.onDone();
+      },
+      startCompanionTranscribe: vi.fn(),
+      pollCompanionJob: vi.fn(),
+    });
+
+    managerAuto.startLlmJob({
+      tabId: 501,
+      requestId: 'req_auto_vision',
+      video: VIDEO_A,
+      provider: PROVIDER,
+      assistantMessageId: 'a_auto_vision',
+      messages: [
+        { role: 'system', content: '提示\n6. 用户同时附带了当前视频画面截图，请结合说明。' },
+        {
+          role: 'user',
+          content: '解释刚才这段，并结合我附带的当前画面截图说明。',
+          images: [
+            {
+              dataUrl: 'data:image/jpeg;base64,/9j/AUTO==',
+              source: 'auto_pause',
+              isAutoCaptured: true,
+            },
+          ],
+        },
+      ],
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    const autoState = managerAuto.getTabJobState(501, 'bilibili:BV1TestVideoA');
+    expect(attempt).toBe(2);
+    expect(seenMessages[1][1].images).toBeUndefined();
+    expect(seenMessages[1][0].content).not.toContain('附带了当前视频画面截图');
+    expect(autoState.llmJob?.status).toBe('completed');
+    expect(autoState.llmJob?.accumulatedText).toBe('纯文本静默重试成功');
+
+    // Manual camera snap MUST NOT silently swallow vision error
+    let manualAttempts = 0;
+    const managerManual = new BackgroundTaskManager({
+      streamLlm: async (_provider, _messages, callbacks) => {
+        manualAttempts += 1;
+        callbacks.onError('This model does not support image inputs.');
+      },
+      startCompanionTranscribe: vi.fn(),
+      pollCompanionJob: vi.fn(),
+    });
+
+    managerManual.startLlmJob({
+      tabId: 502,
+      requestId: 'req_manual_vision',
+      video: VIDEO_A,
+      provider: PROVIDER,
+      assistantMessageId: 'a_manual_vision',
+      messages: [
+        {
+          role: 'user',
+          content: '看看这张手动截图',
+          images: [
+            {
+              dataUrl: 'data:image/jpeg;base64,/9j/MANUAL==',
+              source: 'manual',
+              isAutoCaptured: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    const manualState = managerManual.getTabJobState(502, 'bilibili:BV1TestVideoA');
+    expect(manualAttempts).toBe(1);
+    expect(manualState.llmJob?.status).toBe('error');
+    expect(manualState.llmJob?.error).toContain('does not support image inputs');
+  });
 });

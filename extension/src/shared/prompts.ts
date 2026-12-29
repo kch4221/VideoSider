@@ -1,3 +1,4 @@
+import { isVisibleImageAttachment } from './frameCapture';
 import { formatTimestamp } from './timestamps';
 import {
   assessTranscriptQuality,
@@ -59,6 +60,67 @@ function formatVideoHeader(video: VideoInfo): string {
   return lines.join('\n');
 }
 
+/**
+ * Whole-video actions skip silently auto-captured pause frames to keep full-video
+ * summaries and chapter outlines focused on the transcript.
+ */
+export function shouldAttachSilentPauseFrame(action: ChatActionKind): boolean {
+  return action === 'custom' || action === 'explain_recent';
+}
+
+/**
+ * Resolves image attachments to include in an LLM request:
+ * - Explicit manual camera snaps are always attached.
+ * - Silently auto-captured pause frames are attached ONLY for `custom` and `explain_recent`
+ *   while the video is paused.
+ */
+export function resolveImagesForChatAction(
+  action: ChatActionKind,
+  options: {
+    manualFrame?: ChatImageAttachment | null;
+    silentPauseFrame?: ChatImageAttachment | null;
+    isVideoPaused: boolean;
+  }
+): ChatImageAttachment[] | undefined {
+  const out: ChatImageAttachment[] = [];
+  if (options.manualFrame && isVisibleImageAttachment(options.manualFrame)) {
+    out.push(options.manualFrame);
+  }
+  if (
+    shouldAttachSilentPauseFrame(action) &&
+    options.isVideoPaused &&
+    options.silentPauseFrame
+  ) {
+    out.push({
+      ...options.silentPauseFrame,
+      source: 'auto_pause',
+      isAutoCaptured: true,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Strips image attachments and vision-specific prompt hints when transparently
+ * retrying a silent auto-pause request against a text-only LLM.
+ */
+export function stripImagesFromLlmMessages(messages: LlmMessage[]): LlmMessage[] {
+  return messages.map((m) => {
+    if (m.role === 'system') {
+      const cleaned = m.content
+        .replace(/\n6\. 用户同时附带了当前视频画面截图[^\n]*/g, '')
+        .replace(/、用户附带的视频画面截图/g, '');
+      return cleaned === m.content ? m : { ...m, content: cleaned };
+    }
+    if (m.role === 'user') {
+      const cleanedContent = m.content.replace('，并结合我附带的当前画面截图说明', '');
+      const { images: _dropped, ...rest } = m;
+      return { ...rest, content: cleanedContent };
+    }
+    return m;
+  });
+}
+
 export function createPendingChatAction(
   action: ChatActionKind,
   customQuestion?: string,
@@ -74,8 +136,8 @@ export function createPendingChatAction(
     return {
       action: 'summarize_video',
       displayText: '总结这个视频',
-      promptText: `请根据当前视频字幕生成一份**简短、高信息密度、易扫读**的中文总结（不要客套开场和冗余铺垫），按以下结构输出：
-## 一句话总结 (TL;DR)
+      promptText: `请根据当前视频字幕生成一份**简短、高信息密度、易扫读**的纯中文总结（不要客套开场、冗余铺垫或英文缩写标注），按以下结构输出：
+## 一句话总结
 仅用 1 句精炼短话直击核心主题与结论。
 
 ## 核心要点

@@ -44,7 +44,9 @@ import {
   buildUnifiedChatMessages,
   createPendingChatAction,
   evaluateSttInterception,
+  resolveImagesForChatAction,
 } from '../shared/prompts';
+import { getVisibleImageAttachments } from '../shared/frameCapture';
 import {
   buildCompanionCueCacheKey,
   buildFallbackCompanionCues,
@@ -252,7 +254,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     readVideoPlaybackState(findActiveVideoElement())
   );
   const [includePlaybackContext, setIncludePlaybackContext] = useState(true);
-  const [stagedFrame, setStagedFrame] = useState<ChatImageAttachment | null>(null);
+  const [manualFrame, setManualFrame] = useState<ChatImageAttachment | null>(null);
+  const [silentPauseFrame, setSilentPauseFrame] = useState<ChatImageAttachment | null>(null);
   const [capturingFrame, setCapturingFrame] = useState(false);
   const [visionRetryContext, setVisionRetryContext] = useState<{
     video: VideoInfo;
@@ -268,7 +271,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   const bypassedIncompleteRef = useRef<Set<string>>(new Set());
   const chatHistoryRef = useRef<ChatMessage[]>([]);
   const cardOpenRef = useRef(cardOpen);
-  const stagedFrameRef = useRef<ChatImageAttachment | null>(stagedFrame);
+  const manualFrameRef = useRef<ChatImageAttachment | null>(manualFrame);
+  const silentPauseFrameRef = useRef<ChatImageAttachment | null>(silentPauseFrame);
   const captureSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const channelRef = useRef<TabChannelHandle | null>(null);
@@ -310,8 +314,12 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
   }, [cardOpen]);
 
   useEffect(() => {
-    stagedFrameRef.current = stagedFrame;
-  }, [stagedFrame]);
+    manualFrameRef.current = manualFrame;
+  }, [manualFrame]);
+
+  useEffect(() => {
+    silentPauseFrameRef.current = silentPauseFrame;
+  }, [silentPauseFrame]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -713,7 +721,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     setLlmJob(null);
     setSttJob(null);
     setChatError(null);
-    setStagedFrame(null);
+    setManualFrame(null);
+    setSilentPauseFrame(null);
     setVisionRetryContext(null);
     setPlaybackState(readVideoPlaybackState(findActiveVideoElement()));
 
@@ -899,13 +908,11 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     return () => window.clearInterval(timer);
   }, [sttRunning, sttJob?.jobId]);
 
-  // Capture current video frame (auto on pause/seek-while-paused, or manual 📷 snap)
+  // Capture current video frame:
+  // - 'auto_pause': stored silently in `silentPauseFrame` (never shown in composer or chat bubbles)
+  // - 'manual': explicit camera snap stored in `manualFrame` (compact chip in composer + visible in bubble)
   const captureAndStageFrame = useCallback(
     async (source: 'auto_pause' | 'manual', videoEl?: HTMLVideoElement | null) => {
-      if (source === 'auto_pause' && stagedFrameRef.current?.source === 'manual') {
-        return;
-      }
-
       const target = videoEl ?? findActiveVideoElement();
       if (!target) {
         if (source === 'manual') {
@@ -938,12 +945,15 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
             dataUrl: captured.dataUrl,
             timestampSec: captured.timestampSec,
             source,
+            isAutoCaptured: source === 'auto_pause',
             width: captured.width,
             height: captured.height,
           };
-          setStagedFrame(nextAttachment);
           if (source === 'manual') {
+            setManualFrame(nextAttachment);
             showToast(`已截取当前画面 ${formatTimestamp(captured.timestampSec)}`);
+          } else {
+            setSilentPauseFrame(nextAttachment);
           }
         } else if (source === 'manual') {
           showToast('当前视频尚未加载完成，暂无法截帧');
@@ -957,7 +967,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     [showToast]
   );
 
-  // Real-time playback awareness + auto frame capture ONLY while card is expanded!
+  // Real-time playback awareness + silent auto frame capture ONLY while card is expanded!
   // Zero timeupdate listeners, zero 500ms video polling, and zero frame captures while collapsed.
   useEffect(() => {
     if (!cardOpen) return;
@@ -966,7 +976,7 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     const initialVideo = findActiveVideoElement();
     const initialState = readVideoPlaybackState(initialVideo);
     setPlaybackState(initialState);
-    if (initialVideo && initialState.paused && !stagedFrameRef.current) {
+    if (initialVideo && initialState.paused && !silentPauseFrameRef.current) {
       void captureAndStageFrame('auto_pause', initialVideo);
     }
 
@@ -981,14 +991,19 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           void captureAndStageFrame('auto_pause', videoEl);
         },
         onSeeked: (state, videoEl) => {
-          if (!mountedRef.current || !cardOpenRef.current || !state.paused) return;
-          void captureAndStageFrame('auto_pause', videoEl);
+          if (!mountedRef.current || !cardOpenRef.current) return;
+          // Always clear stale silent pause frame on seek; re-capture if still paused
+          captureSeqRef.current += 1;
+          setSilentPauseFrame(null);
+          if (state.paused) {
+            void captureAndStageFrame('auto_pause', videoEl);
+          }
         },
         onPlay: () => {
           if (!mountedRef.current) return;
-          // Invalidate any in-flight auto capture and clear auto-staged frame (keep manually pinned frame)
+          // Invalidate any in-flight auto capture and clear silent pause frame (keep manual camera snap)
           captureSeqRef.current += 1;
-          setStagedFrame((prev) => (prev?.source === 'auto_pause' ? null : prev));
+          setSilentPauseFrame(null);
         },
       },
       { throttleMs: 1000, rebindIntervalMs: 1500 }
@@ -1020,8 +1035,10 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       }
 
       setChatError(null);
-      const hasImages = Boolean(pendingAction.images && pendingAction.images.length > 0);
-      if (hasImages) {
+      const visibleImages = getVisibleImageAttachments(pendingAction.images);
+      // Only surface manual vision-retry UI for explicit camera snaps;
+      // silent auto-pause frames retry transparently as text-only in BackgroundTaskManager.
+      if (visibleImages.length > 0) {
         setVisionRetryContext({
           video: targetVideo,
           transcript: activeTranscript,
@@ -1116,15 +1133,14 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           }
         : undefined;
 
-      // Attach staged frame for custom / explain_recent, or when user manually pinned a frame
-      const currentStaged = stagedFrameRef.current;
-      const shouldAttachFrame = Boolean(
-        currentStaged &&
-          (action === 'custom' ||
-            action === 'explain_recent' ||
-            currentStaged.source === 'manual')
-      );
-      const attachedImages = shouldAttachFrame && currentStaged ? [currentStaged] : undefined;
+      // Attach manual camera snap always; attach silent auto-pause frame ONLY for custom / explain_recent while paused
+      // (skipping whole-video summarize_video and chapter_outline).
+      const attachedImages = resolveImagesForChatAction(action, {
+        manualFrame: manualFrameRef.current,
+        silentPauseFrame: silentPauseFrameRef.current,
+        isVideoPaused: Boolean(livePos.paused),
+      });
+      const visibleImages = getVisibleImageAttachments(attachedImages);
 
       const pendingAction = createPendingChatAction(action, customText, {
         playbackContext,
@@ -1132,9 +1148,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
       });
       if (!pendingAction.displayText) return;
 
-      // Consume staged frame upon sending so subsequent unrelated questions don't re-send it
-      if (attachedImages) {
-        setStagedFrame(null);
+      // Consume explicit manual camera frame upon sending so subsequent unrelated questions don't re-send it
+      if (manualFrameRef.current) {
+        setManualFrame(null);
       }
 
       const targetVideo = video;
@@ -1143,14 +1159,14 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
 
       setChatError(null);
 
-      // Append user message bubble immediately and persist
+      // Append user message bubble immediately and persist; auto-captured pause frames stay completely invisible!
       const userMsg: ChatMessage = {
         id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         role: 'user',
         content: pendingAction.displayText,
         createdAt: Date.now(),
         kind: 'text',
-        ...(attachedImages ? { images: attachedImages } : {}),
+        ...(visibleImages.length > 0 ? { images: visibleImages } : {}),
         ...(playbackContext ? { playbackTimeSec: playbackContext.currentTime } : {}),
       };
 
@@ -2518,13 +2534,13 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
                   hasActiveModel={Boolean(activeProvider.model.trim())}
                   playbackState={playbackState}
                   includePlaybackContext={includePlaybackContext}
-                  stagedFrame={stagedFrame}
+                  stagedFrame={manualFrame}
                   capturingFrame={capturingFrame}
                   onTogglePlaybackContext={() => setIncludePlaybackContext((v) => !v)}
                   onManualCaptureFrame={() => void captureAndStageFrame('manual')}
                   onDismissStagedFrame={() => {
                     captureSeqRef.current += 1;
-                    setStagedFrame(null);
+                    setManualFrame(null);
                   }}
                   onBeforeVoiceRecord={() => {
                     pauseVideoInDom();

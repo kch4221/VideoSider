@@ -51,7 +51,7 @@ describe('parseMarkdownBlocks (OOM crash regression & edge cases)', () => {
 
   it('safely parses every single character prefix of a streaming LLM summary without stalling', () => {
     const fullSummary = [
-      '## 一句话总结 (TL;DR)',
+      '## 一句话总结',
       '本视频详细介绍了 Chrome MV3 扩展稳定性设计与性能优化 [00:15]。',
       '',
       '## 核心要点',
@@ -108,7 +108,7 @@ describe('parseMarkdownBlocks (OOM crash regression & edge cases)', () => {
   });
 
   it('renders MarkdownWithTimestamps React component safely across all streaming prefixes', () => {
-    const streamed = '## 一句话总结 (TL;DR)\n核心观点在 [01:25] 提出。\n\n##### 补充\n#AI #Chrome\n';
+    const streamed = '## 一句话总结\n核心观点在 [01:25] 提出。\n\n##### 补充\n#AI #Chrome\n';
     const noop = () => {};
 
     for (let k = 0; k <= streamed.length; k++) {
@@ -124,7 +124,7 @@ describe('parseMarkdownBlocks (OOM crash regression & edge cases)', () => {
     const fullHtml = renderToStaticMarkup(
       React.createElement(MarkdownWithTimestamps, { content: streamed, onSeek: noop })
     );
-    expect(fullHtml).toContain('一句话总结 (TL;DR)');
+    expect(fullHtml).toContain('一句话总结');
     expect(fullHtml).toContain('01:25');
     expect(fullHtml).toContain('#AI #Chrome');
   });

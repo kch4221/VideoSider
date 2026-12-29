@@ -1,4 +1,5 @@
-import { buildUnifiedChatMessages } from '../shared/prompts';
+import { isAutoCapturedFrame } from '../shared/frameCapture';
+import { buildUnifiedChatMessages, stripImagesFromLlmMessages } from '../shared/prompts';
 import type { TabChannelServerEvent } from '../shared/messages';
 import {
   getTranscriptSourceLabel,
@@ -16,7 +17,7 @@ import {
   type TranscriptData,
   type VideoInfo,
 } from '../shared/types';
-import type { StreamCallbacks } from '../shared/llm';
+import { isVisionUnsupportedError, type StreamCallbacks } from '../shared/llm';
 
 export type PortEmitter = (event: TabChannelServerEvent) => void;
 
@@ -278,6 +279,15 @@ export class BackgroundTaskManager {
     const hadImages = params.messages.some(
       (m) => m.role === 'user' && Array.isArray(m.images) && m.images.length > 0
     );
+    const hasOnlyAutoCapturedImages =
+      hadImages &&
+      params.messages.every(
+        (m) =>
+          m.role !== 'user' ||
+          !Array.isArray(m.images) ||
+          m.images.length === 0 ||
+          m.images.every(isAutoCapturedFrame)
+      );
     const snapshot: LlmJobSnapshot = {
       requestId: params.requestId,
       tabId: params.tabId,
@@ -290,6 +300,7 @@ export class BackgroundTaskManager {
       userMessageId: params.userMessageId,
       model: params.provider.model,
       hadImages,
+      hasOnlyAutoCapturedImages,
       actionKind: params.actionKind,
     };
 
@@ -308,87 +319,120 @@ export class BackgroundTaskManager {
 
     const isCurrentJob = () => this.llmJobs.get(scope) === internal;
 
-    void this.deps
-      .streamLlm(
-        params.provider,
-        params.messages,
-        {
-          onDelta: (chunk) => {
-            if (!isCurrentJob() || controller.signal.aborted || snapshot.status !== 'running') return;
-            snapshot.accumulatedText += chunk;
-            snapshot.updatedAt = this.now();
-            this.emitToScope(params.tabId, videoKey, {
-              type: 'LLM_JOB_UPDATE',
-              job: cloneLlmSnapshot(snapshot),
-            });
-          },
-          onDone: () => {
-            if (!isCurrentJob() || snapshot.status !== 'running') return;
-            if (controller.signal.aborted) {
-              snapshot.status = 'aborted';
-            } else {
-              snapshot.status = 'completed';
-            }
-            const finishedAt = this.now();
-            snapshot.updatedAt = finishedAt;
-            snapshot.completedAt = finishedAt;
-            this.notifyActiveCountIfChanged();
+    const runAttempt = (attemptMessages: LlmMessage[], allowSilentTextRetry: boolean) => {
+      void this.deps
+        .streamLlm(
+          params.provider,
+          attemptMessages,
+          {
+            onDelta: (chunk) => {
+              if (!isCurrentJob() || controller.signal.aborted || snapshot.status !== 'running') return;
+              snapshot.accumulatedText += chunk;
+              snapshot.updatedAt = this.now();
+              this.emitToScope(params.tabId, videoKey, {
+                type: 'LLM_JOB_UPDATE',
+                job: cloneLlmSnapshot(snapshot),
+              });
+            },
+            onDone: () => {
+              if (!isCurrentJob() || snapshot.status !== 'running') return;
+              if (controller.signal.aborted) {
+                snapshot.status = 'aborted';
+              } else {
+                snapshot.status = 'completed';
+              }
+              const finishedAt = this.now();
+              snapshot.updatedAt = finishedAt;
+              snapshot.completedAt = finishedAt;
+              this.notifyActiveCountIfChanged();
 
-            // Persist completed assistant message in background so hidden/collapsed tabs never lose output
-            if (
-              snapshot.status === 'completed' &&
-              snapshot.accumulatedText.trim().length > 0 &&
-              this.deps.persistAssistantMessage
-            ) {
-              const msg: ChatMessage = {
-                id: snapshot.assistantMessageId,
-                role: 'assistant',
-                content: snapshot.accumulatedText,
-                createdAt: finishedAt,
-                kind: 'text',
-              };
-              void this.deps.persistAssistantMessage(params.video, msg).catch(() => {});
-            }
+              // Persist completed assistant message in background so hidden/collapsed tabs never lose output
+              if (
+                snapshot.status === 'completed' &&
+                snapshot.accumulatedText.trim().length > 0 &&
+                this.deps.persistAssistantMessage
+              ) {
+                const msg: ChatMessage = {
+                  id: snapshot.assistantMessageId,
+                  role: 'assistant',
+                  content: snapshot.accumulatedText,
+                  createdAt: finishedAt,
+                  kind: 'text',
+                };
+                void this.deps.persistAssistantMessage(params.video, msg).catch(() => {});
+              }
 
-            this.emitToScope(params.tabId, videoKey, {
-              type: 'LLM_JOB_UPDATE',
-              job: cloneLlmSnapshot(snapshot),
-            });
-          },
-          onError: (error) => {
-            if (!isCurrentJob() || snapshot.status !== 'running') return;
-            if (controller.signal.aborted) {
-              snapshot.status = 'aborted';
-            } else {
+              this.emitToScope(params.tabId, videoKey, {
+                type: 'LLM_JOB_UPDATE',
+                job: cloneLlmSnapshot(snapshot),
+              });
+            },
+            onError: (error) => {
+              if (!isCurrentJob() || snapshot.status !== 'running') return;
+              if (controller.signal.aborted) {
+                snapshot.status = 'aborted';
+                snapshot.updatedAt = this.now();
+                snapshot.completedAt = snapshot.updatedAt;
+                this.notifyActiveCountIfChanged();
+                this.emitToScope(params.tabId, videoKey, {
+                  type: 'LLM_JOB_UPDATE',
+                  job: cloneLlmSnapshot(snapshot),
+                });
+                return;
+              }
+              // Transparently retry as text-only when a non-vision model rejects a silent auto-pause frame
+              if (allowSilentTextRetry && isVisionUnsupportedError(error)) {
+                snapshot.accumulatedText = '';
+                snapshot.hadImages = false;
+                snapshot.hasOnlyAutoCapturedImages = false;
+                snapshot.updatedAt = this.now();
+                runAttempt(stripImagesFromLlmMessages(attemptMessages), false);
+                return;
+              }
               snapshot.status = 'error';
               snapshot.error = error;
-            }
-            snapshot.updatedAt = this.now();
-            snapshot.completedAt = snapshot.updatedAt;
-            this.notifyActiveCountIfChanged();
+              snapshot.updatedAt = this.now();
+              snapshot.completedAt = snapshot.updatedAt;
+              this.notifyActiveCountIfChanged();
 
-            this.emitToScope(params.tabId, videoKey, {
-              type: 'LLM_JOB_UPDATE',
-              job: cloneLlmSnapshot(snapshot),
-            });
+              this.emitToScope(params.tabId, videoKey, {
+                type: 'LLM_JOB_UPDATE',
+                job: cloneLlmSnapshot(snapshot),
+              });
+            },
           },
-        },
-        controller.signal
-      )
-      .catch((err) => {
-        if (!isCurrentJob() || snapshot.status !== 'running') return;
-        snapshot.status = controller.signal.aborted ? 'aborted' : 'error';
-        if (!controller.signal.aborted) {
-          snapshot.error = err instanceof Error ? err.message : String(err);
-        }
-        snapshot.updatedAt = this.now();
-        snapshot.completedAt = snapshot.updatedAt;
-        this.notifyActiveCountIfChanged();
-        this.emitToScope(params.tabId, videoKey, {
-          type: 'LLM_JOB_UPDATE',
-          job: cloneLlmSnapshot(snapshot),
+          controller.signal
+        )
+        .catch((err) => {
+          if (!isCurrentJob() || snapshot.status !== 'running') return;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          if (
+            !controller.signal.aborted &&
+            allowSilentTextRetry &&
+            isVisionUnsupportedError(errMsg)
+          ) {
+            snapshot.accumulatedText = '';
+            snapshot.hadImages = false;
+            snapshot.hasOnlyAutoCapturedImages = false;
+            snapshot.updatedAt = this.now();
+            runAttempt(stripImagesFromLlmMessages(attemptMessages), false);
+            return;
+          }
+          snapshot.status = controller.signal.aborted ? 'aborted' : 'error';
+          if (!controller.signal.aborted) {
+            snapshot.error = errMsg;
+          }
+          snapshot.updatedAt = this.now();
+          snapshot.completedAt = snapshot.updatedAt;
+          this.notifyActiveCountIfChanged();
+          this.emitToScope(params.tabId, videoKey, {
+            type: 'LLM_JOB_UPDATE',
+            job: cloneLlmSnapshot(snapshot),
+          });
         });
-      });
+    };
+
+    runAttempt(params.messages, hasOnlyAutoCapturedImages);
 
     return cloneLlmSnapshot(snapshot);
   }

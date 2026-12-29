@@ -19,6 +19,7 @@ import {
   Trash2,
   Volume2,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import {
   BILIBILI_THEME_PRESETS,
@@ -41,6 +42,17 @@ import {
   type Live2DCompanionSettings,
   type TtsProvider,
 } from '../../shared/live2dSettings';
+import {
+  DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+  DEFAULT_VOLCENGINE_ARK_LLM_MODEL,
+  VOLCENGINE_ARK_LLM_PRESET_MODELS,
+  VOLCENGINE_ARK_PROVIDER_ID,
+} from '../../shared/llm';
+import {
+  applyVolcengineArkToAll,
+  DEFAULT_VOLCENGINE_ARK_CONFIG,
+  updateUnifiedVolcengineArkKey,
+} from '../../shared/storage';
 import type {
   AppSettings,
   CompanionHealthResponse,
@@ -122,6 +134,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
   const [selectedId, setSelectedId] = useState<string>(settings.activeProviderId);
   const [showKey, setShowKey] = useState(false);
+  const [showArkKey, setShowArkKey] = useState(false);
+  const [testingArk, setTestingArk] = useState(false);
+  const [arkResult, setArkResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [showCloudSttKey, setShowCloudSttKey] = useState(false);
   const [showTtsKey, setShowTtsKey] = useState(false);
   const [modelFilter, setModelFilter] = useState('');
@@ -153,6 +168,71 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         p.id === selectedProvider.id ? { ...p, ...patch } : p
       ),
     }));
+  };
+
+  const handleApplyArkToAll = async () => {
+    const curArk = draft.volcengineArk ?? DEFAULT_VOLCENGINE_ARK_CONFIG;
+    const key = curArk.apiKey.trim();
+    const baseUrl = curArk.llmBaseUrl.trim() || DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL;
+    const model = curArk.llmModel.trim() || DEFAULT_VOLCENGINE_ARK_LLM_MODEL;
+    const next = applyVolcengineArkToAll(draft, { apiKey: key, llmBaseUrl: baseUrl, llmModel: model });
+    setDraft(next);
+    setSelectedId(VOLCENGINE_ARK_PROVIDER_ID);
+    await handleSave(next);
+    setArkResult({
+      ok: true,
+      msg: key
+        ? '已一键配置火山方舟 LLM + 云端 STT (doubao-seed-asr-2.0) + 云端 TTS (小何 2.0)'
+        : '已切换为火山方舟预设（请补填 API Key 后点击保存）',
+    });
+  };
+
+  const handleTestArkModels = async () => {
+    const curArk = draft.volcengineArk ?? DEFAULT_VOLCENGINE_ARK_CONFIG;
+    const key = curArk.apiKey.trim();
+    if (!key) {
+      setArkResult({ ok: false, msg: '请先输入火山方舟 API Key' });
+      return;
+    }
+    setTestingArk(true);
+    setArkResult(null);
+    try {
+      const probe: ProviderProfile = {
+        id: VOLCENGINE_ARK_PROVIDER_ID,
+        name: '火山方舟 (Volcengine Ark)',
+        type: 'openai-compatible',
+        baseUrl: curArk.llmBaseUrl.trim() || DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+        apiKey: key,
+        model: curArk.llmModel.trim() || DEFAULT_VOLCENGINE_ARK_LLM_MODEL,
+      };
+      const res = await testLlmProvider(probe);
+      if (res.ok) {
+        const models = res.models ?? [];
+        const picked = curArk.llmModel.trim() || models[0] || DEFAULT_VOLCENGINE_ARK_LLM_MODEL;
+        updateDraft((prev) => ({
+          ...prev,
+          volcengineArk: {
+            ...(prev.volcengineArk ?? DEFAULT_VOLCENGINE_ARK_CONFIG),
+            llmModel: picked,
+          },
+          providers: prev.providers.map((p) =>
+            p.id === VOLCENGINE_ARK_PROVIDER_ID
+              ? { ...p, models: Array.from(new Set([...VOLCENGINE_ARK_LLM_PRESET_MODELS, ...models])) }
+              : p
+          ),
+        }));
+        setArkResult({
+          ok: true,
+          msg: `火山方舟连接成功 (${res.latencyMs ?? 0}ms)，获取到 ${models.length} 个模型`,
+        });
+      } else {
+        setArkResult({ ok: false, msg: res.error || '连接火山方舟失败' });
+      }
+    } catch (err) {
+      setArkResult({ ok: false, msg: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setTestingArk(false);
+    }
   };
 
   const handleSave = async (next: AppSettings = draft) => {
@@ -415,6 +495,152 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       <div className="vs-scroll flex-1 space-y-3 overflow-y-auto p-3">
         {section === 'llm' && (
           <>
+            {/* Unified Volcengine Ark One-Key Config Card */}
+            <div className="vs-liquid-card space-y-2.5 rounded-2xl border border-amber-300/60 p-3 dark:border-amber-500/30">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-amber-500 to-orange-500 text-white shadow-sm">
+                    <Zap className="h-3.5 w-3.5" />
+                  </div>
+                  <div>
+                    <div className="text-[12.5px] font-semibold text-slate-800 dark:text-slate-100">
+                      火山方舟一键统一配置（LLM + 云端 STT + 云端 TTS）
+                    </div>
+                    <div className="text-[10.5px] leading-snug text-slate-500 dark:text-slate-400">
+                      填入一个 API Key 同时配置大模型、豆包 ASR 2.0 与豆包 TTS 2.0（小何 2.0）；下方仍可单独覆盖任意服务
+                    </div>
+                  </div>
+                </div>
+                {draft.volcengineArk?.enabled && (
+                  <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                    已联动
+                  </span>
+                )}
+              </div>
+
+              <div className="relative">
+                <input
+                  type={showArkKey ? 'text' : 'password'}
+                  value={draft.volcengineArk?.apiKey ?? ''}
+                  onChange={(e) =>
+                    updateDraft((prev) => updateUnifiedVolcengineArkKey(prev, e.target.value))
+                  }
+                  placeholder="输入火山方舟 API Key（一次配置 LLM / STT / TTS）"
+                  className="w-full rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-2.5 pr-8 font-mono text-[12px] outline-none focus:border-amber-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowArkKey((v) => !v)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                  aria-label={showArkKey ? '隐藏火山方舟 Key' : '显示火山方舟 Key'}
+                >
+                  {showArkKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="text"
+                  value={draft.volcengineArk?.llmBaseUrl ?? DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      volcengineArk: {
+                        ...(prev.volcengineArk ?? DEFAULT_VOLCENGINE_ARK_CONFIG),
+                        llmBaseUrl: e.target.value,
+                      },
+                    }))
+                  }
+                  placeholder={DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] outline-none focus:border-amber-500 dark:border-slate-700 dark:bg-slate-800"
+                />
+                <input
+                  type="text"
+                  value={draft.volcengineArk?.llmModel ?? DEFAULT_VOLCENGINE_ARK_LLM_MODEL}
+                  onChange={(e) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      volcengineArk: {
+                        ...(prev.volcengineArk ?? DEFAULT_VOLCENGINE_ARK_CONFIG),
+                        llmModel: e.target.value,
+                      },
+                    }))
+                  }
+                  placeholder={DEFAULT_VOLCENGINE_ARK_LLM_MODEL}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] outline-none focus:border-amber-500 dark:border-slate-700 dark:bg-slate-800"
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {VOLCENGINE_ARK_LLM_PRESET_MODELS.map((m) => {
+                  const selected =
+                    (draft.volcengineArk?.llmModel ?? DEFAULT_VOLCENGINE_ARK_LLM_MODEL) === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          volcengineArk: {
+                            ...(prev.volcengineArk ?? DEFAULT_VOLCENGINE_ARK_CONFIG),
+                            llmModel: m,
+                          },
+                        }))
+                      }
+                      className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] transition ${
+                        selected
+                          ? 'bg-amber-500 text-white'
+                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleApplyArkToAll()}
+                  className="flex-1 rounded-lg bg-gradient-to-r from-amber-500 to-orange-500 px-3 py-1.5 text-[11.5px] font-semibold text-white shadow-sm transition hover:brightness-105"
+                >
+                  一键应用到 LLM + STT + TTS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleTestArkModels()}
+                  disabled={testingArk}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-300/70 bg-amber-50 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 transition hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200"
+                >
+                  {testingArk ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  <span>拉取模型</span>
+                </button>
+              </div>
+
+              {arkResult && (
+                <div
+                  className={`flex items-start gap-1.5 rounded-lg p-2 text-[11px] ${
+                    arkResult.ok
+                      ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                      : 'bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
+                  }`}
+                >
+                  {arkResult.ok ? (
+                    <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className="break-words">{arkResult.msg}</span>
+                </div>
+              )}
+            </div>
+
             <div className="vs-liquid-card rounded-2xl p-3">
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-[12px] font-semibold text-slate-700 dark:text-slate-200">

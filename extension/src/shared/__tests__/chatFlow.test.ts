@@ -5,8 +5,12 @@ import {
   createPendingChatAction,
   evaluateSttInterception,
   filterLlmHistory,
+  resolveImagesForChatAction,
+  shouldAttachSilentPauseFrame,
   shouldPromptForStt,
+  stripImagesFromLlmMessages,
 } from '../prompts';
+import { getVisibleImageAttachments, isAutoCapturedFrame } from '../frameCapture';
 import {
   getSttEngineDisplayLabel,
   type ChatMessage,
@@ -60,7 +64,8 @@ describe('Unified AI Chat Prompts & Removal of 精简 / 金句 Presets', () => {
     expect(messages[0].content).toContain('[01:05]');
     expect(messages[0].content).toContain('条件类型');
     expect(messages[messages.length - 1].role).toBe('user');
-    expect(messages[messages.length - 1].content).toContain('一句话总结');
+    expect(messages[messages.length - 1].content).toContain('## 一句话总结');
+    expect(messages[messages.length - 1].content).not.toMatch(/TL;?DR/i);
 
     const outlineAction = createPendingChatAction('chapter_outline');
     const outlineMsgs = buildUnifiedChatMessages(
@@ -292,5 +297,78 @@ describe('Real-Time Playback Awareness Context Builder', () => {
     const messages = buildUnifiedChatMessages(SAMPLE_VIDEO, SAMPLE_TRANSCRIPT.segments, [], action);
     expect(messages[0].content).not.toContain('【当前播放进度】');
     expect(messages[0].content).not.toContain('【用户当前观看位置附近的字幕');
+  });
+});
+
+describe('Silent Auto-Captured Pause Frames', () => {
+  const autoFrame = {
+    dataUrl: 'data:image/jpeg;base64,/9j/AUTO==',
+    timestampSec: 42,
+    source: 'auto_pause' as const,
+    isAutoCaptured: true,
+  };
+  const manualFrame = {
+    dataUrl: 'data:image/jpeg;base64,/9j/MANUAL==',
+    timestampSec: 42,
+    source: 'manual' as const,
+    isAutoCaptured: false,
+  };
+
+  it('skips silent auto-pause frames for summarize_video and chapter_outline, attaches them only on custom/explain_recent while paused', () => {
+    expect(shouldAttachSilentPauseFrame('summarize_video')).toBe(false);
+    expect(shouldAttachSilentPauseFrame('chapter_outline')).toBe(false);
+    expect(shouldAttachSilentPauseFrame('custom')).toBe(true);
+    expect(shouldAttachSilentPauseFrame('explain_recent')).toBe(true);
+
+    expect(
+      resolveImagesForChatAction('summarize_video', {
+        silentPauseFrame: autoFrame,
+        isVideoPaused: true,
+      })
+    ).toBeUndefined();
+    expect(
+      resolveImagesForChatAction('chapter_outline', {
+        silentPauseFrame: autoFrame,
+        isVideoPaused: true,
+      })
+    ).toBeUndefined();
+    expect(
+      resolveImagesForChatAction('custom', {
+        silentPauseFrame: autoFrame,
+        isVideoPaused: false,
+      })
+    ).toBeUndefined();
+    expect(
+      resolveImagesForChatAction('custom', {
+        silentPauseFrame: autoFrame,
+        isVideoPaused: true,
+      })
+    ).toEqual([autoFrame]);
+    expect(
+      resolveImagesForChatAction('explain_recent', {
+        manualFrame,
+        silentPauseFrame: autoFrame,
+        isVideoPaused: true,
+      })
+    ).toEqual([manualFrame, autoFrame]);
+  });
+
+  it('hides auto-captured frames from visible UI attachments and strips images cleanly for silent text-only retries', () => {
+    expect(isAutoCapturedFrame(autoFrame)).toBe(true);
+    expect(isAutoCapturedFrame({ dataUrl: 'data:image/jpeg;base64,X', source: 'auto_pause' })).toBe(true);
+    expect(isAutoCapturedFrame(manualFrame)).toBe(false);
+    expect(getVisibleImageAttachments([autoFrame, manualFrame])).toEqual([manualFrame]);
+    expect(getVisibleImageAttachments([autoFrame])).toEqual([]);
+
+    const action = createPendingChatAction('explain_recent', undefined, {
+      playbackContext: { currentTime: 42, duration: 200, paused: true },
+      images: [autoFrame],
+    });
+    const built = buildUnifiedChatMessages(SAMPLE_VIDEO, SAMPLE_TRANSCRIPT.segments, [], action);
+    expect(built[built.length - 1].images).toEqual([autoFrame]);
+    const stripped = stripImagesFromLlmMessages(built);
+    expect(stripped[0].content).not.toContain('附带了当前视频画面截图');
+    expect(stripped[stripped.length - 1].images).toBeUndefined();
+    expect(stripped[stripped.length - 1].content).not.toContain('并结合我附带的当前画面截图说明');
   });
 });

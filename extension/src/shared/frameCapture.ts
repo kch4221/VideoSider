@@ -1,5 +1,27 @@
+import type { ChatImageAttachment } from './types';
+
 export const MAX_FRAME_WIDTH = 1280;
 export const FRAME_JPEG_QUALITY = 0.82;
+
+export function isAutoCapturedFrame(img: ChatImageAttachment): boolean {
+  return Boolean(img.isAutoCaptured ?? img.source === 'auto_pause');
+}
+
+export function isVisibleImageAttachment(img: ChatImageAttachment): boolean {
+  return !isAutoCapturedFrame(img);
+}
+
+export function getVisibleImageAttachments(
+  images?: ChatImageAttachment[]
+): ChatImageAttachment[] {
+  if (!Array.isArray(images) || images.length === 0) return [];
+  return images.filter(isVisibleImageAttachment);
+}
+
+export function hasOnlyAutoCapturedImages(images?: ChatImageAttachment[]): boolean {
+  if (!Array.isArray(images) || images.length === 0) return false;
+  return images.every(isAutoCapturedFrame);
+}
 
 export interface CapturedFrameResult {
   dataUrl: string;

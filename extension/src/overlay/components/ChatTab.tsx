@@ -16,8 +16,8 @@ import {
   Square,
   Trash2,
   X,
-  ZoomIn,
 } from 'lucide-react';
+import { getVisibleImageAttachments } from '../../shared/frameCapture';
 import { isVisionUnsupportedError } from '../../shared/llm';
 import type { TranscribeVoiceAudioResponse } from '../../shared/messages';
 import { CHAT_QUICK_ACTIONS, QUICK_ASK_CHIPS } from '../../shared/prompts';
@@ -853,7 +853,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             );
           }
 
-          // Standard text (and optional multimodal image) chat bubble
+          // Standard text (and optional visible manual image) chat bubble
+          const visibleBubbleImages =
+            msg.role === 'user' ? getVisibleImageAttachments(msg.images) : [];
           return (
             <div
               key={msg.id}
@@ -868,9 +870,9 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               >
                 {msg.role === 'user' ? (
                   <div className="space-y-1.5">
-                    {msg.images && msg.images.length > 0 && (
+                    {visibleBubbleImages.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
-                        {msg.images.map((img, idx) => (
+                        {visibleBubbleImages.map((img, idx) => (
                           <button
                             key={`${msg.id}_img_${idx}`}
                             type="button"
@@ -1017,42 +1019,30 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               </button>
             )}
 
-            {stagedFrame && (
-              <div className="vs-liquid-card-soft flex max-w-full items-center gap-2 rounded-2xl p-1 pr-2">
+            {stagedFrame && getVisibleImageAttachments([stagedFrame]).length > 0 && (
+              <div className="vs-liquid-pill inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-400/50 bg-emerald-500/10 py-0.5 pl-2.5 pr-1 text-[11px] font-medium text-emerald-800 dark:border-emerald-400/35 dark:bg-emerald-500/15 dark:text-emerald-200">
                 <button
                   type="button"
                   onClick={() => setLightboxImage(stagedFrame)}
-                  className="group relative h-9 w-16 shrink-0 overflow-hidden rounded-xl bg-slate-900"
-                  title="点击放大预览当前画面"
+                  className="inline-flex items-center gap-1 truncate hover:underline"
+                  title="点击预览已附带的画面截图"
                 >
-                  <img
-                    src={stagedFrame.dataUrl}
-                    alt="当前视频画面"
-                    className="h-full w-full object-cover"
-                  />
-                  <span className="absolute inset-0 flex items-center justify-center bg-black/0 text-white opacity-0 transition group-hover:bg-black/35 group-hover:opacity-100">
-                    <ZoomIn className="h-3.5 w-3.5" />
-                  </span>
-                </button>
-                <div className="min-w-0 leading-tight">
-                  <div className="truncate text-[11px] font-semibold text-slate-800 dark:text-slate-100">
-                    当前画面{' '}
+                  <Camera className="h-3 w-3 shrink-0" />
+                  <span className="truncate">
+                    已附带当前画面{' '}
                     <span className="font-mono">
                       {formatTimestamp(stagedFrame.timestampSec ?? playbackState.currentTime)}
                     </span>
-                  </div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                    {stagedFrame.source === 'manual' ? '手动截帧 · 已固定' : '暂停自动截帧'}
-                  </div>
-                </div>
+                  </span>
+                </button>
                 <button
                   type="button"
                   onClick={onDismissStagedFrame}
-                  className="ml-0.5 rounded-full p-0.5 text-slate-400 transition hover:bg-black/10 hover:text-slate-700 dark:hover:bg-white/10 dark:hover:text-slate-200"
+                  className="rounded-full p-0.5 text-emerald-700/75 transition hover:bg-black/10 hover:text-emerald-950 dark:text-emerald-200/80 dark:hover:bg-white/15 dark:hover:text-white"
                   title="移除画面附件"
                   aria-label="移除画面附件"
                 >
-                  <X className="h-3.5 w-3.5" />
+                  <X className="h-3 w-3" />
                 </button>
               </div>
             )}

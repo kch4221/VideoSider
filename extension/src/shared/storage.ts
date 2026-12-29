@@ -9,16 +9,28 @@ import {
   normalizeBilibiliThemeSettings,
 } from './bilibiliTheme';
 import type { CompanionCue } from './companionPlanner';
+import { isAutoCapturedFrame } from './frameCapture';
 import {
+  DEFAULT_DOUBAO_TTS_MODEL,
+  DEFAULT_DOUBAO_TTS_VOICE,
   DEFAULT_LIVE2D_COMPANION_SETTINGS,
   normalizeLive2DCompanionSettings,
 } from './live2dSettings';
+import {
+  DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+  DEFAULT_VOLCENGINE_ARK_LLM_MODEL,
+  DEFAULT_VOLCENGINE_ARK_STT_MODEL,
+  isVolcengineArkEndpoint,
+  VOLCENGINE_ARK_LLM_PRESET_MODELS,
+  VOLCENGINE_ARK_PROVIDER_ID,
+} from './llm';
 import type {
   AppSettings,
   ChatMessage,
   FloatingCardGeometry,
   ProviderProfile,
   VideoCacheEntry,
+  VolcengineArkUnifiedConfig,
 } from './types';
 
 const SETTINGS_KEY = 'videosider_settings_v1';
@@ -36,6 +48,13 @@ export const MAX_PERSISTED_IMAGE_DATA_URL_CHARS = 240_000;
 
 let cacheWriteQueue: Promise<void> = Promise.resolve();
 
+export const DEFAULT_VOLCENGINE_ARK_CONFIG: VolcengineArkUnifiedConfig = {
+  enabled: false,
+  apiKey: '',
+  llmBaseUrl: DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+  llmModel: DEFAULT_VOLCENGINE_ARK_LLM_MODEL,
+};
+
 export const DEFAULT_PROVIDERS: ProviderProfile[] = [
   {
     id: 'magpie-local',
@@ -45,6 +64,15 @@ export const DEFAULT_PROVIDERS: ProviderProfile[] = [
     apiKey: '',
     model: '',
     models: [],
+  },
+  {
+    id: VOLCENGINE_ARK_PROVIDER_ID,
+    name: '火山方舟 (Volcengine Ark)',
+    type: 'openai-compatible',
+    baseUrl: DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+    apiKey: '',
+    model: DEFAULT_VOLCENGINE_ARK_LLM_MODEL,
+    models: [...VOLCENGINE_ARK_LLM_PRESET_MODELS],
   },
   {
     id: 'openai-compat',
@@ -91,7 +119,139 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   bilibiliTheme: { ...DEFAULT_BILIBILI_THEME },
   live2dCompanion: { ...DEFAULT_LIVE2D_COMPANION_SETTINGS },
+  volcengineArk: { ...DEFAULT_VOLCENGINE_ARK_CONFIG },
 };
+
+function normalizeVolcengineArkConfig(
+  raw?: Partial<VolcengineArkUnifiedConfig> | null
+): VolcengineArkUnifiedConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_VOLCENGINE_ARK_CONFIG };
+  }
+  const baseUrl =
+    typeof raw.llmBaseUrl === 'string' && raw.llmBaseUrl.trim()
+      ? raw.llmBaseUrl.trim()
+      : DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL;
+  const model =
+    typeof raw.llmModel === 'string' && raw.llmModel.trim()
+      ? raw.llmModel.trim()
+      : DEFAULT_VOLCENGINE_ARK_LLM_MODEL;
+  return {
+    enabled: Boolean(raw.enabled),
+    apiKey: typeof raw.apiKey === 'string' ? raw.apiKey : '',
+    llmBaseUrl: baseUrl,
+    llmModel: model,
+  };
+}
+
+/**
+ * Applies a single Volcengine Ark API Key across LLM (ark-code-latest preset),
+ * Cloud STT (doubao-seed-asr-2.0), and Cloud TTS (doubao-seed-tts-2.0, 小何 2.0),
+ * while preserving all other provider profiles so any service can still be overridden.
+ */
+export function applyVolcengineArkToAll(
+  settings: AppSettings,
+  options?: {
+    apiKey?: string;
+    llmBaseUrl?: string;
+    llmModel?: string;
+  }
+): AppSettings {
+  const prevArk = normalizeVolcengineArkConfig(settings.volcengineArk);
+  const effKey = (options?.apiKey ?? prevArk.apiKey).trim();
+  const effBase = (options?.llmBaseUrl ?? prevArk.llmBaseUrl).trim() || DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL;
+  const effModel = (options?.llmModel ?? prevArk.llmModel).trim() || DEFAULT_VOLCENGINE_ARK_LLM_MODEL;
+
+  const existingArkIdx = settings.providers.findIndex((p) => p.id === VOLCENGINE_ARK_PROVIDER_ID);
+  const existingModels =
+    existingArkIdx >= 0 && Array.isArray(settings.providers[existingArkIdx].models)
+      ? settings.providers[existingArkIdx].models!
+      : [];
+  const mergedModels = Array.from(
+    new Set([...VOLCENGINE_ARK_LLM_PRESET_MODELS, ...existingModels, effModel])
+  );
+  const arkProfile: ProviderProfile = {
+    id: VOLCENGINE_ARK_PROVIDER_ID,
+    name: existingArkIdx >= 0 ? settings.providers[existingArkIdx].name : '火山方舟 (Volcengine Ark)',
+    type: 'openai-compatible',
+    baseUrl: effBase,
+    apiKey: effKey,
+    model: effModel,
+    models: mergedModels,
+  };
+  const providers =
+    existingArkIdx >= 0
+      ? settings.providers.map((p, i) => (i === existingArkIdx ? arkProfile : p))
+      : [...settings.providers, arkProfile];
+
+  const existingVoice =
+    settings.live2dCompanion.ttsProvider === 'volcengine' &&
+    settings.live2dCompanion.ttsVoice.trim()
+      ? settings.live2dCompanion.ttsVoice.trim()
+      : DEFAULT_DOUBAO_TTS_VOICE;
+
+  return {
+    ...settings,
+    activeProviderId: VOLCENGINE_ARK_PROVIDER_ID,
+    providers,
+    stt: {
+      ...settings.stt,
+      engine: 'cloud',
+      cloudBaseUrl: DEFAULT_VOLCENGINE_ARK_LLM_BASE_URL,
+      cloudApiKey: effKey,
+      cloudModel: DEFAULT_VOLCENGINE_ARK_STT_MODEL,
+    },
+    live2dCompanion: {
+      ...settings.live2dCompanion,
+      ttsProvider: 'volcengine',
+      ttsReuseSttArkKey: true,
+      ttsApiKey: '',
+      ttsBaseUrl: '',
+      ttsModel: DEFAULT_DOUBAO_TTS_MODEL,
+      ttsVoice: existingVoice,
+    },
+    volcengineArk: {
+      enabled: true,
+      apiKey: effKey,
+      llmBaseUrl: effBase,
+      llmModel: effModel,
+    },
+  };
+}
+
+/**
+ * Updates the unified Volcengine Ark key and propagates ONLY to services currently
+ * pointing at Volcengine Ark, leaving manual per-service overrides intact.
+ */
+export function updateUnifiedVolcengineArkKey(
+  settings: AppSettings,
+  rawKey: string
+): AppSettings {
+  const prevArk = normalizeVolcengineArkConfig(settings.volcengineArk);
+  const key = rawKey.trim();
+  const nextArk: VolcengineArkUnifiedConfig = { ...prevArk, apiKey: key };
+  if (!prevArk.enabled) {
+    return { ...settings, volcengineArk: nextArk };
+  }
+
+  const nextProviders = settings.providers.map((p) =>
+    p.id === VOLCENGINE_ARK_PROVIDER_ID &&
+    p.type === 'openai-compatible' &&
+    isVolcengineArkEndpoint(p.baseUrl)
+      ? { ...p, apiKey: key }
+      : p
+  );
+  const syncStt =
+    isVolcengineArkEndpoint(settings.stt.cloudBaseUrl) ||
+    settings.stt.cloudModel.toLowerCase().includes('doubao');
+
+  return {
+    ...settings,
+    providers: nextProviders,
+    stt: syncStt ? { ...settings.stt, cloudApiKey: key } : settings.stt,
+    volcengineArk: nextArk,
+  };
+}
 
 export async function loadSettings(): Promise<AppSettings> {
   const raw = await chrome.storage.local.get([SETTINGS_KEY, BILIBILI_THEME_STORAGE_KEY]);
@@ -107,12 +267,19 @@ export async function loadSettings(): Promise<AppSettings> {
       ...structuredClone(DEFAULT_SETTINGS),
       bilibiliTheme,
       live2dCompanion,
+      volcengineArk: { ...DEFAULT_VOLCENGINE_ARK_CONFIG },
     };
   }
-  const providers =
+  const baseProviders =
     Array.isArray(saved.providers) && saved.providers.length > 0
       ? saved.providers
       : structuredClone(DEFAULT_PROVIDERS);
+  const hasArkPreset = baseProviders.some((p) => p.id === VOLCENGINE_ARK_PROVIDER_ID);
+  const defaultArkProvider = DEFAULT_PROVIDERS.find((p) => p.id === VOLCENGINE_ARK_PROVIDER_ID)!;
+  const providers = hasArkPreset
+    ? baseProviders
+    : [...baseProviders, structuredClone(defaultArkProvider)];
+
   const activeProviderId =
     saved.activeProviderId && providers.some((p) => p.id === saved.activeProviderId)
       ? saved.activeProviderId
@@ -128,6 +295,7 @@ export async function loadSettings(): Promise<AppSettings> {
     },
     bilibiliTheme,
     live2dCompanion,
+    volcengineArk: normalizeVolcengineArkConfig(saved.volcengineArk),
   };
 }
 
@@ -282,6 +450,8 @@ export function sanitizeVideoCacheEntryForStorage(
     const kept = msg.images.filter((img) => {
       if (remainingImages <= 0) return false;
       if (!img || typeof img.dataUrl !== 'string' || img.dataUrl.length === 0) return false;
+      // Silently auto-captured pause frames must never be persisted into chat history bubbles
+      if (isAutoCapturedFrame(img)) return false;
       if (img.dataUrl.length > maxChars) return false;
       remainingImages -= 1;
       return true;

@@ -65,6 +65,7 @@ export interface ChatImageAttachment {
   dataUrl: string;
   timestampSec?: number;
   source?: 'auto_pause' | 'manual';
+  isAutoCaptured?: boolean;
   width?: number;
   height?: number;
 }
@@ -156,6 +157,13 @@ export interface SttSettings {
   cloudModel: string;
 }
 
+export interface VolcengineArkUnifiedConfig {
+  enabled: boolean;
+  apiKey: string;
+  llmBaseUrl: string;
+  llmModel: string;
+}
+
 import type { BilibiliThemeSettings } from './bilibiliTheme';
 import type { Live2DCompanionSettings } from './live2dSettings';
 
@@ -168,6 +176,7 @@ export interface AppSettings {
   stt: SttSettings;
   bilibiliTheme: BilibiliThemeSettings;
   live2dCompanion: Live2DCompanionSettings;
+  volcengineArk?: VolcengineArkUnifiedConfig;
 }
 
 export interface FloatingCardGeometry {
@@ -250,6 +259,7 @@ export interface LlmJobSnapshot {
   userMessageId?: string;
   model: string;
   hadImages?: boolean;
+  hasOnlyAutoCapturedImages?: boolean;
   actionKind?: ChatActionKind;
 }
 
