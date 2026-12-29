@@ -117,47 +117,47 @@
   color: #1d2a22;
 }
 
-/* Eye-Care Warm Cream Liquid Glass Tint (Bilibili cream presets) */
+/* Eye-Care Warm Cream Liquid Glass Tint (Bilibili buttercream presets) */
 .vs-app-root[data-vs-surface="eyecare-cream"] {
   --vs-shell-bg: linear-gradient(
     155deg,
-    rgba(255, 253, 247, 0.8) 0%,
-    rgba(250, 245, 231, 0.7) 54%,
-    rgba(246, 239, 220, 0.76) 100%
+    rgba(255, 254, 246, 0.82) 0%,
+    rgba(249, 244, 224, 0.72) 54%,
+    rgba(244, 238, 210, 0.78) 100%
   );
   --vs-header-bg: linear-gradient(
     180deg,
-    rgba(255, 254, 249, 0.78) 0%,
-    rgba(250, 245, 232, 0.52) 100%
+    rgba(255, 254, 248, 0.8) 0%,
+    rgba(249, 244, 224, 0.54) 100%
   );
-  --vs-strip-bg: rgba(253, 250, 241, 0.52);
+  --vs-strip-bg: rgba(252, 249, 234, 0.54);
   --vs-card-bg: linear-gradient(
     145deg,
-    rgba(255, 254, 249, 0.8) 0%,
-    rgba(251, 246, 233, 0.62) 100%
+    rgba(255, 254, 248, 0.82) 0%,
+    rgba(250, 246, 226, 0.64) 100%
   );
-  --vs-card-soft-bg: rgba(252, 248, 237, 0.56);
-  --vs-popover-bg: rgba(254, 251, 243, 0.94);
-  --vs-input-bg: rgba(255, 254, 249, 0.7);
-  --vs-input-focus-bg: rgba(255, 254, 250, 0.94);
-  --vs-segmented-bg: rgba(132, 110, 70, 0.12);
-  --vs-segmented-active-bg: rgba(255, 254, 249, 0.92);
-  --vs-border: rgba(255, 252, 244, 0.82);
-  --vs-border-subtle: rgba(142, 122, 84, 0.22);
-  --vs-specular-bottom: rgba(154, 134, 94, 0.24);
+  --vs-card-soft-bg: rgba(252, 248, 230, 0.56);
+  --vs-popover-bg: rgba(254, 252, 240, 0.94);
+  --vs-input-bg: rgba(255, 254, 248, 0.72);
+  --vs-input-focus-bg: rgba(255, 254, 250, 0.95);
+  --vs-segmented-bg: rgba(138, 118, 70, 0.12);
+  --vs-segmented-active-bg: rgba(255, 254, 248, 0.92);
+  --vs-border: rgba(255, 253, 242, 0.84);
+  --vs-border-subtle: rgba(146, 126, 82, 0.22);
+  --vs-specular-bottom: rgba(158, 138, 92, 0.24);
   --vs-shell-shadow:
     0 24px 64px -18px rgba(72, 56, 28, 0.22),
     0 8px 22px -10px rgba(72, 56, 28, 0.1),
     0 0 0 1px rgba(120, 100, 62, 0.1);
   --vs-dock-bg: linear-gradient(
     145deg,
-    rgba(255, 254, 249, 0.88) 0%,
-    rgba(248, 241, 222, 0.74) 100%
+    rgba(255, 254, 248, 0.88) 0%,
+    rgba(247, 241, 214, 0.74) 100%
   );
   --vs-dock-shadow:
     -8px 12px 32px -10px rgba(72, 56, 28, 0.22),
     inset 1px 1px 0 rgba(255, 255, 255, 0.95),
-    inset 0 -1px 0 rgba(154, 134, 94, 0.24);
+    inset 0 -1px 0 rgba(158, 138, 92, 0.24);
   --vs-emblem-bg: linear-gradient(135deg, #8c6d32 0%, #b38c42 100%);
   --vs-user-bubble-bg: linear-gradient(135deg, #7f632c 0%, #9d7c3a 100%);
   --vs-scroll-thumb: rgba(132, 114, 78, 0.36);

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   BILIBILI_THEME_PRESETS,
   buildBilibiliThemeCss,
+  CREAM_CARTOON_TOP_SKY_COLOR,
   DEFAULT_BILIBILI_THEME,
   getBilibiliPresetMeta,
   getBilibiliThemeTokens,
@@ -85,6 +86,10 @@ describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
       'cream-solid',
     ]);
 
+    expect(getBilibiliPresetMeta('green-cartoon').label).toBe('护眼绿 · 宝可梦插画');
+    expect(getBilibiliPresetMeta('cream-cartoon').label).toBe('护眼浅黄 · 宝可梦插画');
+    expect(getBilibiliPresetMeta('green-solid').label).toBe('纯色护眼绿');
+    expect(getBilibiliPresetMeta('cream-solid').label).toBe('纯色护眼浅黄');
     expect(getBilibiliPresetMeta('green-cartoon').wallpaperPath).toBe(
       'wallpapers/eyecare-green.jpg'
     );
@@ -176,6 +181,9 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
       '.recommend-list-v1',
       '.rec-list',
       '.video-page-card-small',
+      '.bili-dyn-item',
+      '.bili-dyn-list__item',
+      '.bili-dyn-card-video',
       '#comment',
       '#commentapp',
       '.comment-container',
@@ -228,42 +236,75 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
     expect(css).not.toContain(':has(:fullscreen)');
   });
 
-  it('prevents horizontal edge cropping on <= 16:9 viewports (e.g. 16:10 MacBooks) for green-cartoon while matching top sky color', () => {
+  it('prevents horizontal edge cropping on <= 16:9 viewports (e.g. 16:10 MacBooks) for both green-cartoon and cream-cartoon while matching top sky colors', () => {
     const greenCartoonCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
       'chrome-extension://abc/wallpapers/eyecare-green.jpg'
     );
 
     // Base rule (> 16:9) uses cover anchored at center bottom and matches sampled top sky color
-    const baseWallpaperMatch = greenCartoonCss.match(
+    const greenWallpaperMatch = greenCartoonCss.match(
       /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
     );
-    expect(baseWallpaperMatch).not.toBeNull();
-    expect(baseWallpaperMatch![1]).toContain(`background-color: ${GREEN_CARTOON_TOP_SKY_COLOR};`);
-    expect(baseWallpaperMatch![1]).toContain('background-size: cover;');
-    expect(baseWallpaperMatch![1]).toContain('background-position: center bottom;');
+    expect(greenWallpaperMatch).not.toBeNull();
+    expect(greenWallpaperMatch![1]).toContain(`background-color: ${GREEN_CARTOON_TOP_SKY_COLOR};`);
+    expect(greenWallpaperMatch![1]).toContain('background-size: cover;');
+    expect(greenWallpaperMatch![1]).toContain('background-position: center bottom;');
 
     // <= 16:9 rule switches to 100% auto anchored at center bottom so far-left/right Pokemon margins never clip
-    const mediaRuleMatch = greenCartoonCss.match(
+    const greenMediaRule = greenCartoonCss.match(
       /@media\s*\(max-aspect-ratio:\s*16\/9\)\s*\{\s*html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}\s*\}/
     );
-    expect(mediaRuleMatch).not.toBeNull();
-    expect(mediaRuleMatch![1]).toContain('background-size: 100% auto;');
-    expect(mediaRuleMatch![1]).toContain('background-position: center bottom;');
-    expect(mediaRuleMatch![1]).toContain('background-repeat: no-repeat;');
+    expect(greenMediaRule).not.toBeNull();
+    expect(greenMediaRule![1]).toContain('background-size: 100% auto;');
+    expect(greenMediaRule![1]).toContain('background-position: center bottom;');
+    expect(greenMediaRule![1]).toContain('background-repeat: no-repeat;');
 
-    // Other presets do not emit the green-cartoon aspect-ratio override
+    // cream-cartoon matches sampled buttercream top sky color #F4EFD2 and also prevents 16:10 cropping
     const creamCartoonCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
       'chrome-extension://abc/wallpapers/eyecare-cream.jpg'
     );
-    expect(creamCartoonCss).not.toContain('@media (max-aspect-ratio: 16/9)');
+    const creamWallpaperMatch = creamCartoonCss.match(
+      /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
+    );
+    expect(creamWallpaperMatch).not.toBeNull();
+    expect(CREAM_CARTOON_TOP_SKY_COLOR).toBe('#F4EFD2');
+    expect(creamWallpaperMatch![1]).toContain(`background-color: ${CREAM_CARTOON_TOP_SKY_COLOR};`);
+    expect(creamWallpaperMatch![1]).toContain('linear-gradient(90deg, #F8F3DB');
+    const creamMediaRule = creamCartoonCss.match(
+      /@media\s*\(max-aspect-ratio:\s*16\/9\)\s*\{\s*html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}\s*\}/
+    );
+    expect(creamMediaRule).not.toBeNull();
+    expect(creamMediaRule![1]).toContain('background-size: 100% auto;');
+    expect(creamMediaRule![1]).toContain('background-position: center bottom;');
+    expect(creamMediaRule![1]).toContain('background-repeat: no-repeat;');
 
+    // Solid presets do not emit the side-margin aspect-ratio override
     const greenSolidCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'green-solid', glassStrength: 'standard' },
       null
     );
     expect(greenSolidCss).not.toContain('@media (max-aspect-ratio: 16/9)');
+
+    const creamSolidCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'cream-solid', glassStrength: 'standard' },
+      null
+    );
+    expect(creamSolidCss).not.toContain('@media (max-aspect-ratio: 16/9)');
+  });
+
+  it('styles Bilibili Dynamic feed cards with fast translucent alpha fills and zero backdrop-filter or contain: layout', () => {
+    const css = buildBilibiliThemeCss(
+      { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-cream.jpg'
+    );
+    expect(css).toContain('.bili-dyn-list__item');
+    expect(css).toContain('.bili-dyn-item');
+    expect(css).toContain('.bili-dyn-card-video');
+    expect(css).not.toContain('contain: layout');
+    const blurredSelectors = extractBlurredRuleBlocks(css).flatMap((b) => b.selectors);
+    expect(blurredSelectors.some((s) => s.includes('bili-dyn'))).toBe(false);
   });
 
   it('sanitizes wallpaper URLs against CSS breakout characters', () => {

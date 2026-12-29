@@ -73,6 +73,15 @@ export const GREEN_CARTOON_TOP_SKY_COLOR = '#E0EEDC';
 const GREEN_CARTOON_TOP_SKY_GRADIENT =
   'linear-gradient(90deg, #DBE9D6 0%, #DCEAD8 20%, #E2EFDE 35%, #E3F1DF 65%, #DEECDA 85%, #DDEBD9 100%)';
 
+/**
+ * Sampled from the top sky row (top 6px) of the 16:9 buttercream 7-Pokemon wallpaper
+ * `extension/public/wallpapers/eyecare-cream.jpg` (full-row average `#F4EFD2`)
+ * so <= 16:9 viewports (e.g. 16:10 MacBooks) extend the sky seamlessly without cropping side margins.
+ */
+export const CREAM_CARTOON_TOP_SKY_COLOR = '#F4EFD2';
+const CREAM_CARTOON_TOP_SKY_GRADIENT =
+  'linear-gradient(90deg, #F8F3DB 0%, #F6F1D4 10%, #F4EECE 20%, #F1EBCC 35%, #F6F1D4 50%, #F4EFD1 65%, #F5F0D5 85%, #F6F1D8 100%)';
+
 export const DEFAULT_BILIBILI_THEME: BilibiliThemeSettings = {
   enabled: true,
   preset: 'green-cartoon',
@@ -82,9 +91,9 @@ export const DEFAULT_BILIBILI_THEME: BilibiliThemeSettings = {
 export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   {
     id: 'green-cartoon',
-    label: '护眼青绿卡通',
-    shortLabel: '青绿卡通',
-    description: '柔和水彩青绿护眼插画 + 液态玻璃',
+    label: '护眼绿 · 宝可梦插画',
+    shortLabel: '护眼绿插画',
+    description: '浅绿 7 只宝可梦水彩插画 + 柔和玻璃卡片',
     tone: 'green',
     isCartoon: true,
     wallpaperPath: 'wallpapers/eyecare-green.jpg',
@@ -92,13 +101,13 @@ export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   },
   {
     id: 'cream-cartoon',
-    label: '淡暖黄卡通',
-    shortLabel: '暖黄卡通',
-    description: '低对比暖羊皮纸插画 + 液态玻璃',
+    label: '护眼浅黄 · 宝可梦插画',
+    shortLabel: '护眼浅黄插画',
+    description: '奶油浅黄 7 只宝可梦水彩插画 + 暖色玻璃卡片',
     tone: 'cream',
     isCartoon: true,
     wallpaperPath: 'wallpapers/eyecare-cream.jpg',
-    swatchColors: ['#F6F0DC', '#EFE6C8', '#D8C99E'],
+    swatchColors: ['#F6F1D4', '#EFE8C2', '#DEC98A'],
   },
   {
     id: 'green-solid',
@@ -112,13 +121,13 @@ export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   },
   {
     id: 'cream-solid',
-    label: '纯色淡暖黄',
-    shortLabel: '纯色淡暖黄',
-    description: '极简暖米纸柔光渐变 + 液态玻璃',
+    label: '纯色护眼浅黄',
+    shortLabel: '纯色护眼浅黄',
+    description: '极简奶油浅黄柔光渐变 + 液态玻璃',
     tone: 'cream',
     isCartoon: false,
     wallpaperPath: null,
-    swatchColors: ['#F7F1DE', '#EFE6C8', '#FAF5E6'],
+    swatchColors: ['#F7F2DC', '#EDE5C2', '#FAF6E6'],
   },
 ];
 
@@ -234,18 +243,18 @@ export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): Bilibil
   if (isCream) {
     return {
       tone: 'cream',
-      baseColor: '#F4EDDA',
+      baseColor: '#F5F0D6',
       solidGradient:
-        'radial-gradient(110% 85% at 15% 10%, #FAF5E7 0%, #F4EDDA 48%, #ECE2C6 100%)',
-      hazeGradient: `linear-gradient(180deg, rgba(248, 243, 228, ${hazeTopA}) 0%, rgba(244, 237, 217, ${hazeMidA}) 58%, rgba(239, 230, 204, ${hazeBottomA}) 100%)`,
-      glassBg: `linear-gradient(145deg, rgba(255, 253, 247, ${cardTopA}) 0%, rgba(251, 247, 235, ${cardBottomA}) 100%)`,
-      glassBgSoft: `rgba(253, 250, 241, ${softA})`,
-      glassBgStrong: `linear-gradient(180deg, rgba(255, 253, 247, ${strongA}) 0%, rgba(250, 245, 231, ${Math.max(0.76, +(strongA - 0.05).toFixed(2))}) 100%)`,
-      glassPopoverBg: `rgba(254, 251, 243, ${popA})`,
-      glassBorder: 'rgba(255, 252, 244, 0.8)',
-      glassBorderStrong: 'rgba(216, 202, 168, 0.62)',
+        'radial-gradient(110% 85% at 15% 10%, #FAF6E6 0%, #F4EFD2 48%, #ECE3BF 100%)',
+      hazeGradient: `linear-gradient(180deg, rgba(248, 244, 224, ${hazeTopA}) 0%, rgba(244, 239, 210, ${hazeMidA}) 58%, rgba(238, 230, 196, ${hazeBottomA}) 100%)`,
+      glassBg: `linear-gradient(145deg, rgba(255, 254, 246, ${cardTopA}) 0%, rgba(250, 246, 226, ${cardBottomA}) 100%)`,
+      glassBgSoft: `rgba(253, 250, 235, ${softA})`,
+      glassBgStrong: `linear-gradient(180deg, rgba(255, 254, 246, ${strongA}) 0%, rgba(249, 244, 222, ${Math.max(0.76, +(strongA - 0.05).toFixed(2))}) 100%)`,
+      glassPopoverBg: `rgba(254, 252, 240, ${popA})`,
+      glassBorder: 'rgba(255, 253, 240, 0.82)',
+      glassBorderStrong: 'rgba(214, 198, 152, 0.62)',
       specularTop: 'rgba(255, 255, 255, 0.92)',
-      specularBottom: 'rgba(180, 162, 122, 0.2)',
+      specularBottom: 'rgba(176, 158, 110, 0.2)',
       shadow:
         '0 8px 24px -14px rgba(72, 58, 32, 0.14), 0 1px 4px rgba(72, 58, 32, 0.05)',
       shadowHover:
@@ -319,15 +328,23 @@ export function buildBilibiliThemeCss(
       : null;
 
   const isGreenCartoon = settings.preset === 'green-cartoon' && Boolean(safeWallpaperUrl);
-  const wallpaperBaseColor = isGreenCartoon ? GREEN_CARTOON_TOP_SKY_COLOR : t.baseColor;
+  const isCreamCartoon = settings.preset === 'cream-cartoon' && Boolean(safeWallpaperUrl);
+  const isSideMarginCartoon = isGreenCartoon || isCreamCartoon;
+  const wallpaperBaseColor = isGreenCartoon
+    ? GREEN_CARTOON_TOP_SKY_COLOR
+    : isCreamCartoon
+      ? CREAM_CARTOON_TOP_SKY_COLOR
+      : t.baseColor;
 
   const wallpaperBgImage = safeWallpaperUrl
     ? isGreenCartoon
       ? `${t.hazeGradient}, url("${safeWallpaperUrl}"), ${GREEN_CARTOON_TOP_SKY_GRADIENT}`
-      : `${t.hazeGradient}, url("${safeWallpaperUrl}")`
+      : isCreamCartoon
+        ? `${t.hazeGradient}, url("${safeWallpaperUrl}"), ${CREAM_CARTOON_TOP_SKY_GRADIENT}`
+        : `${t.hazeGradient}, url("${safeWallpaperUrl}")`
     : t.solidGradient;
 
-  const greenCartoonAspectMediaRule = isGreenCartoon
+  const sideMarginAspectMediaRule = isSideMarginCartoon
     ? `
 /* Prevent horizontal cropping of far-left/far-right side-margin artwork on <= 16:9 viewports (e.g. 16:10 MacBooks) */
 @media (max-aspect-ratio: 16/9) {
@@ -404,7 +421,7 @@ html[data-videosider-bili-theme="on"]::before {
   transform: translateZ(0);
   contain: strict;
 }
-${greenCartoonAspectMediaRule}
+${sideMarginAspectMediaRule}
 /* Hide wallpaper backdrop in document fullscreen so native video fullscreen stays pure black */
 html[data-videosider-bili-theme="on"]:fullscreen::before,
 html[data-videosider-bili-theme="on"]:-webkit-full-screen::before {
@@ -444,6 +461,12 @@ html[data-videosider-bili-theme="on"] .plp-r,
 html[data-videosider-bili-theme="on"] .main-container,
 html[data-videosider-bili-theme="on"] .large-header,
 html[data-videosider-bili-theme="on"] .bili-header,
+html[data-videosider-bili-theme="on"] .bili-dyn-home--member,
+html[data-videosider-bili-theme="on"] .bili-dyn-list,
+html[data-videosider-bili-theme="on"] .bili-dyn-list__items,
+html[data-videosider-bili-theme="on"] .bili-dyn-list__item,
+html[data-videosider-bili-theme="on"] .bili-dyn-item__main,
+html[data-videosider-bili-theme="on"] .bili-dyn-item__body,
 html[data-videosider-bili-theme="on"] #comment,
 html[data-videosider-bili-theme="on"] bili-comments {
   background-color: transparent !important;
@@ -597,6 +620,31 @@ html[data-videosider-bili-theme="on"] .video-page-game-card-small:hover {
   box-shadow:
     inset 0 1px 0 var(--vs-bili-specular-top),
     var(--vs-bili-shadow-hover) !important;
+}
+
+/* Bilibili Dynamic Feed (t.bilibili.com) — Fast translucent alpha fill (no backdrop-filter, no layout containment) */
+html[data-videosider-bili-theme="on"] .bili-dyn-item,
+html[data-videosider-bili-theme="on"] .bili-dyn-publishing,
+html[data-videosider-bili-theme="on"] .bili-dyn-up-list,
+html[data-videosider-bili-theme="on"] .bili-dyn-my-info,
+html[data-videosider-bili-theme="on"] .bili-dyn-live-users {
+  background: var(--vs-bili-glass-bg) !important;
+  border: 1px solid var(--vs-bili-glass-border) !important;
+  box-shadow:
+    inset 0 1px 0 var(--vs-bili-specular-top),
+    inset 0 -1px 0 var(--vs-bili-specular-bottom),
+    var(--vs-bili-shadow) !important;
+  border-radius: 16px !important;
+  color: ${t.text1};
+}
+
+html[data-videosider-bili-theme="on"] .bili-dyn-card-video,
+html[data-videosider-bili-theme="on"] .bili-dyn-card-common,
+html[data-videosider-bili-theme="on"] .bili-dyn-card-article,
+html[data-videosider-bili-theme="on"] .bili-dyn-card-reserve {
+  background: var(--vs-bili-glass-soft) !important;
+  border: 1px solid var(--vs-bili-glass-border) !important;
+  border-radius: 12px !important;
 }
 
 html[data-videosider-bili-theme="on"] .bili-header__channel .channel-link,
