@@ -4,6 +4,21 @@ export type BilibiliThemePreset =
   | 'green-solid'
   | 'cream-solid';
 
+export type CartoonWallpaperPreset = 'green-cartoon' | 'cream-cartoon';
+
+export const CARTOON_WALLPAPER_PRESETS: readonly CartoonWallpaperPreset[] = [
+  'green-cartoon',
+  'cream-cartoon',
+];
+
+export const CARTOON_WALLPAPER_FALLBACK_MAP: Record<
+  CartoonWallpaperPreset,
+  BilibiliThemePreset
+> = {
+  'green-cartoon': 'green-solid',
+  'cream-cartoon': 'cream-solid',
+};
+
 export type GlassStrength = 'fast' | 'airy' | 'standard' | 'frosted';
 
 export interface BilibiliThemeSettings {
@@ -81,12 +96,6 @@ const GREEN_CARTOON_TOP_SKY_GRADIENT =
 export const CREAM_CARTOON_TOP_SKY_COLOR = '#F4EFD2';
 const CREAM_CARTOON_TOP_SKY_GRADIENT =
   'linear-gradient(90deg, #F8F3DB 0%, #F6F1D4 10%, #F4EECE 20%, #F1EBCC 35%, #F6F1D4 50%, #F4EFD1 65%, #F5F0D5 85%, #F6F1D8 100%)';
-
-export const DEFAULT_BILIBILI_THEME: BilibiliThemeSettings = {
-  enabled: true,
-  preset: 'green-cartoon',
-  glassStrength: 'standard',
-};
 
 export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   {
@@ -193,21 +202,104 @@ const VALID_STRENGTHS = new Set<GlassStrength>(
   GLASS_STRENGTH_OPTIONS.map((g) => g.id)
 );
 
-export function normalizeBilibiliThemeSettings(raw: unknown): BilibiliThemeSettings {
+export function getBundledAvailableWallpapers(): CartoonWallpaperPreset[] {
+  if (
+    typeof __AVAILABLE_WALLPAPER_PRESETS__ === 'undefined' ||
+    !Array.isArray(__AVAILABLE_WALLPAPER_PRESETS__)
+  ) {
+    return [];
+  }
+  return __AVAILABLE_WALLPAPER_PRESETS__.filter(
+    (id): id is CartoonWallpaperPreset =>
+      id === 'green-cartoon' || id === 'cream-cartoon'
+  );
+}
+
+export function isWallpaperPresetAvailable(
+  preset: BilibiliThemePreset,
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): boolean {
+  if (preset === 'green-cartoon' || preset === 'cream-cartoon') {
+    return availableWallpapers.includes(preset);
+  }
+  return true;
+}
+
+export function resolveEffectiveThemePreset(
+  preset: BilibiliThemePreset,
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): BilibiliThemePreset {
+  if (!VALID_PRESETS.has(preset)) {
+    return resolveEffectiveThemePreset('green-cartoon', availableWallpapers);
+  }
+  if (
+    (preset === 'green-cartoon' || preset === 'cream-cartoon') &&
+    !availableWallpapers.includes(preset)
+  ) {
+    return CARTOON_WALLPAPER_FALLBACK_MAP[preset];
+  }
+  return preset;
+}
+
+export function getAvailableThemePresets(
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): BilibiliThemePresetMeta[] {
+  return BILIBILI_THEME_PRESETS.filter(
+    (p) => !p.isCartoon || availableWallpapers.includes(p.id)
+  );
+}
+
+export function getDefaultBilibiliThemePreset(
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): BilibiliThemePreset {
+  return resolveEffectiveThemePreset('green-cartoon', availableWallpapers);
+}
+
+export function getDefaultBilibiliTheme(
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): BilibiliThemeSettings {
+  return {
+    enabled: true,
+    preset: getDefaultBilibiliThemePreset(availableWallpapers),
+    glassStrength: 'standard',
+  };
+}
+
+export const DEFAULT_BILIBILI_THEME: BilibiliThemeSettings = getDefaultBilibiliTheme();
+
+export function resolveWallpaperUrlForPreset(
+  preset: BilibiliThemePreset,
+  getUrl: (path: string) => string | null,
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): string | null {
+  const effectivePreset = resolveEffectiveThemePreset(preset, availableWallpapers);
+  const meta = getBilibiliPresetMeta(effectivePreset);
+  if (!meta.isCartoon || !meta.wallpaperPath) {
+    return null;
+  }
+  return getUrl(meta.wallpaperPath);
+}
+
+export function normalizeBilibiliThemeSettings(
+  raw: unknown,
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): BilibiliThemeSettings {
+  const defaults = getDefaultBilibiliTheme(availableWallpapers);
   if (!raw || typeof raw !== 'object') {
-    return { ...DEFAULT_BILIBILI_THEME };
+    return { ...defaults };
   }
   const obj = raw as Partial<BilibiliThemeSettings>;
-  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : DEFAULT_BILIBILI_THEME.enabled;
-  const preset =
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : defaults.enabled;
+  const rawPreset: BilibiliThemePreset =
     typeof obj.preset === 'string' && VALID_PRESETS.has(obj.preset as BilibiliThemePreset)
       ? (obj.preset as BilibiliThemePreset)
-      : DEFAULT_BILIBILI_THEME.preset;
+      : defaults.preset;
+  const preset = resolveEffectiveThemePreset(rawPreset, availableWallpapers);
   const glassStrength =
     typeof obj.glassStrength === 'string' &&
     VALID_STRENGTHS.has(obj.glassStrength as GlassStrength)
       ? (obj.glassStrength as GlassStrength)
-      : DEFAULT_BILIBILI_THEME.glassStrength;
+      : defaults.glassStrength;
 
   return { enabled, preset, glassStrength };
 }
@@ -225,8 +317,12 @@ export function getGlassStrengthMeta(strength: GlassStrength): GlassStrengthMeta
   );
 }
 
-export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): BilibiliThemeTokens {
-  const presetMeta = getBilibiliPresetMeta(settings.preset);
+export function getBilibiliThemeTokens(
+  settings: BilibiliThemeSettings,
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+): BilibiliThemeTokens {
+  const effectivePreset = resolveEffectiveThemePreset(settings.preset, availableWallpapers);
+  const presetMeta = getBilibiliPresetMeta(effectivePreset);
   const glassMeta = getGlassStrengthMeta(settings.glassStrength);
   const isCream = presetMeta.tone === 'cream';
 
@@ -313,22 +409,28 @@ export function getBilibiliThemeTokens(settings: BilibiliThemeSettings): Bilibil
  */
 export function buildBilibiliThemeCss(
   settings: BilibiliThemeSettings,
-  wallpaperUrl?: string | null
+  wallpaperUrl?: string | null,
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
 ): string {
   if (!settings.enabled) {
     return '';
   }
 
-  const presetMeta = getBilibiliPresetMeta(settings.preset);
-  const t = getBilibiliThemeTokens(settings);
+  const effectivePreset = resolveEffectiveThemePreset(settings.preset, availableWallpapers);
+  const effectiveSettings: BilibiliThemeSettings = {
+    ...settings,
+    preset: effectivePreset,
+  };
+  const presetMeta = getBilibiliPresetMeta(effectivePreset);
+  const t = getBilibiliThemeTokens(effectiveSettings, availableWallpapers);
 
   const safeWallpaperUrl =
     presetMeta.isCartoon && wallpaperUrl
       ? wallpaperUrl.replace(/["\\()\n\r]/g, '')
       : null;
 
-  const isGreenCartoon = settings.preset === 'green-cartoon' && Boolean(safeWallpaperUrl);
-  const isCreamCartoon = settings.preset === 'cream-cartoon' && Boolean(safeWallpaperUrl);
+  const isGreenCartoon = effectivePreset === 'green-cartoon' && Boolean(safeWallpaperUrl);
+  const isCreamCartoon = effectivePreset === 'cream-cartoon' && Boolean(safeWallpaperUrl);
   const isSideMarginCartoon = isGreenCartoon || isCreamCartoon;
   const wallpaperBaseColor = isGreenCartoon
     ? GREEN_CARTOON_TOP_SKY_COLOR
@@ -367,7 +469,7 @@ export function buildBilibiliThemeCss(
     : '';
 
   return `
-/* VideoSider Bilibili Eye-Care + Apple Liquid Glass Theme (${settings.preset} / ${settings.glassStrength}) */
+/* VideoSider Bilibili Eye-Care + Apple Liquid Glass Theme (${effectiveSettings.preset} / ${effectiveSettings.glassStrength}) */
 html[data-videosider-bili-theme="on"] {
   --vs-bili-base: ${t.baseColor};
   --vs-bili-glass-bg: ${t.glassBg};
@@ -730,18 +832,24 @@ html[data-videosider-bili-theme="on"] .bpx-player-container[data-screen="web"] {
 `.trim();
 }
 
-export async function loadBilibiliThemeSettings(): Promise<BilibiliThemeSettings> {
+export async function loadBilibiliThemeSettings(
+  availableWallpapers?: readonly string[]
+): Promise<BilibiliThemeSettings> {
   try {
     const raw = await chrome.storage.local.get(BILIBILI_THEME_STORAGE_KEY);
-    return normalizeBilibiliThemeSettings(raw[BILIBILI_THEME_STORAGE_KEY]);
+    return normalizeBilibiliThemeSettings(
+      raw[BILIBILI_THEME_STORAGE_KEY],
+      availableWallpapers
+    );
   } catch {
-    return { ...DEFAULT_BILIBILI_THEME };
+    return getDefaultBilibiliTheme(availableWallpapers);
   }
 }
 
 export async function saveBilibiliThemeSettings(
-  settings: BilibiliThemeSettings
+  settings: BilibiliThemeSettings,
+  availableWallpapers?: readonly string[]
 ): Promise<void> {
-  const normalized = normalizeBilibiliThemeSettings(settings);
+  const normalized = normalizeBilibiliThemeSettings(settings, availableWallpapers);
   await chrome.storage.local.set({ [BILIBILI_THEME_STORAGE_KEY]: normalized });
 }

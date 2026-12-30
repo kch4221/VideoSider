@@ -24,6 +24,11 @@ import {
   VOLCENGINE_ARK_PROVIDER_ID,
 } from '../llm';
 import { DEFAULT_DOUBAO_TTS_MODEL, DEFAULT_DOUBAO_TTS_VOICE } from '../live2dSettings';
+import {
+  BILIBILI_THEME_STORAGE_KEY,
+  getBundledAvailableWallpapers,
+  resolveEffectiveThemePreset,
+} from '../bilibiliTheme';
 import type { VideoCacheEntry } from '../types';
 
 function makeEntry(id: string, updatedAt: number, textSize = 50): VideoCacheEntry {
@@ -244,5 +249,39 @@ describe('Settings backward compatibility & companionMemory persistence', () => 
     await clearCompanionMemory();
     expect(await loadCompanionMemory()).toBe('');
     expect(formatCompanionMemoryForExport('')).toContain('## 兴趣偏好');
+  });
+
+  it('resolves stored cartoon presets against bundled available wallpapers cleanly on load', async () => {
+    const available = getBundledAvailableWallpapers();
+    for (const storedPreset of ['green-cartoon', 'cream-cartoon'] as const) {
+      const store: Record<string, unknown> = {
+        [BILIBILI_THEME_STORAGE_KEY]: {
+          enabled: true,
+          preset: storedPreset,
+          glassStrength: 'standard',
+        },
+      };
+      vi.stubGlobal('chrome', {
+        storage: {
+          local: {
+            get: vi.fn(async (keys: string | string[]) => {
+              const list = Array.isArray(keys) ? keys : [keys];
+              const out: Record<string, unknown> = {};
+              for (const k of list) {
+                if (k in store) out[k] = store[k];
+              }
+              return out;
+            }),
+            set: vi.fn(async () => {}),
+            remove: vi.fn(async () => {}),
+          },
+        },
+      });
+      const loaded = await loadSettings();
+      expect(loaded.bilibiliTheme.preset).toBe(
+        resolveEffectiveThemePreset(storedPreset, available)
+      );
+      expect(loaded.bilibiliTheme.enabled).toBe(true);
+    }
   });
 });

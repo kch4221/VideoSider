@@ -3,9 +3,10 @@ import {
   BILIBILI_THEME_STORAGE_KEY,
   BILIBILI_THEME_STYLE_ID,
   buildBilibiliThemeCss,
-  DEFAULT_BILIBILI_THEME,
-  getBilibiliPresetMeta,
+  getDefaultBilibiliTheme,
   normalizeBilibiliThemeSettings,
+  resolveEffectiveThemePreset,
+  resolveWallpaperUrlForPreset,
   type BilibiliThemeSettings,
 } from '../shared/bilibiliTheme';
 
@@ -16,13 +17,13 @@ if (!win[GLOBAL_FLAG]) {
   win[GLOBAL_FLAG] = true;
 
   function resolveWallpaperUrl(settings: BilibiliThemeSettings): string | null {
-    const meta = getBilibiliPresetMeta(settings.preset);
-    if (!meta.isCartoon || !meta.wallpaperPath) return null;
-    try {
-      return chrome.runtime?.id ? chrome.runtime.getURL(meta.wallpaperPath) : null;
-    } catch {
-      return null;
-    }
+    return resolveWallpaperUrlForPreset(settings.preset, (path) => {
+      try {
+        return chrome.runtime?.id ? chrome.runtime.getURL(path) : null;
+      } catch {
+        return null;
+      }
+    });
   }
 
   function readCachedThemeSync(): BilibiliThemeSettings {
@@ -34,7 +35,7 @@ if (!win[GLOBAL_FLAG]) {
     } catch {
       // ignore localStorage access restrictions
     }
-    return { ...DEFAULT_BILIBILI_THEME };
+    return getDefaultBilibiliTheme();
   }
 
   function writeCachedThemeSync(settings: BilibiliThemeSettings): void {
@@ -63,12 +64,17 @@ if (!win[GLOBAL_FLAG]) {
       return;
     }
 
-    const wallpaperUrl = resolveWallpaperUrl(settings);
-    const cssText = buildBilibiliThemeCss(settings, wallpaperUrl);
+    const effectivePreset = resolveEffectiveThemePreset(settings.preset);
+    const effectiveSettings: BilibiliThemeSettings = {
+      ...settings,
+      preset: effectivePreset,
+    };
+    const wallpaperUrl = resolveWallpaperUrl(effectiveSettings);
+    const cssText = buildBilibiliThemeCss(effectiveSettings, wallpaperUrl);
 
     root.dataset.videosiderBiliTheme = 'on';
-    root.dataset.videosiderBiliPreset = settings.preset;
-    root.dataset.videosiderBiliGlass = settings.glassStrength;
+    root.dataset.videosiderBiliPreset = effectivePreset;
+    root.dataset.videosiderBiliGlass = effectiveSettings.glassStrength;
 
     let styleEl = existingStyle;
     if (!styleEl) {
@@ -81,7 +87,7 @@ if (!win[GLOBAL_FLAG]) {
     }
   }
 
-  // 1. Synchronous zero-flash apply at document_start using local cache (defaults to green-cartoon ON)
+  // 1. Synchronous zero-flash apply at document_start using local cache (falls back cleanly to green-solid when wallpapers are absent)
   const initialSyncSettings = readCachedThemeSync();
   applyBilibiliTheme(initialSyncSettings);
 

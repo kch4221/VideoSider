@@ -25,8 +25,10 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  BILIBILI_THEME_PRESETS,
+  getAvailableThemePresets,
   GLASS_STRENGTH_OPTIONS,
+  normalizeBilibiliThemeSettings,
+  resolveEffectiveThemePreset,
   type BilibiliThemeSettings,
 } from '../../shared/bilibiliTheme';
 import type { CardDisplayMode } from '../../shared/bilibiliAnchor';
@@ -366,11 +368,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     m.toLowerCase().includes(modelFilter.trim().toLowerCase())
   );
 
+  const availableBiliPresets = getAvailableThemePresets();
+  const hasCartoonPresets = availableBiliPresets.some((p) => p.isCartoon);
+  const effectiveBiliPreset = resolveEffectiveThemePreset(draft.bilibiliTheme.preset);
+
   const handleBiliThemePatch = (patch: Partial<BilibiliThemeSettings>) => {
-    const nextBili: BilibiliThemeSettings = {
+    const nextBili: BilibiliThemeSettings = normalizeBilibiliThemeSettings({
       ...draft.bilibiliTheme,
       ...patch,
-    };
+    });
     setDraft((prev) => ({
       ...prev,
       bilibiliTheme: nextBili,
@@ -1913,7 +1919,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       B站护眼与液态玻璃主题
                     </div>
                     <div className="text-[11px] leading-snug text-slate-500 dark:text-slate-400">
-                      水彩卡通护眼壁纸 + Apple 液态玻璃卡片，播放器画面保持 100% 原始清晰
+                      {hasCartoonPresets
+                        ? '水彩卡通护眼壁纸 + Apple 液态玻璃卡片，播放器画面保持 100% 原始清晰'
+                        : '柔和护眼纯色背景 + Apple 液态玻璃卡片，播放器画面保持 100% 原始清晰'}
                     </div>
                   </div>
                 </div>
@@ -1942,13 +1950,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {/* Preset Cards */}
               <div className="space-y-1.5">
                 <div className="text-[11.5px] font-medium text-slate-600 dark:text-slate-300">
-                  壁纸与护眼配色预设（点击即刻生效）
+                  {hasCartoonPresets
+                    ? '壁纸与护眼配色预设（点击即刻生效）'
+                    : '护眼配色预设（点击即刻生效）'}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  {BILIBILI_THEME_PRESETS.map((preset) => {
+                  {availableBiliPresets.map((preset) => {
                     const selected =
                       draft.bilibiliTheme.enabled &&
-                      draft.bilibiliTheme.preset === preset.id;
+                      effectiveBiliPreset === preset.id;
                     return (
                       <button
                         key={preset.id}

@@ -63,7 +63,7 @@ video-sider/
 1. 打开 `chrome://extensions/`
 2. 开启右上角 **开发者模式（Developer mode）**
 3. 点击 **加载已解压的扩展程序（Load unpacked）**
-4. 选择目录：`/Users/chen/Documents/video-sider/extension/dist`
+4. 选择目录：`<repo>/extension/dist`（即本仓库下的 `extension/dist`）
 5. 建议在工具栏固定 VideoSider 图标，打开任意 Bilibili 或 YouTube 视频页面点击即可使用。
 
 ### 2. 配置大模型（Magpie 或自定义 API Key）
@@ -122,5 +122,6 @@ cd companion && uv run pytest
 
 ## 版权与致谢
 
-- Live2D 陪看伴侣角色与 WebGL2 分层渲染引擎基于原画作者 **ZipZipPipe** 与开源项目 **`iswhater/gemini-neko-live2d`**（协议：**CC BY-NC-SA 4.0**，仅限个人非商业使用，保留原作者署名与分层协议）。
+- `extension/public/live2d/gemini-neko/` 中的 Live2D 陪看伴侣角色与分层渲染素材源自开源项目 **`iswhater/gemini-neko-live2d`**（原画作者：**ZipZipPipe**），遵循 **CC BY-NC-SA 4.0**（署名-非商业性使用-相同方式共享 4.0 国际许可协议），仅限个人非商业使用；详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 - 贴图资源已本地优化为透明 RGBA WebP（约 `1.10 MB`），随扩展打包于 `extension/public/live2d/gemini-neko/`。
+- `extension/public/wallpapers/` 中的可选本地护眼壁纸（`eyecare-green.jpg`、`eyecare-cream.jpg`）已加入 `.gitignore` 且不包含在仓库中；缺少壁纸文件时构建与运行均自动隐藏对应插画选项并无报错回退至内置纯色护眼主题（`green-solid` / `cream-solid`）。

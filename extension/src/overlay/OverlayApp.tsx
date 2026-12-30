@@ -25,11 +25,12 @@ import {
   type CardDisplayMode,
 } from '../shared/bilibiliAnchor';
 import {
-  BILIBILI_THEME_PRESETS,
   BILIBILI_THEME_STORAGE_KEY,
+  getAvailableThemePresets,
   getBilibiliPresetMeta,
   GLASS_STRENGTH_OPTIONS,
   normalizeBilibiliThemeSettings,
+  resolveEffectiveThemePreset,
   type BilibiliThemeSettings,
 } from '../shared/bilibiliTheme';
 import {
@@ -2417,7 +2418,9 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
     [handlePopOutFloating, handleDockInline]
   );
 
-  const activeBiliPresetMeta = getBilibiliPresetMeta(settings.bilibiliTheme.preset);
+  const availableBiliPresets = useMemo(() => getAvailableThemePresets(), []);
+  const effectiveBiliPreset = resolveEffectiveThemePreset(settings.bilibiliTheme.preset);
+  const activeBiliPresetMeta = getBilibiliPresetMeta(effectiveBiliPreset);
 
   const disableGlassBlur =
     isBilibiliPage &&
@@ -2727,8 +2730,8 @@ export const OverlayApp: React.FC<OverlayAppProps> = ({
           </div>
 
           <div className="mt-2.5 grid grid-cols-2 gap-1.5">
-            {BILIBILI_THEME_PRESETS.map((preset) => {
-              const selected = settings.bilibiliTheme.preset === preset.id;
+            {availableBiliPresets.map((preset) => {
+              const selected = effectiveBiliPreset === preset.id;
               return (
                 <button
                   key={preset.id}
