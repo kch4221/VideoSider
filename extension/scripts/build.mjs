@@ -11,6 +11,10 @@ import {
 } from 'fs';
 import { resolve, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import {
+  buildWallpaperDefines,
+  resolveBundledWallpapers,
+} from './wallpaperResolver.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, '..');
@@ -22,24 +26,23 @@ async function run() {
   }
   mkdirSync(distDir, { recursive: true });
 
-  const OPTIONAL_WALLPAPERS = [
-    { presetId: 'green-cartoon', filename: 'eyecare-green.jpg' },
-    { presetId: 'cream-cartoon', filename: 'eyecare-cream.jpg' },
-  ];
-  const wallpapersSrc = resolve(rootDir, 'public/wallpapers');
-  const detectedWallpapers = OPTIONAL_WALLPAPERS.filter(({ filename }) =>
-    existsSync(resolve(wallpapersSrc, filename))
-  );
-  const availableWallpaperPresets = detectedWallpapers.map((w) => w.presetId);
+  const wallpapersSrc = process.env.VIDEOSIDER_WALLPAPERS_DIR
+    ? resolve(process.env.VIDEOSIDER_WALLPAPERS_DIR)
+    : resolve(rootDir, 'public/wallpapers');
+  const detectedWallpapers = resolveBundledWallpapers(wallpapersSrc);
+  const { availableWallpaperPresets, define: wallpaperDefine } =
+    buildWallpaperDefines(detectedWallpapers);
   const sharedDefine = {
     'process.env.NODE_ENV': JSON.stringify('production'),
-    __AVAILABLE_WALLPAPER_PRESETS__: JSON.stringify(availableWallpaperPresets),
+    ...wallpaperDefine,
   };
 
   console.log(
-    `[VideoSider] Optional wallpapers detected: ${
+    `[VideoSider] Optional wallpapers resolved: ${
       availableWallpaperPresets.length > 0
-        ? detectedWallpapers.map((w) => w.filename).join(', ')
+        ? detectedWallpapers
+            .map((w) => `${w.outputFilename} <- ${w.sourceFilename} (${w.sourceKind})`)
+            .join(', ')
         : 'none (solid eye-care fallback mode)'
     }`
   );
@@ -120,7 +123,7 @@ async function run() {
   console.log('[VideoSider] Copying manifest, icons, and available optional assets...');
   const manifest = JSON.parse(readFileSync(resolve(rootDir, 'manifest.json'), 'utf8'));
   if (Array.isArray(manifest.web_accessible_resources)) {
-    const wallpaperResources = detectedWallpapers.map((w) => `wallpapers/${w.filename}`);
+    const wallpaperResources = detectedWallpapers.map((w) => `wallpapers/${w.outputFilename}`);
     manifest.web_accessible_resources = manifest.web_accessible_resources
       .map((entry) => {
         if (!Array.isArray(entry.resources) || !entry.resources.includes('wallpapers/*')) {
@@ -149,8 +152,8 @@ async function run() {
   const wallpapersDst = resolve(distDir, 'wallpapers');
   if (detectedWallpapers.length > 0) {
     mkdirSync(wallpapersDst, { recursive: true });
-    for (const { filename } of detectedWallpapers) {
-      copyFileSync(resolve(wallpapersSrc, filename), resolve(wallpapersDst, filename));
+    for (const { sourcePath, outputFilename } of detectedWallpapers) {
+      copyFileSync(sourcePath, resolve(wallpapersDst, outputFilename));
     }
   }
   const live2dSrc = resolve(rootDir, 'public/live2d');

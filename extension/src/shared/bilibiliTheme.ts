@@ -5,6 +5,10 @@ export type BilibiliThemePreset =
   | 'cream-solid';
 
 export type CartoonWallpaperPreset = 'green-cartoon' | 'cream-cartoon';
+export type WallpaperSourceKind = 'override' | 'default';
+export type BundledWallpaperSources = Partial<
+  Record<CartoonWallpaperPreset, WallpaperSourceKind>
+>;
 
 export const CARTOON_WALLPAPER_PRESETS: readonly CartoonWallpaperPreset[] = [
   'green-cartoon',
@@ -80,29 +84,40 @@ export const BILIBILI_THEME_STYLE_ID = 'videosider-bili-eyecare-theme';
 export const BILIBILI_THEME_CACHE_LS_KEY = '__videosider_bili_theme_cache_v1__';
 
 /**
- * Sampled from the top sky row of `extension/public/wallpapers/eyecare-green.jpg`
- * (full-row average `#E0EEDC`, gentle left-to-right sky variation `#DBE9D6` -> `#E3F1DF` -> `#DDEBD9`)
- * so narrow/16:10 viewports that anchor the 16:9 artwork to the bottom extend the sky seamlessly.
+ * Top-sky backdrops for original tracked cartoon-animal default wallpapers
+ * (`extension/public/wallpapers/eyecare-green-default.jpg` / `eyecare-cream-default.jpg`).
+ * Smoothly blends base sky `#E2F0E1` / `#F8F2DC` into the sampled top pixel row
+ * so <= 16:9 viewports (e.g. 16:10 MacBooks) extend the sky seamlessly with zero crop.
  */
-export const GREEN_CARTOON_TOP_SKY_COLOR = '#E0EEDC';
-const GREEN_CARTOON_TOP_SKY_GRADIENT =
-  'linear-gradient(90deg, #DBE9D6 0%, #DCEAD8 20%, #E2EFDE 35%, #E3F1DF 65%, #DEECDA 85%, #DDEBD9 100%)';
+export const GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR = '#E2F0E1';
+const GREEN_CARTOON_DEFAULT_TOP_SKY_GRADIENT =
+  'linear-gradient(180deg, #E2F0E1 0%, #D9EBD7 12%, #D8EBD7 100%)';
+
+export const CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR = '#F8F2DC';
+const CREAM_CARTOON_DEFAULT_TOP_SKY_GRADIENT =
+  'linear-gradient(180deg, #F8F2DC 0%, #F4EED1 12%, #F4EED0 100%)';
 
 /**
- * Sampled from the top sky row (top 6px) of the 16:9 buttercream 7-Pokemon wallpaper
- * `extension/public/wallpapers/eyecare-cream.jpg` (full-row average `#F4EFD2`)
- * so <= 16:9 viewports (e.g. 16:10 MacBooks) extend the sky seamlessly without cropping side margins.
+ * Top-sky backdrops for local gitignored custom override wallpapers
+ * (`extension/public/wallpapers/eyecare-green.jpg` / `eyecare-cream.jpg`).
  */
-export const CREAM_CARTOON_TOP_SKY_COLOR = '#F4EFD2';
-const CREAM_CARTOON_TOP_SKY_GRADIENT =
+export const GREEN_CARTOON_OVERRIDE_TOP_SKY_COLOR = '#E0EEDC';
+const GREEN_CARTOON_OVERRIDE_TOP_SKY_GRADIENT =
+  'linear-gradient(90deg, #DBE9D6 0%, #DCEAD8 20%, #E2EFDE 35%, #E3F1DF 65%, #DEECDA 85%, #DDEBD9 100%)';
+
+export const CREAM_CARTOON_OVERRIDE_TOP_SKY_COLOR = '#F4EFD2';
+const CREAM_CARTOON_OVERRIDE_TOP_SKY_GRADIENT =
   'linear-gradient(90deg, #F8F3DB 0%, #F6F1D4 10%, #F4EECE 20%, #F1EBCC 35%, #F6F1D4 50%, #F4EFD1 65%, #F5F0D5 85%, #F6F1D8 100%)';
+
+export const GREEN_CARTOON_TOP_SKY_COLOR = GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR;
+export const CREAM_CARTOON_TOP_SKY_COLOR = CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR;
 
 export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   {
     id: 'green-cartoon',
-    label: '护眼绿 · 宝可梦插画',
+    label: '护眼绿 · 卡通插画',
     shortLabel: '护眼绿插画',
-    description: '浅绿 7 只宝可梦水彩插画 + 柔和玻璃卡片',
+    description: '浅绿森林小动物水彩插画 + 柔和玻璃卡片',
     tone: 'green',
     isCartoon: true,
     wallpaperPath: 'wallpapers/eyecare-green.jpg',
@@ -110,9 +125,9 @@ export const BILIBILI_THEME_PRESETS: BilibiliThemePresetMeta[] = [
   },
   {
     id: 'cream-cartoon',
-    label: '护眼浅黄 · 宝可梦插画',
+    label: '护眼浅黄 · 卡通插画',
     shortLabel: '护眼浅黄插画',
-    description: '奶油浅黄 7 只宝可梦水彩插画 + 暖色玻璃卡片',
+    description: '奶油草地小动物水彩插画 + 暖色玻璃卡片',
     tone: 'cream',
     isCartoon: true,
     wallpaperPath: 'wallpapers/eyecare-cream.jpg',
@@ -213,6 +228,51 @@ export function getBundledAvailableWallpapers(): CartoonWallpaperPreset[] {
     (id): id is CartoonWallpaperPreset =>
       id === 'green-cartoon' || id === 'cream-cartoon'
   );
+}
+
+export function getBundledWallpaperSources(): BundledWallpaperSources {
+  if (
+    typeof __BUNDLED_WALLPAPER_SOURCES__ === 'undefined' ||
+    !__BUNDLED_WALLPAPER_SOURCES__ ||
+    typeof __BUNDLED_WALLPAPER_SOURCES__ !== 'object'
+  ) {
+    return {};
+  }
+  const out: BundledWallpaperSources = {};
+  for (const key of CARTOON_WALLPAPER_PRESETS) {
+    const val = __BUNDLED_WALLPAPER_SOURCES__[key];
+    if (val === 'override' || val === 'default') {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function getCartoonTopSkyBackdrop(
+  preset: CartoonWallpaperPreset,
+  sourceKind?: WallpaperSourceKind
+): { color: string; gradient: string } {
+  const isOverride = sourceKind === 'override';
+  if (preset === 'cream-cartoon') {
+    return isOverride
+      ? {
+          color: CREAM_CARTOON_OVERRIDE_TOP_SKY_COLOR,
+          gradient: CREAM_CARTOON_OVERRIDE_TOP_SKY_GRADIENT,
+        }
+      : {
+          color: CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR,
+          gradient: CREAM_CARTOON_DEFAULT_TOP_SKY_GRADIENT,
+        };
+  }
+  return isOverride
+    ? {
+        color: GREEN_CARTOON_OVERRIDE_TOP_SKY_COLOR,
+        gradient: GREEN_CARTOON_OVERRIDE_TOP_SKY_GRADIENT,
+      }
+    : {
+        color: GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR,
+        gradient: GREEN_CARTOON_DEFAULT_TOP_SKY_GRADIENT,
+      };
 }
 
 export function isWallpaperPresetAvailable(
@@ -410,7 +470,8 @@ export function getBilibiliThemeTokens(
 export function buildBilibiliThemeCss(
   settings: BilibiliThemeSettings,
   wallpaperUrl?: string | null,
-  availableWallpapers: readonly string[] = getBundledAvailableWallpapers()
+  availableWallpapers: readonly string[] = getBundledAvailableWallpapers(),
+  wallpaperSources: BundledWallpaperSources = getBundledWallpaperSources()
 ): string {
   if (!settings.enabled) {
     return '';
@@ -432,18 +493,18 @@ export function buildBilibiliThemeCss(
   const isGreenCartoon = effectivePreset === 'green-cartoon' && Boolean(safeWallpaperUrl);
   const isCreamCartoon = effectivePreset === 'cream-cartoon' && Boolean(safeWallpaperUrl);
   const isSideMarginCartoon = isGreenCartoon || isCreamCartoon;
-  const wallpaperBaseColor = isGreenCartoon
-    ? GREEN_CARTOON_TOP_SKY_COLOR
-    : isCreamCartoon
-      ? CREAM_CARTOON_TOP_SKY_COLOR
-      : t.baseColor;
+  const cartoonBackdrop = isSideMarginCartoon
+    ? getCartoonTopSkyBackdrop(
+        effectivePreset as CartoonWallpaperPreset,
+        wallpaperSources[effectivePreset as CartoonWallpaperPreset]
+      )
+    : null;
+  const wallpaperBaseColor = cartoonBackdrop ? cartoonBackdrop.color : t.baseColor;
 
   const wallpaperBgImage = safeWallpaperUrl
-    ? isGreenCartoon
-      ? `${t.hazeGradient}, url("${safeWallpaperUrl}"), ${GREEN_CARTOON_TOP_SKY_GRADIENT}`
-      : isCreamCartoon
-        ? `${t.hazeGradient}, url("${safeWallpaperUrl}"), ${CREAM_CARTOON_TOP_SKY_GRADIENT}`
-        : `${t.hazeGradient}, url("${safeWallpaperUrl}")`
+    ? cartoonBackdrop
+      ? `${t.hazeGradient}, url("${safeWallpaperUrl}"), ${cartoonBackdrop.gradient}`
+      : `${t.hazeGradient}, url("${safeWallpaperUrl}")`
     : t.solidGradient;
 
   const sideMarginAspectMediaRule = isSideMarginCartoon

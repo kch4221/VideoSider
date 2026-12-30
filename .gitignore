@@ -8,10 +8,12 @@ __pycache__/
 .env
 companion/.cache/
 
-# Optional local eye-care wallpapers (gitignored; extension falls back cleanly to solid themes)
+# Local override eye-care wallpapers (gitignored; tracked *-default.jpg originals remain included)
 extension/public/wallpapers/eyecare-green.jpg
 extension/public/wallpapers/eyecare-cream.jpg
 extension/public/wallpapers/*.jpg
 extension/public/wallpapers/*.jpeg
 extension/public/wallpapers/*.png
 extension/public/wallpapers/*.webp
+!extension/public/wallpapers/eyecare-green-default.jpg
+!extension/public/wallpapers/eyecare-cream-default.jpg

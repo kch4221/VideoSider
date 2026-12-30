@@ -124,4 +124,4 @@ cd companion && uv run pytest
 
 - `extension/public/live2d/gemini-neko/` 中的 Live2D 陪看伴侣角色与分层渲染素材源自开源项目 **`iswhater/gemini-neko-live2d`**（原画作者：**ZipZipPipe**），遵循 **CC BY-NC-SA 4.0**（署名-非商业性使用-相同方式共享 4.0 国际许可协议），仅限个人非商业使用；详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 - 贴图资源已本地优化为透明 RGBA WebP（约 `1.10 MB`），随扩展打包于 `extension/public/live2d/gemini-neko/`。
-- `extension/public/wallpapers/` 中的可选本地护眼壁纸（`eyecare-green.jpg`、`eyecare-cream.jpg`）已加入 `.gitignore` 且不包含在仓库中；缺少壁纸文件时构建与运行均自动隐藏对应插画选项并无报错回退至内置纯色护眼主题（`green-solid` / `cream-solid`）。
+- `extension/public/wallpapers/` 内置两张原创卡通小动物水彩默认护眼壁纸（`eyecare-green-default.jpg`、`eyecare-cream-default.jpg`）；如需在本地替换为自定义壁纸，只需放入已加入 `.gitignore` 的 `eyecare-green.jpg` / `eyecare-cream.jpg` 并重新执行 `./scripts/build-extension.sh` 即可自动优先覆盖，构建时会自动匹配对应天空底色。若删除全部壁纸文件，扩展仍可零报错构建并自动隐藏插画选项、平滑回退至内置纯色护眼主题（`green-solid` / `cream-solid`）。

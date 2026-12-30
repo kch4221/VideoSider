@@ -1,16 +1,25 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildWallpaperDefines,
+  resolveBundledWallpapers,
+} from '../../../scripts/wallpaperResolver.mjs';
+import {
   BILIBILI_THEME_PRESETS,
   buildBilibiliThemeCss,
+  CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR,
+  CREAM_CARTOON_OVERRIDE_TOP_SKY_COLOR,
   CREAM_CARTOON_TOP_SKY_COLOR,
   DEFAULT_BILIBILI_THEME,
   getAvailableThemePresets,
   getBilibiliPresetMeta,
   getBilibiliThemeTokens,
   getBundledAvailableWallpapers,
+  getCartoonTopSkyBackdrop,
   getDefaultBilibiliTheme,
   getDefaultBilibiliThemePreset,
   GLASS_STRENGTH_OPTIONS,
+  GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR,
+  GREEN_CARTOON_OVERRIDE_TOP_SKY_COLOR,
   GREEN_CARTOON_TOP_SKY_COLOR,
   isWallpaperPresetAvailable,
   normalizeBilibiliThemeSettings,
@@ -111,8 +120,8 @@ describe('Bilibili Eye-Care & Apple Liquid Glass Theme Settings', () => {
       'cream-solid',
     ]);
 
-    expect(getBilibiliPresetMeta('green-cartoon').label).toBe('护眼绿 · 宝可梦插画');
-    expect(getBilibiliPresetMeta('cream-cartoon').label).toBe('护眼浅黄 · 宝可梦插画');
+    expect(getBilibiliPresetMeta('green-cartoon').label).toBe('护眼绿 · 卡通插画');
+    expect(getBilibiliPresetMeta('cream-cartoon').label).toBe('护眼浅黄 · 卡通插画');
     expect(getBilibiliPresetMeta('green-solid').label).toBe('纯色护眼绿');
     expect(getBilibiliPresetMeta('cream-solid').label).toBe('纯色护眼浅黄');
     expect(getBilibiliPresetMeta('green-cartoon').wallpaperPath).toBe(
@@ -264,51 +273,115 @@ describe('Bilibili Theme CSS Performance & Video Player Protection Invariants', 
     expect(css).not.toContain(':has(:fullscreen)');
   });
 
-  it('prevents horizontal edge cropping on <= 16:9 viewports (e.g. 16:10 MacBooks) for both green-cartoon and cream-cartoon while matching top sky colors', () => {
-    const greenCartoonCss = buildBilibiliThemeCss(
+  it('prevents horizontal edge cropping on <= 16:9 viewports (e.g. 16:10 MacBooks) for both default and override sky backdrops', () => {
+    const defaultSources = {
+      'green-cartoon': 'default' as const,
+      'cream-cartoon': 'default' as const,
+    };
+    const overrideSources = {
+      'green-cartoon': 'override' as const,
+      'cream-cartoon': 'override' as const,
+    };
+
+    // Default original cartoon-animal wallpapers use #E2F0E1 / #F8F2DC top-sky vertical blend
+    expect(GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR).toBe('#E2F0E1');
+    expect(CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR).toBe('#F8F2DC');
+    expect(GREEN_CARTOON_TOP_SKY_COLOR).toBe('#E2F0E1');
+    expect(CREAM_CARTOON_TOP_SKY_COLOR).toBe('#F8F2DC');
+
+    const greenDefaultCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
       'chrome-extension://abc/wallpapers/eyecare-green.jpg',
-      ALL_WALLPAPERS
+      ALL_WALLPAPERS,
+      defaultSources
     );
-
-    // Base rule (> 16:9) uses cover anchored at center bottom and matches sampled top sky color
-    const greenWallpaperMatch = greenCartoonCss.match(
+    const greenDefaultWallpaperMatch = greenDefaultCss.match(
       /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
     );
-    expect(greenWallpaperMatch).not.toBeNull();
-    expect(greenWallpaperMatch![1]).toContain(`background-color: ${GREEN_CARTOON_TOP_SKY_COLOR};`);
-    expect(greenWallpaperMatch![1]).toContain('background-size: cover;');
-    expect(greenWallpaperMatch![1]).toContain('background-position: center bottom;');
+    expect(greenDefaultWallpaperMatch).not.toBeNull();
+    expect(greenDefaultWallpaperMatch![1]).toContain(
+      `background-color: ${GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR};`
+    );
+    expect(greenDefaultWallpaperMatch![1]).toContain(
+      'linear-gradient(180deg, #E2F0E1 0%, #D9EBD7 12%, #D8EBD7 100%)'
+    );
+    expect(greenDefaultWallpaperMatch![1]).toContain('background-size: cover;');
+    expect(greenDefaultWallpaperMatch![1]).toContain('background-position: center bottom;');
 
-    // <= 16:9 rule switches to 100% auto anchored at center bottom so far-left/right Pokemon margins never clip
-    const greenMediaRule = greenCartoonCss.match(
+    // <= 16:9 rule switches to 100% auto anchored at center bottom so far-left/right side-margin illustration never clips
+    const greenDefaultMediaRule = greenDefaultCss.match(
       /@media\s*\(max-aspect-ratio:\s*16\/9\)\s*\{\s*html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}\s*\}/
     );
-    expect(greenMediaRule).not.toBeNull();
-    expect(greenMediaRule![1]).toContain('background-size: 100% auto;');
-    expect(greenMediaRule![1]).toContain('background-position: center bottom;');
-    expect(greenMediaRule![1]).toContain('background-repeat: no-repeat;');
+    expect(greenDefaultMediaRule).not.toBeNull();
+    expect(greenDefaultMediaRule![1]).toContain('background-size: 100% auto;');
+    expect(greenDefaultMediaRule![1]).toContain('background-position: center bottom;');
+    expect(greenDefaultMediaRule![1]).toContain('background-repeat: no-repeat;');
 
-    // cream-cartoon matches sampled buttercream top sky color #F4EFD2 and also prevents 16:10 cropping
-    const creamCartoonCss = buildBilibiliThemeCss(
+    const creamDefaultCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
       'chrome-extension://abc/wallpapers/eyecare-cream.jpg',
-      ALL_WALLPAPERS
+      ALL_WALLPAPERS,
+      defaultSources
     );
-    const creamWallpaperMatch = creamCartoonCss.match(
+    const creamDefaultWallpaperMatch = creamDefaultCss.match(
       /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
     );
-    expect(creamWallpaperMatch).not.toBeNull();
-    expect(CREAM_CARTOON_TOP_SKY_COLOR).toBe('#F4EFD2');
-    expect(creamWallpaperMatch![1]).toContain(`background-color: ${CREAM_CARTOON_TOP_SKY_COLOR};`);
-    expect(creamWallpaperMatch![1]).toContain('linear-gradient(90deg, #F8F3DB');
-    const creamMediaRule = creamCartoonCss.match(
+    expect(creamDefaultWallpaperMatch).not.toBeNull();
+    expect(creamDefaultWallpaperMatch![1]).toContain(
+      `background-color: ${CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR};`
+    );
+    expect(creamDefaultWallpaperMatch![1]).toContain(
+      'linear-gradient(180deg, #F8F2DC 0%, #F4EED1 12%, #F4EED0 100%)'
+    );
+    const creamDefaultMediaRule = creamDefaultCss.match(
       /@media\s*\(max-aspect-ratio:\s*16\/9\)\s*\{\s*html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}\s*\}/
     );
-    expect(creamMediaRule).not.toBeNull();
-    expect(creamMediaRule![1]).toContain('background-size: 100% auto;');
-    expect(creamMediaRule![1]).toContain('background-position: center bottom;');
-    expect(creamMediaRule![1]).toContain('background-repeat: no-repeat;');
+    expect(creamDefaultMediaRule).not.toBeNull();
+    expect(creamDefaultMediaRule![1]).toContain('background-size: 100% auto;');
+    expect(creamDefaultMediaRule![1]).toContain('background-position: center bottom;');
+    expect(creamDefaultMediaRule![1]).toContain('background-repeat: no-repeat;');
+
+    // Local override wallpapers preserve #E0EEDC / #F4EFD2 top-sky horizontal blend + 16:10 non-cropping CSS
+    expect(GREEN_CARTOON_OVERRIDE_TOP_SKY_COLOR).toBe('#E0EEDC');
+    expect(CREAM_CARTOON_OVERRIDE_TOP_SKY_COLOR).toBe('#F4EFD2');
+
+    const greenOverrideCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-green.jpg',
+      ALL_WALLPAPERS,
+      overrideSources
+    );
+    const greenOverrideMatch = greenOverrideCss.match(
+      /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
+    );
+    expect(greenOverrideMatch).not.toBeNull();
+    expect(greenOverrideMatch![1]).toContain(
+      `background-color: ${GREEN_CARTOON_OVERRIDE_TOP_SKY_COLOR};`
+    );
+    expect(greenOverrideMatch![1]).toContain('linear-gradient(90deg, #DBE9D6');
+    expect(greenOverrideCss).toContain('@media (max-aspect-ratio: 16/9)');
+
+    const creamOverrideCss = buildBilibiliThemeCss(
+      { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
+      'chrome-extension://abc/wallpapers/eyecare-cream.jpg',
+      ALL_WALLPAPERS,
+      overrideSources
+    );
+    const creamOverrideMatch = creamOverrideCss.match(
+      /html\[data-videosider-bili-theme="on"\]::before\s*\{([^}]+)\}/
+    );
+    expect(creamOverrideMatch).not.toBeNull();
+    expect(creamOverrideMatch![1]).toContain(
+      `background-color: ${CREAM_CARTOON_OVERRIDE_TOP_SKY_COLOR};`
+    );
+    expect(creamOverrideMatch![1]).toContain('linear-gradient(90deg, #F8F3DB');
+    expect(creamOverrideCss).toContain('@media (max-aspect-ratio: 16/9)');
+
+    // Helper returns default backdrop when source kind is omitted or 'default'
+    expect(getCartoonTopSkyBackdrop('green-cartoon').color).toBe('#E2F0E1');
+    expect(getCartoonTopSkyBackdrop('cream-cartoon').color).toBe('#F8F2DC');
+    expect(getCartoonTopSkyBackdrop('green-cartoon', 'override').color).toBe('#E0EEDC');
+    expect(getCartoonTopSkyBackdrop('cream-cartoon', 'override').color).toBe('#F4EFD2');
 
     // Solid presets do not emit the side-margin aspect-ratio override
     const greenSolidCss = buildBilibiliThemeCss(
@@ -616,6 +689,10 @@ describe('Optional Wallpaper Detection & Graceful Zero-Error Fallback', () => {
   });
 
   it('keeps both cartoon presets and 16:10 non-cropping CSS intact when both wallpapers exist', () => {
+    const defaultSources = {
+      'green-cartoon': 'default' as const,
+      'cream-cartoon': 'default' as const,
+    };
     expect(getAvailableThemePresets(ALL_WALLPAPERS).map((p) => p.id)).toEqual([
       'green-cartoon',
       'cream-cartoon',
@@ -626,18 +703,126 @@ describe('Optional Wallpaper Detection & Graceful Zero-Error Fallback', () => {
     const greenCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'green-cartoon', glassStrength: 'standard' },
       'chrome-extension://abc/wallpapers/eyecare-green.jpg',
-      ALL_WALLPAPERS
+      ALL_WALLPAPERS,
+      defaultSources
     );
     expect(greenCss).toContain('url("chrome-extension://abc/wallpapers/eyecare-green.jpg")');
-    expect(greenCss).toContain(GREEN_CARTOON_TOP_SKY_COLOR);
+    expect(greenCss).toContain(GREEN_CARTOON_DEFAULT_TOP_SKY_COLOR);
     expect(greenCss).toContain('@media (max-aspect-ratio: 16/9)');
     const creamCss = buildBilibiliThemeCss(
       { enabled: true, preset: 'cream-cartoon', glassStrength: 'standard' },
       'chrome-extension://abc/wallpapers/eyecare-cream.jpg',
-      ALL_WALLPAPERS
+      ALL_WALLPAPERS,
+      defaultSources
     );
     expect(creamCss).toContain('url("chrome-extension://abc/wallpapers/eyecare-cream.jpg")');
-    expect(creamCss).toContain(CREAM_CARTOON_TOP_SKY_COLOR);
+    expect(creamCss).toContain(CREAM_CARTOON_DEFAULT_TOP_SKY_COLOR);
     expect(creamCss).toContain('@media (max-aspect-ratio: 16/9)');
+  });
+});
+
+describe('Build-Time Wallpaper Resolution Priority (Local Override > Default > Absent)', () => {
+  const dir = '/virtual/wallpapers';
+  const makeExists = (present: readonly string[]) => {
+    const set = new Set(present.map((name) => `${dir}/${name}`));
+    return (filePath: string) => set.has(filePath);
+  };
+
+  it('prefers local overrides over tracked defaults when both exist', () => {
+    const resolved = resolveBundledWallpapers(
+      dir,
+      makeExists([
+        'eyecare-green.jpg',
+        'eyecare-green-default.jpg',
+        'eyecare-cream.jpg',
+        'eyecare-cream-default.jpg',
+      ])
+    );
+    expect(resolved).toEqual([
+      {
+        presetId: 'green-cartoon',
+        sourceKind: 'override',
+        sourceFilename: 'eyecare-green.jpg',
+        sourcePath: `${dir}/eyecare-green.jpg`,
+        outputFilename: 'eyecare-green.jpg',
+      },
+      {
+        presetId: 'cream-cartoon',
+        sourceKind: 'override',
+        sourceFilename: 'eyecare-cream.jpg',
+        sourcePath: `${dir}/eyecare-cream.jpg`,
+        outputFilename: 'eyecare-cream.jpg',
+      },
+    ]);
+    const defines = buildWallpaperDefines(resolved);
+    expect(defines.availableWallpaperPresets).toEqual(['green-cartoon', 'cream-cartoon']);
+    expect(defines.wallpaperSourceMap).toEqual({
+      'green-cartoon': 'override',
+      'cream-cartoon': 'override',
+    });
+    expect(JSON.parse(defines.define.__BUNDLED_WALLPAPER_SOURCES__)).toEqual({
+      'green-cartoon': 'override',
+      'cream-cartoon': 'override',
+    });
+  });
+
+  it('uses tracked defaults when local overrides are absent', () => {
+    const resolved = resolveBundledWallpapers(
+      dir,
+      makeExists(['eyecare-green-default.jpg', 'eyecare-cream-default.jpg'])
+    );
+    expect(resolved).toEqual([
+      {
+        presetId: 'green-cartoon',
+        sourceKind: 'default',
+        sourceFilename: 'eyecare-green-default.jpg',
+        sourcePath: `${dir}/eyecare-green-default.jpg`,
+        outputFilename: 'eyecare-green.jpg',
+      },
+      {
+        presetId: 'cream-cartoon',
+        sourceKind: 'default',
+        sourceFilename: 'eyecare-cream-default.jpg',
+        sourcePath: `${dir}/eyecare-cream-default.jpg`,
+        outputFilename: 'eyecare-cream.jpg',
+      },
+    ]);
+    const defines = buildWallpaperDefines(resolved);
+    expect(defines.availableWallpaperPresets).toEqual(['green-cartoon', 'cream-cartoon']);
+    expect(defines.wallpaperSourceMap).toEqual({
+      'green-cartoon': 'default',
+      'cream-cartoon': 'default',
+    });
+  });
+
+  it('resolves mixed per-slot availability independently', () => {
+    const mixedOverrideAndDefault = resolveBundledWallpapers(
+      dir,
+      makeExists(['eyecare-green.jpg', 'eyecare-green-default.jpg', 'eyecare-cream-default.jpg'])
+    );
+    expect(mixedOverrideAndDefault.map((w) => [w.presetId, w.sourceKind, w.sourceFilename])).toEqual(
+      [
+        ['green-cartoon', 'override', 'eyecare-green.jpg'],
+        ['cream-cartoon', 'default', 'eyecare-cream-default.jpg'],
+      ]
+    );
+
+    const mixedDefaultAndMissing = resolveBundledWallpapers(
+      dir,
+      makeExists(['eyecare-green-default.jpg'])
+    );
+    expect(mixedDefaultAndMissing.map((w) => [w.presetId, w.sourceKind, w.outputFilename])).toEqual([
+      ['green-cartoon', 'default', 'eyecare-green.jpg'],
+    ]);
+  });
+
+  it('returns empty list and empty metadata when neither override nor default exists', () => {
+    const resolved = resolveBundledWallpapers(dir, makeExists([]));
+    expect(resolved).toEqual([]);
+    const defines = buildWallpaperDefines(resolved);
+    expect(defines.availableWallpaperPresets).toEqual([]);
+    expect(defines.wallpaperSourceMap).toEqual({});
+    expect(defines.define.__AVAILABLE_WALLPAPER_PRESETS__).toBe('[]');
+    expect(defines.define.__BUNDLED_WALLPAPER_SOURCES__).toBe('{}');
   });
 });
